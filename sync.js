@@ -141,14 +141,38 @@
       setStatus({ mode: 'offline', message: 'غير متصل — التغييرات محفوظة محليًا وستتزامن عند عودة الاتصال.' });
     });
 
-    // --- presence: /presence/<uid>, removed automatically on disconnect ---
+    // --- presence: one node per TAB (not per browser) ---
+    // The anonymous auth uid is shared by all tabs in the same browser,
+    // so keying by uid made two tabs count as one. A tab id lives in
+    // sessionStorage (unique per tab) instead. Entries are heartbeat-stamped
+    // and only fresh ones (< 60s) count, so stale entries from crashed
+    // tabs (which the no-delete rules forbid us from removing) are ignored.
     try {
-      var myPresence = fbDb.ref(db, PRESENCE_PATH + '/' + uid);
+      var tabId = null;
+      try {
+        tabId = window.sessionStorage.getItem('msk-tab-id');
+        if (!tabId) {
+          tabId = 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+          window.sessionStorage.setItem('msk-tab-id', tabId);
+        }
+      } catch (e) {
+        tabId = 'tab-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+      }
+      var myPresence = fbDb.ref(db, PRESENCE_PATH + '/' + tabId);
       fbDb.onDisconnect(myPresence).remove();
-      fbDb.set(myPresence, { online: true, ts: fbDb.serverTimestamp() });
+      var heartbeat = function () {
+        fbDb.set(myPresence, { online: true, ts: fbDb.serverTimestamp(), uid: uid });
+      };
+      heartbeat();
+      window.setInterval(heartbeat, 15000);
       fbDb.onValue(fbDb.ref(db, PRESENCE_PATH), function (snap) {
         var val = snap.val() || {};
-        var n = Object.keys(val).length;
+        var now = Date.now();
+        var n = 0;
+        Object.keys(val).forEach(function (k) {
+          var ts = val[k] && val[k].ts;
+          if (typeof ts === 'number' && now - ts < 60000) n++;
+        });
         setStatus({ mode: connected ? 'online' : 'offline', onlineCount: n });
       });
     } catch (e) {

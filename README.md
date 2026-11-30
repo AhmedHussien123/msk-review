@@ -148,7 +148,9 @@ Database (project `msk-review-52ea4`, Spark free plan, no billing):
   the cache only and shows "المزامنة غير متاحة حاليًا — تعمل محليًا
   فقط" — it never pretends to sync.
 - **Presence:** a small "متصل الآن: N متصفح" count (RTDB presence,
-  best-effort). It does **not** show who is editing which question.
+  best-effort, one node per open tab with a 15-second heartbeat; only
+  entries fresher than 60 seconds count, so stale entries from closed
+  tabs are ignored). It does **not** show who is editing which question.
 - **Limits, stated honestly:** writes are last-writer-wins on the whole
   bank (no per-field merge), so two people editing the *same* question
   at the *same* moment can overwrite each other; and Undo is in-session
