@@ -83,6 +83,21 @@
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage full/blocked */ }
   }
 
+  /* ---------- theme (dark is the default) ---------- */
+  var THEME_KEY = 'msk-review-theme';
+  function applyTheme(t) {
+    if (t !== 'light') t = 'dark';
+    document.documentElement.setAttribute('data-theme', t);
+    try { localStorage.setItem(THEME_KEY, t); } catch (e) { /* storage unavailable */ }
+    var b = $('themeBtn');
+    if (b) b.textContent = t === 'dark' ? '☀️ فاتح' : '🌙 غامق';
+  }
+  function initTheme() {
+    var t = 'dark';
+    try { t = localStorage.getItem(THEME_KEY) || 'dark'; } catch (e) { t = 'dark'; }
+    applyTheme(t);
+  }
+
   var state = loadState();
   var undoStack = [];
   var currentIndex = 0;          // index into filtered list
@@ -376,15 +391,34 @@
 
   /* ---------- confirm modal ---------- */
   var confirmResolve = null;
+  function closeConfirm(val) {
+    $('confirmModal').hidden = true;
+    if (confirmResolve) { var r = confirmResolve; confirmResolve = null; r(val); }
+  }
   function askConfirm(title, text, yesLabel) {
-    $('confirmTitle').textContent = title;
-    $('confirmText').textContent = text;
+    // If a confirm is already pending, resolve it as "no" first so the
+    // new dialog never stacks on top of a stale one.
+    if (confirmResolve) closeConfirm(false);
+    $('confirmTitle').textContent = (title && title.trim()) ? title : 'تأكيد';
+    // The text must always be visible: never leave the box empty.
+    $('confirmText').textContent = (text && text.trim()) ? text : 'متأكد؟';
     $('confirmYesBtn').textContent = yesLabel || 'أيوه، احذف';
     $('confirmModal').hidden = false;
     return new Promise(function (resolve) { confirmResolve = resolve; });
   }
-  $('confirmYesBtn').addEventListener('click', function () { $('confirmModal').hidden = true; if (confirmResolve) confirmResolve(true); });
-  $('confirmNoBtn').addEventListener('click', function () { $('confirmModal').hidden = true; if (confirmResolve) confirmResolve(false); });
+  $('confirmYesBtn').addEventListener('click', function () { closeConfirm(true); });
+  $('confirmNoBtn').addEventListener('click', function () { closeConfirm(false); });
+  $('confirmCloseBtn').addEventListener('click', function () { closeConfirm(false); });
+  // Clicking the backdrop (outside the white box) cancels, like "إلغاء".
+  $('confirmModal').addEventListener('click', function (e) {
+    if (e.target === this) closeConfirm(false);
+  });
+  // Word modal: backdrop click and × close it (no unsaved state inside).
+  $('wordModal').addEventListener('click', function (e) {
+    if (e.target === this) this.hidden = true;
+  });
+  $('wordCloseXBtn').addEventListener('click', function () { $('wordModal').hidden = true; });
+  $('editCloseBtn').addEventListener('click', function () { $('editModal').hidden = true; });
 
   /* ---------- file delete (soft, undoable) ---------- */
   function deleteFile(sourceFile) {
@@ -445,7 +479,16 @@
   document.addEventListener('keydown', function (e) {
     var tag = (e.target && e.target.tagName) || '';
     var typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    // Escape closes the topmost open modal first (confirm, then word, then edit),
+    // even while typing inside a modal's input.
+    if (e.key === 'Escape') {
+      if (!$('confirmModal').hidden) { e.preventDefault(); closeConfirm(false); return; }
+      if (!$('wordModal').hidden) { e.preventDefault(); $('wordModal').hidden = true; return; }
+      if (!$('editModal').hidden) { e.preventDefault(); $('editModal').hidden = true; return; }
+    }
     if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
+      // Never undo while a confirm dialog is awaiting an answer.
+      if (!$('confirmModal').hidden) return;
       if (!typing) { e.preventDefault(); doUndo(); }
       return;
     }
@@ -832,6 +875,13 @@
     } else { toast('رابط الموقع: ' + url); }
   });
 
+  /* ---------- theme toggle ---------- */
+  $('themeBtn').addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+
   /* ---------- init ---------- */
+  initTheme();
   renderAll();
 })();

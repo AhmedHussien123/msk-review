@@ -1,9 +1,13 @@
 <!DOCTYPE html>
-<html lang="ar" dir="rtl">
+<html lang="ar" dir="rtl" data-theme="dark">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>MSK Review — مراجعة أسئلة الـ MSK</title>
+<!-- Apply the saved theme before first paint (dark is the default). -->
+<script>
+try { var _t = localStorage.getItem('msk-review-theme'); document.documentElement.setAttribute('data-theme', _t === 'light' ? 'light' : 'dark'); } catch (e) { document.documentElement.setAttribute('data-theme', 'dark'); }
+</script>
 <link rel="stylesheet" href="styles.css">
 <!-- The ONLY external request this site makes: the docx library, used solely
      to generate real .docx Word downloads. If it fails to load, downloads
@@ -20,6 +24,7 @@
       <p class="subtitle">مراجعة أسئلة الـ Musculoskeletal — Upper Limb</p>
     </div>
     <div class="header-actions">
+      <button id="themeBtn" type="button" title="تبديل بين الوضع الغامق والفاتح">☀️ فاتح</button>
       <button id="undoBtn" type="button" title="تراجع (Ctrl+Z)">↩ تراجع</button>
       <button id="shareBtn" type="button">🔗 مشاركة</button>
     </div>
@@ -158,6 +163,7 @@
 <!-- Edit modal -->
 <div id="editModal" class="modal" hidden>
   <div class="modal-box">
+    <button type="button" class="modal-close" id="editCloseBtn" aria-label="إغلاق">×</button>
     <h2>تعديل السؤال <span id="editQid"></span></h2>
     <form id="editForm">
       <label>السؤال:
@@ -215,6 +221,7 @@
 <!-- Word preview modal -->
 <div id="wordModal" class="modal" hidden>
   <div class="modal-box wide">
+    <button type="button" class="modal-close" id="wordCloseXBtn" aria-label="إغلاق">×</button>
     <h2>معاينة ملفات الوورد</h2>
     <p class="muted" id="wordPreviewMeta"></p>
     <div class="tabs">
@@ -232,6 +239,7 @@
 <!-- Confirm modal -->
 <div id="confirmModal" class="modal" hidden>
   <div class="modal-box small">
+    <button type="button" class="modal-close" id="confirmCloseBtn" aria-label="إغلاق">×</button>
     <h2 id="confirmTitle">تأكيد</h2>
     <p id="confirmText"></p>
     <div class="modal-actions">
