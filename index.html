@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MSK Review — مراجعة أسئلة الـ MSK</title>
+<link rel="stylesheet" href="styles.css">
+<!-- The ONLY external request this site makes: the docx library, used solely
+     to generate real .docx Word downloads. If it fails to load, downloads
+     fall back to Word-compatible .doc (HTML) files. Everything else is local. -->
+<script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js" defer></script>
+<script src="data.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div>
+      <h1>MSK Review</h1>
+      <p class="subtitle">مراجعة أسئلة الـ Musculoskeletal — Upper Limb</p>
+    </div>
+    <div class="header-actions">
+      <button id="undoBtn" type="button" title="تراجع (Ctrl+Z)">↩ تراجع</button>
+      <button id="shareBtn" type="button">🔗 مشاركة</button>
+    </div>
+  </div>
+  <div class="progress-wrap" aria-label="نسبة الاعتماد">
+    <div id="progressBar" class="progress-bar" style="width:100%"></div>
+  </div>
+  <p id="progressText" class="progress-text"></p>
+</header>
+
+<main>
+  <div class="notice" id="syncNotice">
+    <strong>ملحوظة مهمة:</strong> البيانات محفوظة في متصفحك أنت فقط (localStorage).
+    كل زائر للموقع عنده نسخة خاصة بيه، والاعتماد والتعديلات <strong>لا تتزامن</strong> بينك وبين عبدالرحمن.
+    اللي بيتشارك عن طريق GitHub هو الكود بس. لو عايز نسخة واحدة مشتركة للفريق كله، استخدموا السبيس الأصلي في Muse.
+  </div>
+
+  <!-- Dashboard -->
+  <section class="card dashboard" aria-label="لوحة المتابعة">
+    <h2>لوحة المتابعة</h2>
+    <div class="counts" id="counts"></div>
+    <button id="chapterCountsBtn" type="button" class="secondary">عرض العدّادات حسب الشابتر</button>
+    <div id="chapterCounts" class="chapter-counts" hidden></div>
+  </section>
+
+  <!-- Toolbar: filters + search -->
+  <section class="card toolbar" aria-label="فلاتر وبحث">
+    <div class="toolbar-row">
+      <label>الفلتر:
+        <select id="filterSelect">
+          <option value="all">كل الأسئلة</option>
+          <option value="needsDecision">محتاجة قرار</option>
+          <option value="disputed">متنازع عليها (Disputed)</option>
+          <option value="needsReview">محتاجة مراجعة</option>
+          <option value="duplicates">مجموعات مكررة</option>
+          <option value="heldOut">مستبعدة (Held Out)</option>
+          <option value="approved">المعتمدة</option>
+          <option value="flagged">المُعلَّمة للمراجعة</option>
+          <option value="wrongSource">إجابة المصدر غلط</option>
+          <option value="unclassified">غير مصنف</option>
+        </select>
+      </label>
+      <label>الشابتر:
+        <select id="chapterFilter">
+          <option value="all">كل الشباتر</option>
+        </select>
+      </label>
+      <label>الملف:
+        <select id="fileFilter">
+          <option value="all">كل الملفات</option>
+        </select>
+      </label>
+      <label class="search-label">بحث:
+        <input id="searchInput" type="search" placeholder="ابحث في السؤال أو الاختيارات…">
+      </label>
+    </div>
+    <div id="fileBanner" class="file-banner" hidden>
+      <span id="fileBannerText"></span>
+      <button id="clearFileFilterBtn" type="button" class="secondary">عرض كل الملفات</button>
+    </div>
+  </section>
+
+  <!-- Question review -->
+  <section class="card review" aria-label="مراجعة سؤال">
+    <div class="review-head">
+      <span id="positionLabel"></span>
+      <span id="qidLabel" class="qid"></span>
+    </div>
+    <div id="questionCard"></div>
+    <div class="nav-row">
+      <button id="prevBtn" type="button">→ السابق</button>
+      <button id="approveBtn" type="button" class="approve">✓ اعتماد</button>
+      <button id="nextBtn" type="button">التالي ←</button>
+    </div>
+    <div class="card-actions">
+      <button id="detailsBtn" type="button" class="secondary">عرض التفاصيل وسبب الإجابة</button>
+      <button id="editBtn" type="button" class="secondary">تعديل السؤال</button>
+      <button id="dupBtn" type="button" class="secondary" hidden>عرض مجموعة التكرار</button>
+    </div>
+    <div id="detailsPanel" class="details" hidden></div>
+    <div id="dupPanel" class="dup-panel" hidden></div>
+  </section>
+
+  <!-- Files -->
+  <section class="card files" aria-label="الملفات">
+    <div class="files-head">
+      <h2>الملفات اللي في السبيس</h2>
+      <button id="filesToggleBtn" type="button" class="secondary" aria-expanded="false">عرض الملفات</button>
+    </div>
+    <div id="filesList" class="files-list" hidden></div>
+  </section>
+
+  <!-- Word files -->
+  <section class="card word-section" aria-label="ملفات الوورد">
+    <h2>ملفات الوورد</h2>
+    <p class="muted">تُنشأ من الأسئلة المعتمدة فقط، مرتبة حسب الشابتر، والترقيم يبدأ من 1 في كل شابتر (كبير أو صغير).</p>
+    <div class="word-buttons">
+      <button id="previewWordBtn" type="button">معاينة ملفات الوورد</button>
+      <button id="downloadWordBtn" type="button">تنزيل ملفات الوورد</button>
+    </div>
+    <p id="wordStatus" class="muted"></p>
+  </section>
+
+  <!-- Add file / backup -->
+  <section class="card add-file" aria-label="إضافة ملف ونسخ احتياطي">
+    <h2>أضف ملف</h2>
+    <div class="add-file-row">
+      <label>اسم المصدر:
+        <input id="newSourceInput" type="text" placeholder="مثال: Anatomy MSK Atlas" value="Anatomy MSK Atlas">
+      </label>
+      <label>ملف JSON بنفس شكل data.js:
+        <input id="jsonFileInput" type="file" accept=".json,application/json">
+      </label>
+      <button id="importJsonBtn" type="button" disabled>استيراد ملف JSON</button>
+    </div>
+    <div class="add-file-row">
+      <label>ملف PDF أو Word:
+        <input id="docFileInput" type="file" accept=".pdf,.docx,.doc">
+      </label>
+      <button id="templateBtn" type="button" class="secondary">تنزيل قالب JSON للاستيراد</button>
+    </div>
+    <p id="docNote" class="doc-note" hidden></p>
+    <hr>
+    <h2>نسخ احتياطي</h2>
+    <div class="add-file-row">
+      <button id="exportBtn" type="button" class="secondary">تصدير نسخة JSON احتياطية</button>
+      <label>استيراد نسخة احتياطية:
+        <input id="backupFileInput" type="file" accept=".json,application/json">
+      </label>
+      <button id="resetBtn" type="button" class="danger-outline">إعادة تعيين للبيانات الأصلية</button>
+    </div>
+    <p class="muted">رابط الريبو على GitHub: <span id="repoLink">يُضاف بعد النشر على GitHub</span></p>
+  </section>
+</main>
+
+<!-- Edit modal -->
+<div id="editModal" class="modal" hidden>
+  <div class="modal-box">
+    <h2>تعديل السؤال <span id="editQid"></span></h2>
+    <form id="editForm">
+      <label>السؤال:
+        <textarea id="editStem" rows="3" required></textarea>
+      </label>
+      <div class="options-grid" id="editOptions"></div>
+      <p id="editError" class="error" hidden></p>
+      <label>الشابتر:
+        <select id="editChapter"></select>
+      </label>
+      <label>الشابتر الصغير (Sub-topic):
+        <input id="editSubtopic" type="text" placeholder="مثال: Serratus &amp; Arm Ms">
+      </label>
+      <label>الإجابة الصحيحة:
+        <select id="editCorrect">
+          <option value="A">A</option><option value="B">B</option><option value="C">C</option>
+          <option value="D">D</option><option value="E">E</option><option value="F">F</option>
+        </select>
+      </label>
+      <label>حالة المراجعة:
+        <select id="editReview">
+          <option value="New">New</option>
+          <option value="Verified">Verified</option>
+          <option value="Needs Review">Needs Review</option>
+          <option value="Disputed">Disputed</option>
+        </select>
+      </label>
+      <label>قرار الاحتفاظ (للمكرر):
+        <select id="editKeep">
+          <option value="Undecided">Undecided</option>
+          <option value="Keep">Keep</option>
+          <option value="Remove">Remove</option>
+        </select>
+      </label>
+      <label>سبب الإجابة (Answer_Reason):
+        <textarea id="editReason" rows="2"></textarea>
+      </label>
+      <label>ملاحظات:
+        <textarea id="editNotes" rows="2"></textarea>
+      </label>
+      <label>المسؤول (Owner):
+        <input id="editOwner" type="text">
+      </label>
+      <label>علامة للمراجعة (Flag):
+        <input id="editFlag" type="text">
+      </label>
+      <div class="modal-actions">
+        <button type="submit">حفظ</button>
+        <button type="button" id="editCancelBtn" class="secondary">إلغاء</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Word preview modal -->
+<div id="wordModal" class="modal" hidden>
+  <div class="modal-box wide">
+    <h2>معاينة ملفات الوورد</h2>
+    <p class="muted" id="wordPreviewMeta"></p>
+    <div class="tabs">
+      <button id="tabQuestions" type="button" class="tab active">نسخة الأسئلة</button>
+      <button id="tabAnswers" type="button" class="tab">نسخة الإجابات</button>
+    </div>
+    <div id="wordPreview" class="word-preview"></div>
+    <div class="modal-actions">
+      <button type="button" id="wordDownloadFromPreview">تنزيل ملفات الوورد</button>
+      <button type="button" id="wordCloseBtn" class="secondary">إغلاق</button>
+    </div>
+  </div>
+</div>
+
+<!-- Confirm modal -->
+<div id="confirmModal" class="modal" hidden>
+  <div class="modal-box small">
+    <h2 id="confirmTitle">تأكيد</h2>
+    <p id="confirmText"></p>
+    <div class="modal-actions">
+      <button type="button" id="confirmYesBtn" class="danger">أيوه، احذف</button>
+      <button type="button" id="confirmNoBtn" class="secondary">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+</body>
+</html>
