@@ -9,12 +9,15 @@
 try { var _t = localStorage.getItem('msk-review-theme'); document.documentElement.setAttribute('data-theme', _t === 'light' ? 'light' : 'dark'); } catch (e) { document.documentElement.setAttribute('data-theme', 'dark'); }
 </script>
 <link rel="stylesheet" href="styles.css">
-<!-- The ONLY external request this site makes: the docx library, used solely
-     to generate real .docx Word downloads. If it fails to load, downloads
-     fall back to Word-compatible .doc (HTML) files. Everything else is local. -->
+<!-- External requests this site makes: the docx library (real .docx Word
+     downloads; falls back to Word-compatible .doc if it fails to load)
+     and the Firebase SDK (live shared question bank; if it fails to load,
+     the site works on its localStorage cache only and says so). -->
 <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js" defer></script>
 <script src="data.js" defer></script>
+<script src="firebase-config.js" defer></script>
 <script src="app.js" defer></script>
+<script type="module" src="sync.js"></script>
 </head>
 <body>
 <header class="topbar">
@@ -37,9 +40,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
 
 <main>
   <div class="notice" id="syncNotice">
-    <strong>ملحوظة مهمة:</strong> البيانات محفوظة في متصفحك أنت فقط (localStorage).
-    كل زائر للموقع عنده نسخة خاصة بيه، والاعتماد والتعديلات <strong>لا تتزامن</strong> بينك وبين عبدالرحمن.
-    اللي بيتشارك عن طريق GitHub هو الكود بس. لو عايز نسخة واحدة مشتركة للفريق كله، استخدموا السبيس الأصلي في Muse.
+    <strong>المزامنة:</strong> <span id="syncStatusText">جارٍ الاتصال بالمزامنة…</span>
+    <span id="syncOnline"></span>
   </div>
 
   <!-- Dashboard -->

@@ -110,27 +110,57 @@ the verified Excel classification (Muscles 5 / Nerves 4 / Surface 3 / Bones 1).
 - Unclassified bucket: a question with an empty/unknown chapter goes to
   "غير مصنف", with a chapter filter for it.
 - Export/Import JSON backup buttons and a "reset to seeded data" button
-  (with confirmation).
-- No cloud sync of the question bank anywhere.
+  (with confirmation). Reset overwrites the **shared** bank with the seed
+  (it never deletes it — the database rules forbid deletes).
+- **Shared bank with live sync (Firebase).** See below.
 
-## ⚠️ Biggest difference from the Space — read this first
+## ✅ Shared bank — how sync works (read this first)
 
-**Data is stored per browser, in `localStorage` (key `msk-review-v1`).**
-Each visitor has their own copy. Approvals, edits and deletes made by Ahmed
-in his browser do **NOT** appear in Abdelrahman's browser, and vice versa.
-Only **code** changes (via GitHub) are shared between the team.
+The question bank is **shared and live-synced** via Firebase Realtime
+Database (project `msk-review-52ea4`, Spark free plan, no billing):
 
-If you need one shared question bank that the whole team edits together and
-sees live, use the original MSK Review Space in Muse — a static site cannot
-do that without a server/database.
+- **Data model:** one object at path `/bank`: `{ questions, trash,
+  updatedAt, updatedBy }`. Every edit, approval, import, delete (to
+  trash) and reset writes the whole bank there; every open browser
+  listens to `/bank` and re-renders within seconds — no reload needed.
+  Your current question and filters are preserved when a remote update
+  arrives (the page never jumps to the top).
+- **Rules** (saved in the Firebase console, not in this repo):
+  `{"rules": {".read": true, ".write": "auth != null && newData.exists()"}}`
+  — anyone with the link can **read**; only signed-in users can
+  **write**; a write of `null` (a real delete) is **rejected**. That is
+  why "delete" in the app always means "move to trash" (restorable),
+  never a real delete.
+- **Sign-in:** anonymous auth (`signInAnonymously`) — no accounts, no
+  names, no passwords. Collaborators are anonymous; the bank records
+  only an anonymous uid in `updatedBy`. If anonymous sign-in is not
+  enabled in Firebase Console > Authentication > Sign-in method, the
+  site shows a clear error telling you to enable it.
+- **Seeding:** if `/bank` is empty on first load, it is seeded **once**
+  from `data.js` (the 15 Arm questions) via a transaction, so two
+  browsers opening at the same time cannot double-seed or overwrite
+  each other. An existing bank is **never** overwritten by the seed.
+- **Offline:** `localStorage` (`msk-review-v1` / `msk-review-trash-v1`)
+  is the offline cache. The page loads from cache instantly; edits made
+  offline are queued by the Firebase SDK and sent on reconnect, and the
+  status line says "غير متصل — التغييرات محفوظة محليًا وستتزامن عند
+  عودة الاتصال". If the Firebase CDN is unreachable, the site works on
+  the cache only and shows "المزامنة غير متاحة حاليًا — تعمل محليًا
+  فقط" — it never pretends to sync.
+- **Presence:** a small "متصل الآن: N متصفح" count (RTDB presence,
+  best-effort). It does **not** show who is editing which question.
+- **Limits, stated honestly:** writes are last-writer-wins on the whole
+  bank (no per-field merge), so two people editing the *same* question
+  at the *same* moment can overwrite each other; and Undo is in-session
+  only — a remote update clears your local undo stack, because undoing
+  a teammate's change would overwrite their work.
 
 ## What could NOT be replicated in a static site (and why)
 
-1. **Shared, server-side data / live collaboration.** The Space stores
-   questions in a server database, so the whole team sees the same bank and
-   the same approvals. A static site has no server, so storage moved to
-   `localStorage` — per browser, no sync, no presence ("who is editing
-   what"). This is the fundamental limitation, stated in the app itself.
+1. **User accounts / names.** There are no accounts here — collaborators
+   sign in anonymously, so the site cannot show *who* approved or edited
+   a question, only that the bank changed. The Space (inside Muse) knows
+   who is who; the static site does not.
 2. **PDF/Word extraction, solving and classification.** In the Space, an
    uploaded PDF/DOCX is parsed, solved and classified by the Muse server.
    A browser cannot do that reliably (no PDF text/layout extraction, no
@@ -146,10 +176,9 @@ do that without a server/database.
    internet for the `.docx` format.
 5. **Undo across browser sessions.** The undo stack is kept in memory for
    the current page session; closing/reloading the page clears it (the
-   questions themselves persist in `localStorage`).
-6. **Team presence / shared Space link.** The Space is shared inside Muse
-   with team members who have Muse. The static site has a public link anyone
-   can open, but each opener gets an independent copy (see above).
+   questions themselves persist in the shared bank).
+6. **Per-question presence ("who is editing what").** The site shows only
+   how many browsers are online, not who is looking at which question.
 
 ## Running the tests
 
@@ -162,7 +191,15 @@ The smoke test (`tests/smoke.test.js`, jsdom) starts its own local server,
 loads the page, and checks: rendering, dark default, confirm modal
 Escape/backdrop/cancel, approve → undo, edit rejecting <4 options,
 Keep/Remove excluding a question from the Word preview, delete → reload →
-restore from trash, and the source-answer (Wrong) filter.
+restore from trash, and the source-answer (Wrong) filter. It also checks
+the Firebase plumbing **offline** (the test disables sync via
+`window.MSK_DISABLE_SYNC`, so no test ever touches the real database):
+the public Firebase config is present, the offline fallback banner
+appears ("تعمل محليًا فقط"), `decideSeed` seeds only an empty bank and
+never overwrites an existing one, `setSyncStatus` renders the online
+state with the online count, and `applyRemote` replaces the bank while
+keeping the user on the same question. Live two-browser sync cannot be
+tested in jsdom — test it on the live site with two browsers.
 
 ## Files
 
@@ -172,12 +209,20 @@ restore from trash, and the source-answer (Wrong) filter.
 | `styles.css` | All styling (system fonts only) |
 | `app.js` | All logic: review, filters, approval, undo, edit, files, Word export |
 | `data.js` | Seeded question bank (15 Arm questions) |
+| `firebase-config.js` | Public Firebase client config (project msk-review-52ea4) |
+| `sync.js` | Firebase sync: anonymous auth, seed-once, live listener, presence |
 | `tests/` | jsdom smoke test + `package.json` (devDependency: jsdom only) |
 | `README.md` | This file |
 | `.nojekyll` | Lets GitHub Pages serve files as-is |
 
 ## Privacy
 
-All data stays in the visitor's own browser (`localStorage`). Nothing is
-sent to any server by this site (the only network request is loading the
-`docx` library from the jsDelivr CDN, used only for `.docx` downloads).
+The question bank syncs through Firebase Realtime Database (project
+`msk-review-52ea4`, `https://msk-review-52ea4-default-rtdb.firebaseio.com`).
+Anyone with the link can **read** the bank; writes need anonymous
+sign-in (no name, no email, no password — the bank records only an
+anonymous uid). `localStorage` holds only the offline cache. The only
+other network requests are the `docx` library (jsDelivr CDN, used only
+for `.docx` downloads) and the Firebase SDK (Google CDN). The Firebase
+config in `firebase-config.js` is public client configuration, not a
+secret; access is controlled by the database rules in the console.

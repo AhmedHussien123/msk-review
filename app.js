@@ -1,11 +1,15 @@
 /* MSK Review — static site.
- * All state lives in localStorage under key "msk-review-v1".
- * Deleted files live in a separate trash key "msk-review-trash-v1"
- * so a deleted file can be restored even after a reload.
- * Data is PER BROWSER: edits/approvals do NOT sync between users.
- * Only code changes via GitHub are shared. See README.md.
- * NOTE: there is deliberately NO shared bank / backend here — that
- * needs a server + the user's account decision (see README.md). */
+ * Shared question bank: Firebase Realtime Database, path /bank
+ * (project msk-review-52ea4, Spark free). sync.js (optional module)
+ * signs in anonymously, seeds /bank once from data.js if empty, and
+ * keeps every open browser in sync live. localStorage keys
+ * "msk-review-v1" (questions) and "msk-review-trash-v1" (trash) are
+ * the OFFLINE CACHE only: the page loads from cache instantly, then
+ * the live bank replaces it when it arrives; edits made offline are
+ * queued by the Firebase SDK and sent on reconnect.
+ * If Firebase is unreachable (or anonymous auth is not enabled), the
+ * site keeps working on the local cache only and says so in the
+ * sync notice. See README.md. */
 (function () {
   'use strict';
 
@@ -109,8 +113,14 @@
       return s;
     } catch (e) { return seedState(); }
   }
-  function saveState() {
+  /* Write the localStorage offline cache only (no sync push). */
+  function writeCache() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage full/blocked */ }
+    try { localStorage.setItem(TRASH_KEY, JSON.stringify(trash)); } catch (e) { /* storage full/blocked */ }
+  }
+  function saveState() {
+    writeCache();
+    schedulePush();
   }
   function loadTrash() {
     try {
@@ -121,8 +131,119 @@
     } catch (e) { return []; }
   }
   function saveTrash() {
-    try { localStorage.setItem(TRASH_KEY, JSON.stringify(trash)); } catch (e) { /* storage full/blocked */ }
+    writeCache();
+    schedulePush();
   }
+
+  /* ---------- Firebase sync plumbing (sync.js is optional) ----------
+   * Every local change is written to the cache immediately and pushed
+   * to the shared /bank (debounced 300 ms) when the sync module is
+   * ready. Remote snapshots arriving from other browsers replace the
+   * local state (cache updated too) but never enter the undo stack:
+   * undoing a teammate's change would overwrite their work, so a
+   * remote update clears the local undo stack instead. */
+  var lastPushedJson = null;
+  var pushTimer = null;
+  var pendingWrites = 0;
+  var syncStatusReceived = false;
+  var lastSyncAt = null;
+
+  function bankSnapshot() {
+    return { questions: clone(state.questions), trash: clone(trash) };
+  }
+  function bankJson(b) {
+    return JSON.stringify({ q: b.questions || [], t: b.trash || [] });
+  }
+  function schedulePush() {
+    if (!window.MSK_SYNC || !window.MSK_SYNC.pushBank) return;
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(function () {
+      try {
+        var bank = bankSnapshot();
+        lastPushedJson = bankJson(bank);
+        // pushBank itself calls markPending(true) once; do not count here
+        // or the "saving…" indicator would never clear.
+        window.MSK_SYNC.pushBank(bank);
+      } catch (e) { /* sync unavailable */ }
+    }, 300);
+  }
+  function seedBankForSync() {
+    return {
+      questions: clone(window.MSK_SEED_DATA.questions),
+      trash: [],
+      updatedAt: Date.now(),
+      updatedBy: (window.MSK_SYNC && window.MSK_SYNC.uid) || 'seed'
+    };
+  }
+  /* Pure seed decision, unit-testable: seed ONLY when the shared bank
+   * is empty (null, or no questions array / empty array). An existing
+   * bank is NEVER overwritten by the seed. */
+  function decideSeed(existing) {
+    if (existing && Array.isArray(existing.questions) && existing.questions.length) return { seed: false };
+    return { seed: true, bank: seedBankForSync() };
+  }
+  function applyRemote(bank) {
+    if (!bank || !Array.isArray(bank.questions)) return;
+    var incoming = bankJson(bank);
+    lastSyncAt = new Date();
+    if (incoming === lastPushedJson) {
+      // Echo of our own push: nothing new, just clear the pending flag.
+      if (pendingWrites > 0) pendingWrites--;
+      updateSyncLine();
+      return;
+    }
+    lastPushedJson = incoming;
+    if (pendingWrites > 0) pendingWrites--;
+    // Remember where the user is (by qid) and the scroll position so a
+    // remote update never yanks them to the top or resets the filter.
+    var currentQid = null;
+    var list = filteredQuestions();
+    if (list.length && list[currentIndex]) currentQid = list[currentIndex].qid;
+    var scrollY = window.scrollY || 0;
+    undoStack.length = 0; // remote change: local undo snapshots are stale.
+    state.questions = clone(bank.questions);
+    trash = clone(Array.isArray(bank.trash) ? bank.trash : []);
+    state.deletedFiles = [];
+    writeCache(); // cache only — do NOT push back (would echo forever).
+    var newList = filteredQuestions();
+    var idx = -1;
+    if (currentQid) newList.forEach(function (q, i) { if (q.qid === currentQid) idx = i; });
+    currentIndex = idx >= 0 ? idx : 0;
+    renderAll();
+    window.scrollTo(0, scrollY);
+    updateSyncLine();
+  }
+  var lastStatus = null;
+  function renderSyncStatus() {
+    var notice = $('syncNotice');
+    var textEl = $('syncStatusText');
+    if (!notice || !textEl || !lastStatus) return;
+    var mode = lastStatus.mode || 'local-only';
+    var msg = lastStatus.message || '';
+    if (mode === 'online' && lastStatus.onlineCount != null) {
+      msg += ' متصل الآن: ' + lastStatus.onlineCount + ' متصفح.';
+    }
+    if (pendingWrites > 0 && mode === 'online') msg += ' (جارٍ حفظ التغييرات…)';
+    if (lastSyncAt) msg += ' آخر مزامنة: ' + lastSyncAt.toLocaleTimeString('ar-EG');
+    textEl.textContent = msg;
+    notice.classList.remove('sync-online', 'sync-offline', 'sync-error');
+    if (mode === 'online') notice.classList.add('sync-online');
+    else if (mode === 'offline') notice.classList.add('sync-offline');
+    else if (mode === 'error') notice.classList.add('sync-error');
+  }
+  function setSyncStatus(status) {
+    syncStatusReceived = true;
+    // Merge: a presence-only update (onlineCount) keeps the last mode/message.
+    lastStatus = {
+      mode: (status && status.mode) || (lastStatus && lastStatus.mode) || 'local-only',
+      message: (status && status.message) || (lastStatus && lastStatus.message) || '',
+      onlineCount: (status && status.onlineCount != null) ? status.onlineCount
+        : (lastStatus ? lastStatus.onlineCount : null)
+    };
+    renderSyncStatus();
+  }
+  function updateSyncLine() { renderSyncStatus(); }
+  function markPending(on) { if (on) { pendingWrites++; updateSyncLine(); } }
 
   /* ---------- theme (dark is the default) ---------- */
   var THEME_KEY = 'msk-review-theme';
@@ -1080,4 +1201,28 @@
   /* ---------- init ---------- */
   initTheme();
   renderAll();
+
+  /* API used by the optional sync.js module (Firebase). If the module
+   * never reports a sync status (CDN blocked, no network, module
+   * failed to load), show the honest local-only banner after a short
+   * wait instead of leaving the "connecting…" text forever. The
+   * timeout is overridable for tests via window.MSK_SYNC_TIMEOUT_MS. */
+  window.MSK_APP = {
+    getBank: function () {
+      var b = bankSnapshot();
+      b.updatedAt = Date.now();
+      b.updatedBy = (window.MSK_SYNC && window.MSK_SYNC.uid) || 'local';
+      return b;
+    },
+    getSeedBank: seedBankForSync,
+    decideSeed: decideSeed,
+    applyRemote: applyRemote,
+    setSyncStatus: setSyncStatus,
+    markPending: markPending
+  };
+  setTimeout(function () {
+    if (!syncStatusReceived) {
+      setSyncStatus({ mode: 'local-only', message: 'المزامنة غير متاحة حاليًا — تعمل محليًا فقط (التغييرات محفوظة في هذا المتصفح ولن تظهر في المتصفحات الأخرى).' });
+    }
+  }, (typeof window.MSK_SYNC_TIMEOUT_MS === 'number' ? window.MSK_SYNC_TIMEOUT_MS : 4000));
 })();

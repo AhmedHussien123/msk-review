@@ -1,0 +1,192 @@
+/* MSK Review — Firebase Realtime Database sync (shared question bank).
+ * Static no-build-step site: the Firebase modular SDK (v10.12.2) is loaded
+ * from the Google CDN via dynamic import. This module is optional: if the
+ * CDN is unreachable, anonymous auth is not enabled, or anything else
+ * fails, the site keeps working on its localStorage cache only and tells
+ * the user so (app.js shows the local-only banner after a timeout).
+ *
+ * Data model in RTDB, path /bank:
+ *   { questions: [...], trash: [...], updatedAt: <ms>, updatedBy: <anon uid> }
+ * Rules (saved in the Firebase console, NOT in this repo):
+ *   {".read": true, ".write": "auth != null && newData.exists()"}
+ * — anyone can read; only signed-in (anonymous) users can write; a write
+ * of null (a delete) is rejected, so "delete" in the app always means
+ * "move to trash", never a real delete.
+ *
+ * Writes are last-writer-wins on the whole /bank object. The Firebase SDK
+ * queues writes made while offline and sends them on reconnect.
+ * Test hook: if window.MSK_DISABLE_SYNC is truthy (used by the jsdom
+ * smoke test, which has no network), this module does nothing at all and
+ * the site stays in local-only mode. */
+
+(function () {
+  'use strict';
+
+  var FB_VERSION = '10.12.2';
+  var FB_BASE = 'https://www.gstatic.com/firebasejs/' + FB_VERSION + '/';
+  var BANK_PATH = 'bank';
+  var PRESENCE_PATH = 'presence';
+
+  function app() { return window.MSK_APP || null; }
+
+  function setStatus(status) {
+    var a = app();
+    if (a && a.setSyncStatus) a.setSyncStatus(status);
+  }
+
+  function waitForApp(timeoutMs) {
+    return new Promise(function (resolve) {
+      var start = Date.now();
+      (function poll() {
+        if (window.MSK_APP) return resolve(window.MSK_APP);
+        if (Date.now() - start > timeoutMs) return resolve(null);
+        setTimeout(poll, 100);
+      })();
+    });
+  }
+
+  async function main() {
+    var a = await waitForApp(10000);
+    if (!a) return; // app.js never loaded; its fallback timer handles the banner.
+    if (window.MSK_DISABLE_SYNC) {
+      setStatus({ mode: 'local-only', message: 'المزامنة معطّلة في هذه الصفحة — تعمل محليًا فقط.' });
+      return;
+    }
+    var config = window.MSK_FIREBASE_CONFIG;
+    if (!config || !config.databaseURL) {
+      setStatus({ mode: 'local-only', message: 'المزامنة غير متاحة حاليًا — تعمل محليًا فقط (لا يوجد إعداد Firebase).' });
+      return;
+    }
+
+    var fbApp, fbAuth, fbDb;
+    try {
+      var appMod = await import(FB_BASE + 'firebase-app.js');
+      var authMod = await import(FB_BASE + 'firebase-auth.js');
+      var dbMod = await import(FB_BASE + 'firebase-database.js');
+      fbApp = appMod.initializeApp(config);
+      fbAuth = authMod;
+      fbDb = dbMod;
+    } catch (e) {
+      // CDN unreachable (offline / blocked): stay local-only, say so.
+      setStatus({ mode: 'local-only', message: 'تعذر تحميل مكتبة Firebase (لا يوجد اتصال بالإنترنت؟) — تعمل محليًا فقط، والتغييرات محفوظة في هذا المتصفح.' });
+      return;
+    }
+
+    setStatus({ mode: 'connecting', message: 'جارٍ الاتصال بالمزامنة…' });
+
+    var auth, db;
+    try {
+      auth = fbAuth.getAuth(fbApp);
+      db = fbDb.getDatabase(fbApp, config.databaseURL);
+    } catch (e) {
+      setStatus({ mode: 'local-only', message: 'تعذر تهيئة Firebase — تعمل محليًا فقط.' });
+      return;
+    }
+
+    // --- anonymous sign-in (required for writes by the RTDB rules) ---
+    var user;
+    try {
+      var cred = await fbAuth.signInAnonymously(auth);
+      user = cred.user;
+    } catch (e) {
+      var code = (e && e.code) || '';
+      if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+        setStatus({
+          mode: 'error',
+          message: 'تسجيل الدخول المجهول (Anonymous) غير مفعّل في Firebase — فعّله من Firebase Console > Authentication > Sign-in method > Anonymous، ثم أعد تحميل الصفحة. حتى ذلك الحين، التغييرات محفوظة محليًا فقط.'
+        });
+      } else {
+        setStatus({ mode: 'local-only', message: 'تعذر تسجيل الدخول للمزامنة (' + code + ') — تعمل محليًا فقط.' });
+      }
+      return;
+    }
+
+    var uid = user.uid;
+    var bankRef = fbDb.ref(db, BANK_PATH);
+
+    // Expose the push hook app.js calls (debounced) after every local change.
+    window.MSK_SYNC = {
+      uid: uid,
+      ready: true,
+      pushBank: function (bank) {
+        var payload = {
+          questions: bank.questions || [],
+          trash: bank.trash || [],
+          updatedAt: Date.now(),
+          updatedBy: uid
+        };
+        window.MSK_APP && window.MSK_APP.markPending && window.MSK_APP.markPending(true);
+        return fbDb.set(bankRef, payload).catch(function (err) {
+          // Permission denied (rules) or network error: the SDK retries
+          // network failures itself; surface a rules error clearly.
+          if (err && err.code === 'PERMISSION_DENIED') {
+            setStatus({ mode: 'error', message: 'رفضت قاعدة البيانات الكتابة (PERMISSION_DENIED) — تحقق من قواعد Realtime Database وأن تسجيل الدخول المجهول مفعّل.' });
+          }
+        });
+      }
+    };
+
+    // --- connectivity indicator (RTDB's special .info/connected) ---
+    var connected = false;
+    fbDb.onValue(fbDb.ref(db, '.info/connected'), function (snap) {
+      connected = !!snap.val();
+      setStatus(connected
+        ? { mode: 'online', message: 'متصل — البيانات تتزامن لحظيًا بين كل المتصفحات المفتوحة.' }
+        : { mode: 'offline', message: 'غير متصل — التغييرات محفوظة محليًا وستتزامن عند عودة الاتصال.' });
+    });
+    window.addEventListener('online', function () {
+      setStatus({ mode: 'online', message: 'عاد الاتصال — جارٍ مزامنة التغييرات…' });
+    });
+    window.addEventListener('offline', function () {
+      setStatus({ mode: 'offline', message: 'غير متصل — التغييرات محفوظة محليًا وستتزامن عند عودة الاتصال.' });
+    });
+
+    // --- presence: /presence/<uid>, removed automatically on disconnect ---
+    try {
+      var myPresence = fbDb.ref(db, PRESENCE_PATH + '/' + uid);
+      fbDb.onDisconnect(myPresence).remove();
+      fbDb.set(myPresence, { online: true, ts: fbDb.serverTimestamp() });
+      fbDb.onValue(fbDb.ref(db, PRESENCE_PATH), function (snap) {
+        var val = snap.val() || {};
+        var n = Object.keys(val).length;
+        setStatus({ mode: connected ? 'online' : 'offline', onlineCount: n });
+      });
+    } catch (e) {
+      // Presence is best-effort: if it fails, sync still works without it.
+    }
+
+    // --- seed once if /bank is empty, then listen live ---
+    try {
+      var snap = await fbDb.get(bankRef);
+      if (!snap.exists()) {
+        var decision = a.decideSeed(null);
+        if (decision.seed) {
+          var res = await fbDb.runTransaction(bankRef, function (current) {
+            // Pure: return the seed only when the bank is still empty.
+            // If another browser seeded first, current is non-null and
+            // the transaction returns it unchanged (no overwrite).
+            if (current == null) return decision.bank;
+            return current;
+          });
+          if (!res.committed) {
+            // Another writer won the race; the listener below will deliver it.
+          }
+        }
+      }
+    } catch (e) {
+      setStatus({ mode: 'local-only', message: 'تعذر قراءة البنك المشترك — تعمل محليًا فقط.' });
+      return;
+    }
+
+    // --- live sync: every change to /bank re-renders this browser ---
+    fbDb.onValue(bankRef, function (snap) {
+      var val = snap.val();
+      if (!val) return; // bank deleted (rules forbid it) — ignore.
+      a.applyRemote(val);
+    });
+  }
+
+  main().catch(function () {
+    setStatus({ mode: 'local-only', message: 'المزامنة غير متاحة حاليًا — تعمل محليًا فقط.' });
+  });
+})();

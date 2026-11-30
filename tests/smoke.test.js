@@ -1,6 +1,9 @@
 /* MSK Review static site — jsdom smoke test.
  * Self-contained: starts a local static server for the site directory,
- * loads the page in jsdom, and checks the behaviours the audit required.
+ * loads the page in jsdom, and checks the behaviours the audit required,
+ * plus the Firebase sync plumbing in OFFLINE mode (no network):
+ * the Firebase module is disabled in tests via window.MSK_DISABLE_SYNC,
+ * so the site must fall back to its localStorage cache and say so.
  * Run: npm install && npm test   (from the repository root) */
 const http = require('http');
 const fs = require('fs');
@@ -33,6 +36,11 @@ async function loadPage(port, seedStorage) {
     resources: 'usable',
     pretendToBeVisual: true,
     beforeParse(window) {
+      // Tests run OFFLINE: never let the page touch the real Firebase
+      // project (no network in the test, and no test may write to /bank).
+      window.MSK_DISABLE_SYNC = true;
+      // Make the local-only fallback banner appear fast in tests.
+      window.MSK_SYNC_TIMEOUT_MS = 150;
       if (seedStorage) {
         Object.keys(seedStorage).forEach((k) => window.localStorage.setItem(k, seedStorage[k]));
       }
@@ -208,6 +216,45 @@ async function loadPage(port, seedStorage) {
     check('theme toggle switches to light', document.documentElement.getAttribute('data-theme') === 'light' && window.localStorage.getItem('msk-review-theme') === 'light');
     click($('themeBtn')); // back to dark
     check('theme toggle switches back to dark', document.documentElement.getAttribute('data-theme') === 'dark');
+
+    // --- 11. Firebase sync plumbing, OFFLINE (no network in this test) ---
+    // NOTE: sections 9+ run on the RELOADED page (dom2/w2), because the
+    // original page (dom) still has the file deleted (total 0) from
+    // section 8. Use $2/w2 here, not $/window.
+    const setSearch2 = (v) => {
+      const inp = $2('searchInput'); inp.value = v;
+      inp.dispatchEvent(new w2.Event('input', { bubbles: true }));
+    };
+    await sleep(600); // let the 150ms local-only fallback timer fire
+    check('Firebase config is present (public client config)', !!w2.MSK_FIREBASE_CONFIG && w2.MSK_FIREBASE_CONFIG.projectId === 'msk-review-52ea4' && w2.MSK_FIREBASE_CONFIG.databaseURL === 'https://msk-review-52ea4-default-rtdb.firebaseio.com', w2.MSK_FIREBASE_CONFIG && w2.MSK_FIREBASE_CONFIG.projectId);
+    check('MSK_APP sync API is exposed', typeof w2.MSK_APP === 'object' && typeof w2.MSK_APP.decideSeed === 'function' && typeof w2.MSK_APP.applyRemote === 'function' && typeof w2.MSK_APP.setSyncStatus === 'function' && typeof w2.MSK_APP.getBank === 'function');
+    check('offline fallback banner says local-only', $2('syncStatusText').textContent.indexOf('تعمل محليًا فقط') !== -1, $2('syncStatusText').textContent.slice(0, 80));
+    check('seed decision: empty bank seeds', w2.MSK_APP.decideSeed(null).seed === true && w2.MSK_APP.decideSeed({ questions: [] }).seed === true);
+    check('seed decision: existing bank never overwritten', w2.MSK_APP.decideSeed({ questions: [{ qid: 'X' }] }).seed === false);
+    check('seed bank has the 15 Arm questions', w2.MSK_APP.decideSeed(null).bank.questions.length === 15);
+    // setSyncStatus renders the online state with the online count.
+    w2.MSK_APP.setSyncStatus({ mode: 'online', onlineCount: 2, message: 'متصل — اختبار.' });
+    check('setSyncStatus renders online + count', $2('syncNotice').classList.contains('sync-online') && $2('syncStatusText').textContent.indexOf('2') !== -1, $2('syncStatusText').textContent.slice(0, 80));
+    // applyRemote: a remote edit replaces the bank but keeps the user
+    // on the same question (position by qid) and updates the cache.
+    // First reset the filters (section 9 left them on wrongSource/ARM-003).
+    $2('filterSelect').value = 'all';
+    $2('filterSelect').dispatchEvent(new w2.Event('change', { bubbles: true }));
+    setSearch2('');
+    await sleep(50);
+    check('reset to all questions shows ARM-001', $2('qidLabel').textContent === 'ARM-001', $2('qidLabel').textContent);
+    const beforeBank = w2.MSK_APP.getBank();
+    const remoteBank = JSON.parse(JSON.stringify(beforeBank));
+    remoteBank.questions[0].question = 'REMOTE EDIT — سؤال معدل من متصفح آخر';
+    w2.MSK_APP.applyRemote(remoteBank);
+    await sleep(50);
+    check('applyRemote keeps current question ARM-001', $2('qidLabel').textContent === 'ARM-001', $2('qidLabel').textContent);
+    check('applyRemote shows the remote edit', $2('questionCard').textContent.indexOf('REMOTE EDIT') !== -1);
+    check('applyRemote updates the localStorage cache', (w2.localStorage.getItem('msk-review-v1') || '').indexOf('REMOTE EDIT') !== -1);
+    check('applyRemote restores original bank without moving position', (function () {
+      w2.MSK_APP.applyRemote(beforeBank);
+      return $2('qidLabel').textContent === 'ARM-001';
+    })());
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
