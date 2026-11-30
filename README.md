@@ -60,10 +60,50 @@ the verified Excel classification (Muscles 5 / Nerves 4 / Surface 3 / Bones 1).
   (real downloads), from **approved questions only**, grouped by
   chapter/sub-chapter, numbering restarting at 1 per chapter group, source
   under each question, correct option red **only** in the Answers version.
+  **Limb-aware:** one Questions file and one Answers file per limb that has
+  approved questions — `MSK_UL_Questions.docx` / `MSK_UL_Answers.docx`,
+  `MSK_LL_Questions.docx` / `MSK_LL_Answers.docx` (current data is UL only,
+  so 2 files). The preview shows the limb and file name of each file.
   Downloads use the `docx` library from a CDN
   (`https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js`); if the
   CDN/library is unavailable, the site falls back to a Word-compatible `.doc`
   (HTML) download and says so — it never fails silently.
+- **Keep/Remove affects Word export:** a duplicate-group question whose keep
+  decision is `Remove` is EXCLUDED from Word preview and downloads (both
+  versions) even if it is approved. `Keep` and `Undecided` are included if
+  approved. The preview lists the excluded approved-but-Removed questions
+  with their qids. The decision can be set from the duplicate-group view
+  (Keep / Remove / Undecided buttons) or from the edit modal.
+- **Trash / سلة المحذوفات:** deleting a file moves its questions (with
+  approvals) into a trash stored in `localStorage` under
+  `msk-review-trash-v1`, with the deletion date. The trash section lists
+  trashed files with a "استرجاع" (restore) button per file; restoring puts
+  the file back with questions and approvals intact — even after a reload.
+  Undo (Ctrl+Z) still works in-session as before. The JSON backup also
+  includes the trash; Reset clears it too.
+- **Source answer editing:** the edit modal has "إجابة المصدر" (letter A–F
+  or empty) and "حالة إجابة المصدر" (Missing / Correct / Wrong / Unverified).
+  The card always shows Source Answer + Status. The "إجابة المصدر غلط"
+  filter matches questions whose status is Wrong. No source answers are
+  invented: the 15 Arm questions stay empty/Missing because the Arm file
+  is unsolved in the source.
+- **Dashboard definitions (same as the Space):** progress % is the share of
+  questions with NO open issue — approved AND reviewStatus is not
+  "Needs Review"/"Disputed" AND no undecided duplicate keep decision AND
+  not held out. "محتاجة قرار" = unapproved + Disputed + Needs Review +
+  undecided duplicate groups. The dashboard lists the remaining open
+  issues by qid under the counters, so it can never show 100% while
+  issues remain. With the current seed: 11/15 done (73%) — ARM-003 and
+  ARM-011 need review, and DG-BICEPS-ORIGIN (ARM-001 + ARM-009) is still
+  undecided.
+- Arabic plural counts (1 سؤال، 2 سؤالان، 3+ أسئلة); the chapter filter
+  shows only chapters that have questions; filter labels are Arabic;
+  the toast sits at the top and never blocks clicks; the header follows
+  the theme (light in light mode, dark in dark mode).
+- Typo fixes in the seed data (originals recorded in each question's
+  notes): INCORRET → INCORRECT (ARM-003), elbowjoint → elbow joint and
+  intermuscularseptum → intermuscular septum (ARM-011), theforearm →
+  the forearm (ARM-012), line connections → line connecting (ARM-013).
 - "أضف ملف" upload: JSON import (same shape as `data.js`; imported questions
   start unapproved, source name taken from the input field).
 - Share button: copies the site link (`location.href`).
@@ -111,6 +151,19 @@ do that without a server/database.
    with team members who have Muse. The static site has a public link anyone
    can open, but each opener gets an independent copy (see above).
 
+## Running the tests
+
+```bash
+npm install
+npm test
+```
+
+The smoke test (`tests/smoke.test.js`, jsdom) starts its own local server,
+loads the page, and checks: rendering, dark default, confirm modal
+Escape/backdrop/cancel, approve → undo, edit rejecting <4 options,
+Keep/Remove excluding a question from the Word preview, delete → reload →
+restore from trash, and the source-answer (Wrong) filter.
+
 ## Files
 
 | File | Purpose |
@@ -119,6 +172,7 @@ do that without a server/database.
 | `styles.css` | All styling (system fonts only) |
 | `app.js` | All logic: review, filters, approval, undo, edit, files, Word export |
 | `data.js` | Seeded question bank (15 Arm questions) |
+| `tests/` | jsdom smoke test + `package.json` (devDependency: jsdom only) |
 | `README.md` | This file |
 | `.nojekyll` | Lets GitHub Pages serve files as-is |
 

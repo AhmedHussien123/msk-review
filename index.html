@@ -46,6 +46,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
   <section class="card dashboard" aria-label="لوحة المتابعة">
     <h2>لوحة المتابعة</h2>
     <div class="counts" id="counts"></div>
+    <div id="openIssues"></div>
     <button id="chapterCountsBtn" type="button" class="secondary">عرض العدّادات حسب الشابتر</button>
     <div id="chapterCounts" class="chapter-counts" hidden></div>
   </section>
@@ -57,10 +58,10 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
         <select id="filterSelect">
           <option value="all">كل الأسئلة</option>
           <option value="needsDecision">محتاجة قرار</option>
-          <option value="disputed">متنازع عليها (Disputed)</option>
+          <option value="disputed">متنازع عليها</option>
           <option value="needsReview">محتاجة مراجعة</option>
           <option value="duplicates">مجموعات مكررة</option>
-          <option value="heldOut">مستبعدة (Held Out)</option>
+          <option value="heldOut">مستبعدة</option>
           <option value="approved">المعتمدة</option>
           <option value="flagged">المُعلَّمة للمراجعة</option>
           <option value="wrongSource">إجابة المصدر غلط</option>
@@ -117,10 +118,20 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
     <div id="filesList" class="files-list" hidden></div>
   </section>
 
+  <!-- Trash (deleted files, restorable after reload) -->
+  <section class="card trash" aria-label="سلة المحذوفات">
+    <div class="files-head">
+      <h2>ملفات محذوفة / سلة المحذوفات</h2>
+      <button id="trashToggleBtn" type="button" class="secondary" aria-expanded="false">عرض سلة المحذوفات (فاضية)</button>
+    </div>
+    <p class="muted">الملفات المحذوفة بتتحفظ هنا (بأسئلتها واعتمادها) حتى بعد إعادة تحميل الصفحة، وتقدر تسترجع أي ملف بزر "استرجاع".</p>
+    <div id="trashList" class="files-list" hidden></div>
+  </section>
+
   <!-- Word files -->
   <section class="card word-section" aria-label="ملفات الوورد">
     <h2>ملفات الوورد</h2>
-    <p class="muted">تُنشأ من الأسئلة المعتمدة فقط، مرتبة حسب الشابتر، والترقيم يبدأ من 1 في كل شابتر (كبير أو صغير).</p>
+    <p class="muted">تُنشأ من الأسئلة المعتمدة فقط — ويُستبعد منها أي سؤال قرار الاحتفاظ له Remove، حتى لو معتمد. ملف أسئلة وملف إجابات لكل طرف (UL / LL) فيه أسئلة معتمدة، مرتبة حسب الشابتر، والترقيم يبدأ من 1 في كل شابتر (كبير أو صغير).</p>
     <div class="word-buttons">
       <button id="previewWordBtn" type="button">معاينة ملفات الوورد</button>
       <button id="downloadWordBtn" type="button">تنزيل ملفات الوورد</button>
@@ -182,6 +193,12 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           <option value="A">A</option><option value="B">B</option><option value="C">C</option>
           <option value="D">D</option><option value="E">E</option><option value="F">F</option>
         </select>
+      </label>
+      <label>إجابة المصدر:
+        <select id="editSourceAnswer"></select>
+      </label>
+      <label>حالة إجابة المصدر:
+        <select id="editSourceStatus"></select>
       </label>
       <label>حالة المراجعة:
         <select id="editReview">

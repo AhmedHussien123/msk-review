@@ -11,8 +11,9 @@
   --red: #c0392b; --red-dark: #a93226; --red-bg: #fdecea;
   --amber: #8a6d00; --amber-bg: #fff7cc;
   --blue-bg: #e8f2fb;
-  --topbar-bg: #12324a; --topbar-text: #ffffff; --topbar-muted: #cfe3ef;
-  --progress-track: rgba(255, 255, 255, .2); --progress-fill: #4cc38a;
+  /* Light mode: the header is light too (it must follow the theme). */
+  --topbar-bg: #dbe9f3; --topbar-text: #12324a; --topbar-muted: #3d5a70;
+  --progress-track: rgba(18, 50, 74, .18); --progress-fill: #1a7f37;
   --input-bg: #ffffff; --input-text: #1c2430;
   --secondary-bg: #eef1f4; --secondary-bg-hover: #e2e7eb;
   --tab-bg: #eef1f4; --modal-bg: #ffffff; --toast-bg: #12324a; --toast-text: #ffffff;
@@ -152,5 +153,11 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .word-preview .wp-opt { margin: 2px 0 2px 16px; }
 .word-preview .wp-opt.correct { color: var(--red); font-weight: 700; }
 .word-preview .wp-source { font-size: 12px; color: var(--muted); }
-.toast { position: fixed; bottom: 20px; right: 50%; transform: translateX(50%); background: var(--toast-bg); color: var(--toast-text); padding: 10px 18px; border-radius: 999px; z-index: 100; max-width: 90vw; text-align: center; }
+/* Toast sits at the TOP and never intercepts clicks, so it can never
+ * cover (and block) buttons at the bottom of the screen. */
+.toast { position: fixed; top: 12px; right: 50%; transform: translateX(50%); background: var(--toast-bg); color: var(--toast-text); padding: 10px 18px; border-radius: 999px; z-index: 200; max-width: 90vw; text-align: center; pointer-events: none; }
+.open-issues { background: var(--amber-bg); border: 1px solid var(--notice-border); border-radius: 8px; padding: 10px 12px; font-size: 14px; margin: 0 0 12px; }
+.open-issues.done { background: var(--green-bg); border-color: var(--green); color: var(--green); }
+.excluded-note { background: var(--amber-bg); border: 1px solid var(--notice-border); border-radius: 8px; padding: 10px 12px; font-size: 14px; }
+.trash-row { border-style: dashed; }
 .empty { text-align: center; color: var(--muted); padding: 24px 0; }

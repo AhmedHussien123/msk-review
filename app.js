@@ -1,11 +1,16 @@
 /* MSK Review — static site.
  * All state lives in localStorage under key "msk-review-v1".
+ * Deleted files live in a separate trash key "msk-review-trash-v1"
+ * so a deleted file can be restored even after a reload.
  * Data is PER BROWSER: edits/approvals do NOT sync between users.
- * Only code changes via GitHub are shared. See README.md. */
+ * Only code changes via GitHub are shared. See README.md.
+ * NOTE: there is deliberately NO shared bank / backend here — that
+ * needs a server + the user's account decision (see README.md). */
 (function () {
   'use strict';
 
   var STORAGE_KEY = 'msk-review-v1';
+  var TRASH_KEY = 'msk-review-trash-v1';
   var CHAPTERS = [
     'Bones', 'Muscles', 'Joints', 'Blood Supply',
     'Nerves & Dermatomes', 'Specials',
@@ -13,6 +18,7 @@
   ];
   var REVIEW_STATUSES = ['New', 'Verified', 'Needs Review', 'Disputed'];
   var KEEP_OPTIONS = ['Undecided', 'Keep', 'Remove'];
+  var SOURCE_STATUSES = ['Missing', 'Correct', 'Wrong', 'Unverified'];
 
   /* ---------- helpers ---------- */
   function $(id) { return document.getElementById(id); }
@@ -26,6 +32,13 @@
     var t = $('toast'); t.textContent = msg; t.hidden = false;
     clearTimeout(t._timer);
     t._timer = setTimeout(function () { t.hidden = true; }, 3500);
+  }
+  /* Correct Arabic count of questions: 1 سؤال، 2 سؤالان، 3+ أسئلة. */
+  function qCount(n) {
+    n = Number(n) || 0;
+    if (n === 1) return '1 سؤال';
+    if (n === 2) return '2 سؤالان';
+    return n + ' أسئلة';
   }
   function downloadBlob(blob, filename) {
     var a = document.createElement('a');
@@ -50,6 +63,10 @@
     return q.chapter && q.chapter.trim() ? q.chapter : 'غير مصنف';
   }
   function isUnclassified(q) { return !q.chapter || !q.chapter.trim(); }
+  function displayLimb(q) { return (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL'; }
+  function limbLabel(limb) {
+    return limb === 'UL' ? 'Upper Limb (UL)' : limb === 'LL' ? 'Lower Limb (LL)' : limb;
+  }
   function optionsOf(q) {
     var out = [];
     ['A','B','C','D','E','F'].forEach(function (L) {
@@ -58,8 +75,21 @@
     });
     return out;
   }
+  function isDupUndecided(q) {
+    return !!q.duplicateGroup && q.keepDecision !== 'Keep' && q.keepDecision !== 'Remove';
+  }
+  function hasOpenIssue(q) {
+    // A question is "done" only if it is approved AND has no open issue:
+    // not Needs Review, not Disputed, no undecided duplicate decision,
+    // and not held out. (Same definitions as the Space.)
+    return !q.approved || q.reviewStatus === 'Disputed' || q.reviewStatus === 'Needs Review'
+      || isDupUndecided(q) || !!q.heldOut;
+  }
   function needsDecision(q) {
-    return !q.approved || q.reviewStatus === 'Disputed' || q.reviewStatus === 'Needs Review';
+    // Same definition as the Space: unapproved + Disputed + Needs Review
+    // + undecided duplicate-group decisions.
+    return !q.approved || q.reviewStatus === 'Disputed' || q.reviewStatus === 'Needs Review'
+      || isDupUndecided(q);
   }
 
   /* ---------- state ---------- */
@@ -82,6 +112,17 @@
   function saveState() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage full/blocked */ }
   }
+  function loadTrash() {
+    try {
+      var raw = localStorage.getItem(TRASH_KEY);
+      if (!raw) return [];
+      var t = JSON.parse(raw);
+      return Array.isArray(t) ? t : [];
+    } catch (e) { return []; }
+  }
+  function saveTrash() {
+    try { localStorage.setItem(TRASH_KEY, JSON.stringify(trash)); } catch (e) { /* storage full/blocked */ }
+  }
 
   /* ---------- theme (dark is the default) ---------- */
   var THEME_KEY = 'msk-review-theme';
@@ -99,6 +140,21 @@
   }
 
   var state = loadState();
+  var trash = loadTrash();
+  // One-time migration: deleted files that were stored inside the old
+  // state.deletedFiles array (no restore UI) move into the trash key.
+  if (state.deletedFiles && state.deletedFiles.length) {
+    state.deletedFiles.forEach(function (entry) {
+      trash.push({
+        sourceFile: entry.sourceFile,
+        source: entry.source || '',
+        questions: entry.questions || [],
+        deletedAt: entry.deletedAt || new Date().toISOString()
+      });
+    });
+    state.deletedFiles = [];
+    saveState(); saveTrash();
+  }
   var undoStack = [];
   var currentIndex = 0;          // index into filtered list
   var detailsOpen = false;
@@ -111,14 +167,16 @@
   var pendingJsonFile = null;
 
   function pushUndo() {
-    undoStack.push(JSON.stringify(state));
+    undoStack.push(JSON.stringify({ state: state, trash: trash }));
     if (undoStack.length > 50) undoStack.shift();
   }
   function doUndo() {
     if (!undoStack.length) { toast('لا يوجد شيء للتراجع عنه'); return; }
-    state = JSON.parse(undoStack.pop());
+    var snap = JSON.parse(undoStack.pop());
+    state = snap.state;
+    trash = snap.trash || [];
     currentIndex = 0;
-    saveState(); renderAll();
+    saveState(); saveTrash(); renderAll();
     toast('تم التراجع عن آخر تغيير');
   }
 
@@ -168,6 +226,7 @@
     return {
       total: qs.length,
       approved: qs.filter(function (q) { return q.approved; }).length,
+      done: qs.filter(function (q) { return !hasOpenIssue(q); }).length,
       needsDecision: qs.filter(needsDecision).length,
       needsReview: qs.filter(function (q) { return q.reviewStatus === 'Needs Review'; }).length,
       disputed: qs.filter(function (q) { return q.reviewStatus === 'Disputed'; }).length,
@@ -177,6 +236,20 @@
       heldOut: qs.filter(function (q) { return !!q.heldOut; }).length
     };
   }
+  /* Human-readable list of what is still open, by qid. */
+  function openIssues() {
+    var qs = state.questions;
+    var review = qs.filter(function (q) { return q.reviewStatus === 'Needs Review'; }).map(function (q) { return q.qid; });
+    var disputed = qs.filter(function (q) { return q.reviewStatus === 'Disputed'; }).map(function (q) { return q.qid; });
+    var unapproved = qs.filter(function (q) { return !q.approved; }).map(function (q) { return q.qid; });
+    var dupGroups = {};
+    qs.forEach(function (q) { if (isDupUndecided(q)) dupGroups[q.duplicateGroup] = true; });
+    var held = qs.filter(function (q) { return !!q.heldOut; }).map(function (q) { return q.qid; });
+    return {
+      review: review, disputed: disputed, unapproved: unapproved,
+      dupGroups: Object.keys(dupGroups), heldOut: held
+    };
+  }
 
   /* ---------- rendering ---------- */
   function renderCounts() {
@@ -184,15 +257,36 @@
     var items = [
       ['المجموع', c.total], ['المعتمدة', c.approved], ['محتاجة قرار', c.needsDecision],
       ['محتاجة مراجعة', c.needsReview], ['متنازع عليها', c.disputed],
-      ['مجموعات مكررة', c.dupGroups + ' (' + c.dupRows + ' سؤال)'],
+      ['مجموعات مكررة', c.dupGroups + ' (' + qCount(c.dupRows) + ')'],
       ['غير مصنف', c.unclassified], ['مستبعدة', c.heldOut]
     ];
     $('counts').innerHTML = items.map(function (it) {
       return '<div class="count"><b>' + esc(it[1]) + '</b><span>' + esc(it[0]) + '</span></div>';
     }).join('');
-    var pct = c.total ? Math.round(100 * c.approved / c.total) : 0;
+    // Progress = share of questions with NO open issue (approved AND not
+    // Needs Review/Disputed AND no undecided duplicate decision AND not
+    // held out). It can never be 100% while open issues exist.
+    var pct = c.total ? Math.round(100 * c.done / c.total) : 0;
     $('progressBar').style.width = pct + '%';
-    $('progressText').textContent = 'الاعتماد: ' + c.approved + ' من ' + c.total + ' (' + pct + '٪)';
+    $('progressText').textContent = 'مكتمل بدون مشاكل مفتوحة: ' + c.done + ' من ' + c.total + ' (' + pct + '٪)' +
+      ' • المعتمدة: ' + c.approved + ' من ' + c.total;
+    renderOpenIssues();
+  }
+  function renderOpenIssues() {
+    var box = $('openIssues');
+    if (!box) return;
+    var o = openIssues();
+    var parts = [];
+    if (o.review.length) parts.push(o.review.join(' و ') + ' محتاجين مراجعة');
+    if (o.disputed.length) parts.push(o.disputed.join(' و ') + ' متنازع عليها');
+    if (o.dupGroups.length) parts.push('مجموعة ' + o.dupGroups.join(' و ') + ' لسه متقررش Keep/Remove');
+    if (o.unapproved.length) parts.push(o.unapproved.join(' و ') + ' مش معتمدة');
+    if (o.heldOut.length) parts.push(o.heldOut.join(' و ') + ' مستبعدة');
+    if (!parts.length) {
+      box.innerHTML = '<p class="open-issues done">✓ لا توجد مشاكل مفتوحة — كل الأسئلة مكتملة.</p>';
+      return;
+    }
+    box.innerHTML = '<p class="open-issues"><b>متبقي:</b> ' + esc(parts.join('، ') + '.') + '</p>';
   }
 
   function renderChapterCounts() {
@@ -223,16 +317,17 @@
   function renderFilterOptions() {
     var chSel = $('chapterFilter');
     var cur = chSel.value || 'all';
+    // Only chapters that actually have questions — never show empty ones.
     var chapters = [];
     state.questions.forEach(function (q) {
       if (q.chapter && chapters.indexOf(q.chapter) === -1) chapters.push(q.chapter);
     });
-    CHAPTERS.forEach(function (c) { if (chapters.indexOf(c) === -1) chapters.push(c); });
+    var hasUnclassified = state.questions.some(isUnclassified);
     var html = '<option value="all">كل الشباتر</option>';
     chapters.forEach(function (c) { html += '<option value="' + esc(c) + '">' + esc(c) + '</option>'; });
-    html += '<option value="__unclassified">غير مصنف</option>';
+    if (hasUnclassified) html += '<option value="__unclassified">غير مصنف</option>';
     chSel.innerHTML = html;
-    chSel.value = chapters.indexOf(cur) !== -1 || cur === 'all' || cur === '__unclassified' ? cur : 'all';
+    chSel.value = chapters.indexOf(cur) !== -1 || cur === 'all' || (cur === '__unclassified' && hasUnclassified) ? cur : 'all';
 
     var fSel = $('fileFilter');
     var fcur = fSel.value || 'all';
@@ -270,7 +365,7 @@
     pos.textContent = 'سؤال ' + (currentIndex + 1) + ' من ' + list.length;
     qid.textContent = q.qid;
     var srcAns = (q.sourceAnswer && q.sourceAnswer.trim()) ? esc(q.sourceAnswer) : 'لا توجد إجابة في المصدر';
-    var srcStatus = q.sourceAnswerStatus ? esc(q.sourceAnswerStatus) : 'غير موجودة (Missing)';
+    var srcStatus = (q.sourceAnswerStatus && q.sourceAnswerStatus.trim()) ? esc(q.sourceAnswerStatus) : 'Missing';
     var opts = optionsOf(q).map(function (o) {
       var cls = o.letter === q.correctOption ? ' class="correct"' : '';
       var mark = o.letter === q.correctOption ? ' <span class="correct-mark">✓ الإجابة الصحيحة</span>' : '';
@@ -286,7 +381,8 @@
       '<p class="q-stem">' + esc(q.question) + '</p>' +
       '<ul class="options">' + opts + '</ul>' +
       (q.duplicateGroup ? '<p class="meta-line"><b>مجموعة تكرار:</b> ' + esc(q.duplicateGroup) + ' — ' + esc(q.duplicateType || '') +
-        ' — قرار الاحتفاظ: <b>' + esc(q.keepDecision || 'Undecided') + '</b></p>' : '');
+        ' — قرار الاحتفاظ: <b>' + esc(q.keepDecision || 'Undecided') + '</b>' +
+        (q.keepDecision === 'Remove' ? ' <span class="badge badge-red">مستبعد من الوورد</span>' : '') + '</p>' : '');
     var ap = $('approveBtn');
     ap.textContent = q.approved ? '✓ معتمدة — اضغط للإلغاء' : '✓ اعتماد';
     ap.classList.toggle('approved', !!q.approved);
@@ -301,6 +397,8 @@
     panel.hidden = false;
     var rows = [
       ['الموضوع (Topic)', q.topic], ['سبب الإجابة (Answer_Reason)', q.answerReason],
+      ['إجابة المصدر', q.sourceAnswer || '—'],
+      ['حالة إجابة المصدر', q.sourceAnswerStatus || 'Missing'],
       ['ملاحظات', q.notes], ['ملاحظة التكرار (Variant Note)', q.variantNote],
       ['نوع التكرار', q.duplicateType], ['ملاحظة قرار الاحتفاظ', q.decisionNote],
       ['ملاحظة الاختيارات', q.optionsNote], ['المسؤول (Owner)', q.owner],
@@ -319,6 +417,7 @@
     var members = state.questions.filter(function (x) { return x.duplicateGroup === q.duplicateGroup; });
     panel.innerHTML = '<h3>مجموعة التكرار: ' + esc(q.duplicateGroup) + '</h3>' +
       '<p class="muted">نوع التكرار: ' + esc(q.duplicateType || '—') + '</p>' +
+      '<p class="muted">قرار Remove يستبعد السؤال من ملفات الوورد حتى لو معتمد — وبيظهر في المعاينة كسؤال مستبعد.</p>' +
       '<div class="dup-grid">' + members.map(function (m) {
         var opts = optionsOf(m).map(function (o) {
           return '<div class="wp-opt' + (o.letter === m.correctOption ? ' correct' : '') + '">' +
@@ -329,13 +428,17 @@
           '<p class="muted">ملاحظة التكرار: ' + esc(m.variantNote || '—') + '</p>' +
           '<p>قرار الاحتفاظ: <b>' + esc(m.keepDecision || 'Undecided') + '</b></p>' +
           '<button type="button" class="secondary" data-keep="' + esc(m.qid) + '">احتفاظ (Keep)</button> ' +
-          '<button type="button" class="secondary" data-drop="' + esc(m.qid) + '">استبعاد (Remove)</button></div>';
+          '<button type="button" class="secondary" data-drop="' + esc(m.qid) + '">استبعاد (Remove)</button> ' +
+          '<button type="button" class="secondary" data-undecided="' + esc(m.qid) + '">إلغاء القرار (Undecided)</button></div>';
       }).join('') + '</div>';
     panel.querySelectorAll('[data-keep]').forEach(function (b) {
       b.addEventListener('click', function () { setKeepDecision(b.getAttribute('data-keep'), 'Keep'); });
     });
     panel.querySelectorAll('[data-drop]').forEach(function (b) {
       b.addEventListener('click', function () { setKeepDecision(b.getAttribute('data-drop'), 'Remove'); });
+    });
+    panel.querySelectorAll('[data-undecided]').forEach(function (b) {
+      b.addEventListener('click', function () { setKeepDecision(b.getAttribute('data-undecided'), 'Undecided'); });
     });
   }
 
@@ -345,7 +448,7 @@
     pushUndo();
     q.keepDecision = val;
     saveState(); renderAll();
-    toast(qid + ': قرار الاحتفاظ = ' + val);
+    toast(qid + ': قرار الاحتفاظ = ' + val + (val === 'Remove' ? ' — هيستبعد من ملفات الوورد' : ''));
   }
 
   function renderFiles() {
@@ -362,7 +465,7 @@
           '<button type="button" class="file-name' + (active ? ' active' : '') + '" data-file="' + esc(f.sourceFile) + '">' + esc(f.sourceFile) + '</button>' +
           '<button type="button" class="delete-file-btn" data-delete="' + esc(f.sourceFile) + '">🗑 حذف الملف</button>' +
         '</div>' +
-        '<p class="file-source">المصدر: ' + esc(f.source || '—') + ' • ' + f.count + ' سؤال • ' + f.approved + ' معتمدة</p>' +
+        '<p class="file-source">المصدر: ' + esc(f.source || '—') + ' • ' + qCount(f.count) + ' • ' + f.approved + ' معتمدة</p>' +
       '</div>';
     }).join('');
     list.querySelectorAll('[data-file]').forEach(function (b) {
@@ -378,6 +481,33 @@
     });
   }
 
+  function renderTrash() {
+    var list = $('trashList');
+    var toggle = $('trashToggleBtn');
+    if (!list) return;
+    if (!trash.length) {
+      list.innerHTML = '<p class="empty">سلة المحذوفات فاضية.</p>';
+      if (toggle) toggle.textContent = 'عرض سلة المحذوفات (فاضية)';
+      return;
+    }
+    if (toggle) toggle.textContent = 'عرض سلة المحذوفات (' + trash.length + ' ملف)';
+    list.innerHTML = trash.map(function (entry, idx) {
+      var approved = entry.questions.filter(function (q) { return q.approved; }).length;
+      var when = entry.deletedAt ? new Date(entry.deletedAt).toLocaleString('ar-EG') : '';
+      return '<div class="file-row trash-row">' +
+        '<div class="file-row-top">' +
+          '<span class="file-name">' + esc(entry.sourceFile) + '</span>' +
+          '<button type="button" data-restore="' + idx + '">↩ استرجاع</button>' +
+        '</div>' +
+        '<p class="file-source">المصدر: ' + esc(entry.source || '—') + ' • ' + qCount(entry.questions.length) +
+          ' • ' + approved + ' معتمدة • حُذف في: ' + esc(when) + '</p>' +
+      '</div>';
+    }).join('');
+    list.querySelectorAll('[data-restore]').forEach(function (b) {
+      b.addEventListener('click', function () { restoreFile(Number(b.getAttribute('data-restore'))); });
+    });
+  }
+
   function renderFileBanner() {
     var banner = $('fileBanner');
     if (!currentFile) { banner.hidden = true; return; }
@@ -386,7 +516,7 @@
   }
 
   function renderAll() {
-    renderCounts(); renderChapterCounts(); renderFilterOptions(); renderCard(); renderFiles(); renderFileBanner();
+    renderCounts(); renderChapterCounts(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderFileBanner();
   }
 
   /* ---------- confirm modal ---------- */
@@ -420,25 +550,36 @@
   $('wordCloseXBtn').addEventListener('click', function () { $('wordModal').hidden = true; });
   $('editCloseBtn').addEventListener('click', function () { $('editModal').hidden = true; });
 
-  /* ---------- file delete (soft, undoable) ---------- */
+  /* ---------- file delete (to trash, restorable after reload) ---------- */
   function deleteFile(sourceFile) {
-    askConfirm('حذف الملف', 'متأكد من حذف الملف؟ سيتم حذف كل أسئلة هذا الملف، ويمكنك التراجع من زر "تراجع".', 'أيوه، احذف')
+    askConfirm('حذف الملف', 'متأكد من حذف الملف؟ سيتم نقل كل أسئلة هذا الملف لسلة المحذوفات، ويمكنك استرجاعه من هناك في أي وقت، أو التراجع من زر "تراجع".', 'أيوه، احذف')
       .then(function (ok) {
         if (!ok) return;
         var removed = state.questions.filter(function (q) { return q.sourceFile === sourceFile; });
         if (!removed.length) return;
         pushUndo();
-        state.deletedFiles.push({
+        trash.push({
           sourceFile: sourceFile,
           source: removed[0].source || '',
-          questions: removed
+          questions: removed,
+          deletedAt: new Date().toISOString()
         });
         state.questions = state.questions.filter(function (q) { return q.sourceFile !== sourceFile; });
         if (currentFile === sourceFile) currentFile = null;
         currentIndex = 0;
-        saveState(); renderAll();
-        toast('تم حذف الملف (' + removed.length + ' سؤال). يمكنك التراجع.');
+        saveState(); saveTrash(); renderAll();
+        toast('تم حذف الملف (' + qCount(removed.length) + ') — موجود في سلة المحذوفات ويمكن استرجاعه.');
       });
+  }
+  function restoreFile(idx) {
+    var entry = trash[idx];
+    if (!entry) return;
+    pushUndo();
+    state.questions = state.questions.concat(clone(entry.questions));
+    trash.splice(idx, 1);
+    currentIndex = 0;
+    saveState(); saveTrash(); renderAll();
+    toast('تم استرجاع الملف ' + entry.sourceFile + ' (' + qCount(entry.questions.length) + ') بأسئلته واعتماده.');
   }
 
   /* ---------- navigation / approval ---------- */
@@ -521,6 +662,12 @@
     this.textContent = list.hidden ? 'عرض الملفات' : 'إخفاء الملفات';
     this.setAttribute('aria-expanded', String(!list.hidden));
   });
+  var trashToggle = $('trashToggleBtn');
+  if (trashToggle) trashToggle.addEventListener('click', function () {
+    var list = $('trashList');
+    list.hidden = !list.hidden;
+    this.setAttribute('aria-expanded', String(!list.hidden));
+  });
 
   /* ---------- edit question ---------- */
   var editingQid = null;
@@ -543,6 +690,15 @@
     chSel.value = q.chapter || '';
     $('editSubtopic').value = q.subtopic || '';
     $('editCorrect').value = q.correctOption || 'A';
+    var saSel = $('editSourceAnswer');
+    saSel.innerHTML = '<option value="">(فارغة — لا توجد إجابة في المصدر)</option>' +
+      ['A','B','C','D','E','F'].map(function (L) { return '<option value="' + L + '">' + L + '</option>'; }).join('');
+    saSel.value = q.sourceAnswer || '';
+    var ssSel = $('editSourceStatus');
+    ssSel.innerHTML = SOURCE_STATUSES.map(function (s) {
+      return '<option value="' + s + '">' + s + '</option>';
+    }).join('');
+    ssSel.value = q.sourceAnswerStatus || 'Missing';
     $('editReview').value = q.reviewStatus || 'New';
     $('editKeep').value = q.keepDecision || 'Undecided';
     $('editReason').value = q.answerReason || '';
@@ -583,6 +739,8 @@
     q.chapter = $('editChapter').value;
     q.subtopic = $('editSubtopic').value.trim();
     q.correctOption = correct;
+    q.sourceAnswer = $('editSourceAnswer').value;
+    q.sourceAnswerStatus = $('editSourceStatus').value;
     q.reviewStatus = $('editReview').value;
     q.keepDecision = $('editKeep').value;
     q.answerReason = $('editReason').value.trim();
@@ -595,9 +753,34 @@
     toast('تم حفظ تعديلات ' + q.qid);
   });
 
-  /* ---------- Word files ---------- */
-  function approvedQuestions() {
-    return state.questions.filter(function (q) { return q.approved && !q.heldOut; });
+  /* ---------- Word files (limb-aware) ---------- */
+  // Included in Word: approved AND not held out AND keepDecision is NOT "Remove".
+  function wordQuestions() {
+    return state.questions.filter(function (q) {
+      return q.approved && !q.heldOut && q.keepDecision !== 'Remove';
+    });
+  }
+  // Approved questions excluded ONLY because their keep decision is Remove.
+  function excludedRemoved() {
+    return state.questions.filter(function (q) {
+      return q.approved && !q.heldOut && q.keepDecision === 'Remove';
+    });
+  }
+  function limbsIn(qs) {
+    var order = ['UL', 'LL'];
+    var seen = [];
+    qs.forEach(function (q) {
+      var l = displayLimb(q);
+      if (seen.indexOf(l) === -1) seen.push(l);
+    });
+    seen.sort(function (a, b) {
+      var ia = order.indexOf(a), ib = order.indexOf(b);
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    return seen;
+  }
+  function wordFileName(limb, answersVersion) {
+    return 'MSK_' + limb + '_' + (answersVersion ? 'Answers' : 'Questions') + '.docx';
   }
   function groupForWord(qs) {
     // Group by chapter, then subtopic. Numbering restarts at 1 in each group.
@@ -612,11 +795,11 @@
     });
     return order;
   }
-  function wordHtml(qs, answersVersion) {
+  function wordHtmlForLimb(limb, qs, answersVersion) {
     var groups = groupForWord(qs);
-    var html = '';
+    var html = '<h3>' + esc(limbLabel(limb)) + ' — ' + esc(wordFileName(limb, answersVersion)) + '</h3>';
     groups.forEach(function (g) {
-      html += '<h3>' + esc(g.chapter) + (g.subtopic ? ' — ' + esc(g.subtopic) : '') + '</h3>';
+      html += '<h4>' + esc(g.chapter) + (g.subtopic ? ' — ' + esc(g.subtopic) : '') + '</h4>';
       g.questions.forEach(function (q, i) {
         html += '<div class="wp-q"><b>' + (i + 1) + '. ' + esc(q.question) + '</b>';
         optionsOf(q).forEach(function (o) {
@@ -627,16 +810,34 @@
         html += '<div class="wp-source">المصدر: ' + esc(q.source || '—') + '</div></div>';
       });
     });
-    return html || '<p class="empty">لا توجد أسئلة معتمدة بعد.</p>';
+    return html;
+  }
+  function wordHtml(qs, answersVersion) {
+    var limbs = limbsIn(qs);
+    if (!limbs.length) return '<p class="empty">لا توجد أسئلة معتمدة بعد.</p>';
+    var html = '';
+    var excluded = excludedRemoved();
+    if (excluded.length) {
+      html += '<p class="excluded-note">⚠ تم استبعاد ' + qCount(excluded.length) + ' معتمدة من ملفات الوورد لأن قرار الاحتفاظ لها Remove: ' +
+        esc(excluded.map(function (q) { return q.qid; }).join('، ')) + '.</p>';
+    }
+    limbs.forEach(function (limb) {
+      var lqs = qs.filter(function (q) { return displayLimb(q) === limb; });
+      html += wordHtmlForLimb(limb, lqs, answersVersion);
+    });
+    return html;
   }
   function openWordPreview() {
-    var qs = approvedQuestions();
-    $('wordPreviewMeta').textContent = 'من الأسئلة المعتمدة فقط: ' + qs.length + ' سؤال. الترقيم يبدأ من 1 في كل شابتر. في نسخة الإجابات الإجابة الصحيحة باللون الأحمر فقط.';
+    var qs = wordQuestions();
+    var limbs = limbsIn(qs);
+    var files = limbs.map(function (l) { return wordFileName(l, false) + ' + ' + wordFileName(l, true); }).join('، ');
+    $('wordPreviewMeta').textContent = 'من الأسئلة المعتمدة فقط (ويُستبعد منها أي سؤال قراره Remove): ' + qCount(qs.length) +
+      '. الملفات: ' + (files || 'لا توجد ملفات بعد') + '. الترقيم يبدأ من 1 في كل شابتر. في نسخة الإجابات الإجابة الصحيحة باللون الأحمر فقط.';
     renderWordPreview();
     $('wordModal').hidden = false;
   }
   function renderWordPreview() {
-    var qs = approvedQuestions();
+    var qs = wordQuestions();
     $('tabQuestions').classList.toggle('active', previewTab === 'questions');
     $('tabAnswers').classList.toggle('active', previewTab === 'answers');
     $('wordPreview').innerHTML = wordHtml(qs, previewTab === 'answers');
@@ -647,23 +848,6 @@
   $('wordCloseBtn').addEventListener('click', function () { $('wordModal').hidden = true; });
   $('wordDownloadFromPreview').addEventListener('click', function () { downloadWordFiles(); });
 
-  function wordPlainText(qs, answersVersion) {
-    var groups = groupForWord(qs);
-    var lines = [];
-    groups.forEach(function (g) {
-      lines.push(g.chapter + (g.subtopic ? ' — ' + g.subtopic : ''));
-      lines.push('');
-      g.questions.forEach(function (q, i) {
-        lines.push((i + 1) + '. ' + q.question);
-        optionsOf(q).forEach(function (o) {
-          lines.push('   ' + o.letter + ') ' + o.text + (answersVersion && o.letter === q.correctOption ? '  [correct]' : ''));
-        });
-        lines.push('   المصدر: ' + (q.source || '—'));
-        lines.push('');
-      });
-    });
-    return lines.join('\n');
-  }
   function downloadDocFallback(qs, answersVersion, filenameBase) {
     // Word-compatible .doc (HTML) fallback when the docx CDN/library is unavailable.
     var groups = groupForWord(qs);
@@ -714,18 +898,28 @@
     }
   }
   function downloadWordFiles() {
-    var qs = approvedQuestions();
+    var qs = wordQuestions();
     if (!qs.length) {
       $('wordStatus').textContent = 'لا توجد أسئلة معتمدة بعد — اعتمد أسئلة أولاً.';
       toast('لا توجد أسئلة معتمدة بعد');
       return;
     }
-    var f1 = downloadOneDocx(qs, false, 'MSK_Questions.docx');
-    var f2 = downloadOneDocx(qs, true, 'MSK_Answers.docx');
-    var fmt = (f1 === 'docx' && f2 === 'docx')
-      ? 'تم تنزيل ملفي Word بصيغة .docx (الأسئلة والإجابات).'
-      : 'مكتبة docx غير متاحة، فتم تنزيل الملفين بصيغة .doc المتوافقة مع Word بدلاً من .docx.';
-    $('wordStatus').textContent = fmt + ' عدد الأسئلة: ' + qs.length + ' (معتمدة فقط).';
+    var limbs = limbsIn(qs);
+    var formats = [];
+    var names = [];
+    limbs.forEach(function (limb) {
+      var lqs = qs.filter(function (q) { return displayLimb(q) === limb; });
+      formats.push(downloadOneDocx(lqs, false, wordFileName(limb, false)));
+      formats.push(downloadOneDocx(lqs, true, wordFileName(limb, true)));
+      names.push(wordFileName(limb, false), wordFileName(limb, true));
+    });
+    var allDocx = formats.every(function (f) { return f === 'docx'; });
+    var fmt = allDocx
+      ? 'تم تنزيل ملفات Word بصيغة .docx: ' + names.join('، ') + '.'
+      : 'مكتبة docx غير متاحة، فتم تنزيل الملفات بصيغة .doc المتوافقة مع Word بدلاً من .docx.';
+    var excl = excludedRemoved();
+    if (excl.length) fmt += ' تم استبعاد ' + qCount(excl.length) + ' لأن قرارها Remove (' + excl.map(function (q) { return q.qid; }).join('، ') + ').';
+    $('wordStatus').textContent = fmt + ' عدد الأسئلة: ' + qCount(qs.length) + ' (معتمدة فقط، بدون المستبعدة).';
     toast(fmt);
   }
   $('downloadWordBtn').addEventListener('click', downloadWordFiles);
@@ -762,7 +956,7 @@
     q.source = source || q.source || '';
     q.sourceFile = sourceFile || q.sourceFile || '';
     q.sourceAnswer = q.sourceAnswer || '';
-    q.sourceAnswerStatus = q.sourceAnswerStatus || '';
+    q.sourceAnswerStatus = q.sourceAnswerStatus || 'Missing';
     q.answerReason = q.answerReason || '';
     q.notes = q.notes || '';
     q.topic = q.topic || '';
@@ -775,6 +969,7 @@
     q.owner = q.owner || '';
     q.flagForClaude = q.flagForClaude || '';
     q.heldOut = !!q.heldOut;
+    q.limb = (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL';
     q.approved = false; // imported questions always start unapproved (manual approval only)
     q.approvedBy = '';
     return q;
@@ -798,7 +993,7 @@
     state.questions = state.questions.concat(imported);
     saveState(); renderAll();
     $('jsonFileInput').value = ''; pendingJsonFile = null; $('importJsonBtn').disabled = true;
-    toast('تم استيراد ' + imported.length + ' سؤال من ' + fileName + ' — كلها غير معتمدة.');
+    toast('تم استيراد ' + qCount(imported.length) + ' من ' + fileName + ' — كلها غير معتمدة.');
   }
   $('docFileInput').addEventListener('change', function () {
     var f = this.files[0];
@@ -815,9 +1010,9 @@
       optionA: 'اختيار أ', optionB: 'اختيار ب', optionC: 'اختيار ج', optionD: 'اختيار د',
       optionE: '', optionF: '',
       chapter: 'Muscles', subtopic: 'Serratus & Arm Ms', correctOption: 'A',
-      reviewStatus: 'New', sourceAnswer: '', sourceAnswerStatus: '',
+      reviewStatus: 'New', sourceAnswer: '', sourceAnswerStatus: 'Missing',
       answerReason: '', notes: '', topic: '', duplicateGroup: '', duplicateType: '',
-      variantNote: '', keepDecision: 'Undecided', heldOut: false
+      variantNote: '', keepDecision: 'Undecided', heldOut: false, limb: 'UL'
     }];
     downloadBlob(new Blob([JSON.stringify(template, null, 2)], { type: 'application/json' }), 'msk-import-template.json');
     toast('تم تنزيل قالب JSON للاستيراد');
@@ -825,8 +1020,8 @@
 
   /* ---------- backup / reset ---------- */
   $('exportBtn').addEventListener('click', function () {
-    downloadBlob(new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), questions: state.questions, deletedFiles: state.deletedFiles }, null, 2)], { type: 'application/json' }), 'msk-review-backup.json');
-    toast('تم تصدير نسخة احتياطية JSON');
+    downloadBlob(new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), questions: state.questions, trash: trash }, null, 2)], { type: 'application/json' }), 'msk-review-backup.json');
+    toast('تم تصدير نسخة احتياطية JSON (تشمل سلة المحذوفات)');
   });
   $('backupFileInput').addEventListener('change', function () {
     var f = this.files[0];
@@ -837,17 +1032,17 @@
         var data = JSON.parse(reader.result);
         var arr = Array.isArray(data) ? data : data.questions;
         if (!Array.isArray(arr)) throw new Error('bad');
-        askConfirm('استيراد نسخة احتياطية', 'سيتم استبدال كل الأسئلة الحالية بالنسخة الاحتياطية. متأكد؟', 'أيوه، استبدل')
+        askConfirm('استيراد نسخة احتياطية', 'سيتم استبدال كل الأسئلة الحالية (وسلة المحذوفات) بالنسخة الاحتياطية. متأكد؟', 'أيوه، استبدل')
           .then(function (ok) {
             if (!ok) return;
             pushUndo();
             state.questions = arr.map(function (raw) { return normalizeQuestion(raw, raw.source || '', raw.sourceFile || 'backup.json'); });
             // Backup import keeps the approval flags saved in the backup.
             state.questions.forEach(function (q, i) { q.approved = !!arr[i].approved; });
-            state.deletedFiles = Array.isArray(data.deletedFiles) ? data.deletedFiles : [];
+            trash = Array.isArray(data.trash) ? data.trash : (Array.isArray(data.deletedFiles) ? data.deletedFiles : []);
             currentIndex = 0; currentFile = null;
-            saveState(); renderAll();
-            toast('تم استيراد النسخة الاحتياطية (' + state.questions.length + ' سؤال).');
+            saveState(); saveTrash(); renderAll();
+            toast('تم استيراد النسخة الاحتياطية (' + qCount(state.questions.length) + ').');
           });
       } catch (e) { toast('ملف النسخة الاحتياطية غير صالح.'); }
     };
@@ -855,13 +1050,14 @@
     this.value = '';
   });
   $('resetBtn').addEventListener('click', function () {
-    askConfirm('إعادة تعيين', 'سيتم حذف كل التعديلات والاعتماد والملفات المحذوفة والرجوع للـ 15 سؤال الأصليين. متأكد؟', 'أيوه، أعد التعيين')
+    askConfirm('إعادة تعيين', 'سيتم حذف كل التعديلات والاعتماد والملفات المحذوفة (بما فيها سلة المحذوفات) والرجوع للـ 15 سؤال الأصليين. متأكد؟', 'أيوه، أعد التعيين')
       .then(function (ok) {
         if (!ok) return;
         pushUndo();
         state = seedState();
+        trash = [];
         currentIndex = 0; currentFile = null;
-        saveState(); renderAll();
+        saveState(); saveTrash(); renderAll();
         toast('تمت إعادة التعيين للبيانات الأصلية (15 سؤال).');
       });
   });

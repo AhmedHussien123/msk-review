@@ -1,0 +1,222 @@
+/* MSK Review static site — jsdom smoke test.
+ * Self-contained: starts a local static server for the site directory,
+ * loads the page in jsdom, and checks the behaviours the audit required.
+ * Run: npm install && npm test   (from the repository root) */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { JSDOM } = require('jsdom');
+
+const ROOT = path.resolve(__dirname, '..');
+const MIME = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json' };
+
+function serve() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const urlPath = decodeURIComponent(req.url.split('?')[0]);
+      const file = path.join(ROOT, urlPath === '/' ? 'index.html' : urlPath);
+      if (!file.startsWith(ROOT) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+        res.writeHead(404); res.end('not found'); return;
+      }
+      res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+      fs.createReadStream(file).pipe(res);
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function loadPage(port, seedStorage) {
+  const dom = await JSDOM.fromURL('http://127.0.0.1:' + port + '/', {
+    runScripts: 'dangerously',
+    resources: 'usable',
+    pretendToBeVisual: true,
+    beforeParse(window) {
+      if (seedStorage) {
+        Object.keys(seedStorage).forEach((k) => window.localStorage.setItem(k, seedStorage[k]));
+      }
+    },
+  });
+  const { window } = dom;
+  window.addEventListener('error', (e) => dom._errors.push('window error: ' + (e.message || e)));
+  dom._errors = dom._errors || [];
+  await new Promise((r) => window.addEventListener('load', r, { once: true }));
+  await sleep(900); // let deferred scripts run
+  return dom;
+}
+
+(async () => {
+  const { server, port } = await serve();
+  const results = [];
+  const check = (name, ok, extra) =>
+    results.push((ok ? 'PASS' : 'FAIL') + ' — ' + name + (extra ? ' (' + extra + ')' : ''));
+  let errors = [];
+
+  try {
+    const dom = await loadPage(port);
+    const { window } = dom;
+    const { document } = window;
+    errors = dom._errors;
+    const $ = (id) => document.getElementById(id);
+    const cs = (el) => window.getComputedStyle(el);
+    const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const key = (k, opts) => document.dispatchEvent(new window.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    const setSearch = (v) => {
+      const inp = $('searchInput'); inp.value = v;
+      inp.dispatchEvent(new window.Event('input', { bubbles: true }));
+    };
+
+    // --- 1. Page renders, dark is the default ---
+    check('page renders first question ARM-001', $('qidLabel').textContent === 'ARM-001', $('qidLabel').textContent);
+    check('total is 15', document.querySelector('#counts .count b').textContent === '15');
+    check('default theme is dark', document.documentElement.getAttribute('data-theme') === 'dark');
+    // jsdom does not resolve CSS var() in computed styles, so theme colours
+    // are verified from the stylesheet rules instead of computed colours.
+    const themeVar = (selector, name) => {
+      for (const sheet of document.styleSheets) {
+        let rules; try { rules = sheet.cssRules; } catch (e) { continue; }
+        for (const r of rules) {
+          if (r.selectorText === selector) {
+            const v = r.style.getPropertyValue(name).trim();
+            if (v) return v;
+          }
+        }
+      }
+      return '';
+    };
+    check('dark theme defines a dark card colour', themeVar('[data-theme="dark"]', '--card') === '#1a212a', themeVar('[data-theme="dark"]', '--card'));
+    check('dark theme defines light text', themeVar('[data-theme="dark"]', '--text') === '#e9eef3');
+    check('light theme header is light (not dark)', themeVar(':root', '--topbar-bg') === '#dbe9f3', themeVar(':root', '--topbar-bg'));
+    check('dark theme header is dark', themeVar('[data-theme="dark"]', '--topbar-bg') === '#0b1a26');
+
+    // --- 2. Dashboard: no contradiction (11/15 done = 73%, open issues listed) ---
+    check('progress is 73% (11/15 done), not 100%', $('progressText').textContent.indexOf('73') !== -1 && $('progressText').textContent.indexOf('11 من 15') !== -1, $('progressText').textContent);
+    check('open issues list ARM-003 and ARM-011', $('openIssues').textContent.indexOf('ARM-003') !== -1 && $('openIssues').textContent.indexOf('ARM-011') !== -1, $('openIssues').textContent.trim().slice(0, 120));
+    check('open issues list DG-BICEPS-ORIGIN undecided', $('openIssues').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1);
+    check('needs-decision count is 4 (2 review + 2 undecided dup)', document.querySelectorAll('#counts .count')[2].textContent.indexOf('4') !== -1, document.querySelectorAll('#counts .count')[2].textContent);
+
+    // --- 3. Chapter filter has no empty chapters ---
+    const chapterOpts = Array.from($('chapterFilter').options).map((o) => o.value);
+    check('chapter filter hides empty chapters (no Bones/Joints)', chapterOpts.indexOf('Bones') === -1 && chapterOpts.indexOf('Joints') === -1, chapterOpts.join(','));
+    check('chapter filter shows only chapters with questions', chapterOpts.indexOf('Muscles') !== -1 && chapterOpts.indexOf('Specials') !== -1);
+
+    // --- 4. Confirm modal: Escape / backdrop / cancel ---
+    click($('previewWordBtn'));
+    check('word preview opens', !$('wordModal').hidden);
+    click($('filesToggleBtn'));
+    click(document.querySelector('[data-delete]'));
+    check('confirm opens over word modal', !$('confirmModal').hidden);
+    key('Escape');
+    check('Escape closes confirm first', $('confirmModal').hidden);
+    check('word modal still open after Escape on confirm', !$('wordModal').hidden);
+    click(document.querySelector('[data-delete]'));
+    $('confirmModal').dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    check('backdrop click cancels confirm', $('confirmModal').hidden);
+    click(document.querySelector('[data-delete]'));
+    click($('confirmNoBtn'));
+    check('cancel button closes confirm, no delete', $('confirmModal').hidden && document.querySelector('#counts .count b').textContent === '15');
+    click($('wordCloseBtn'));
+
+    // --- 5. Approve -> undo (Ctrl+Z) ---
+    click($('approveBtn')); // unapprove ARM-001
+    check('unapproving drops approved count to 14', document.querySelectorAll('#counts .count')[1].textContent.indexOf('14') !== -1);
+    key('z', { ctrlKey: true });
+    await sleep(50);
+    check('Ctrl+Z restores approval (15 again)', document.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
+
+    // --- 6. Edit rejects < 4 options ---
+    click($('editBtn'));
+    check('edit modal opens', !$('editModal').hidden);
+    document.querySelector('#editOptions input[data-opt="D"]').value = '';
+    document.querySelector('#editOptions input[data-opt="E"]').value = '';
+    $('editForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    check('edit rejects save with <4 options', !$('editError').hidden && $('editModal').hidden === false, $('editError').textContent.slice(0, 60));
+    click($('editCancelBtn'));
+    check('edit cancel closes modal without saving', $('editModal').hidden);
+
+    // --- 7. Keep/Remove excludes from Word preview ---
+    setSearch('ARM-001');
+    check('search finds ARM-001', $('qidLabel').textContent === 'ARM-001');
+    click($('dupBtn'));
+    const dropBtns = document.querySelectorAll('#dupPanel [data-drop]');
+    click(dropBtns[0]); // Remove ARM-001
+    await sleep(50);
+    click($('previewWordBtn'));
+    const previewHtml = $('wordPreview').innerHTML;
+    check('Word preview excludes Removed ARM-001 stem', previewHtml.indexOf('The long head of the biceps brachii muscle arises') === -1);
+    check('Word preview lists excluded ARM-001', previewHtml.indexOf('ARM-001') !== -1 && previewHtml.indexOf('استبعاد') !== -1, previewHtml.slice(0, 200));
+    check('Word preview names UL Questions file', previewHtml.indexOf('MSK_UL_Questions.docx') !== -1);
+    click($('tabAnswers'));
+    check('Word preview names UL Answers file on Answers tab', $('wordPreview').innerHTML.indexOf('MSK_UL_Answers.docx') !== -1);
+    check('Answers preview still excludes Removed ARM-001', $('wordPreview').innerHTML.indexOf('The long head of the biceps brachii muscle arises') === -1);
+    click($('tabQuestions'));
+    click($('wordCloseBtn'));
+    // reset the decision back to Undecided
+    setSearch('ARM-001');
+    click($('dupBtn'));
+    click(document.querySelectorAll('#dupPanel [data-undecided]')[0]);
+    setSearch('');
+    await sleep(50);
+
+    // --- 8. Delete -> reload -> restore from trash ---
+    click($('filesToggleBtn'));
+    click(document.querySelector('[data-delete]'));
+    click($('confirmYesBtn'));
+    await sleep(150);
+    check('delete removes all questions (total 0)', document.querySelector('#counts .count b').textContent === '0');
+    const trashRaw = window.localStorage.getItem('msk-review-trash-v1');
+    check('deleted file persisted in trash key', !!trashRaw && trashRaw.indexOf('Anatomy_Quiz__Arm.pdf') !== -1);
+    click($('trashToggleBtn'));
+    check('trash section lists the file with a restore button', !!document.querySelector('[data-restore]'));
+
+    // Simulate a reload: new page, same localStorage contents.
+    const seed = {};
+    ['msk-review-v1', 'msk-review-trash-v1', 'msk-review-theme'].forEach((k) => {
+      const v = window.localStorage.getItem(k); if (v) seed[k] = v;
+    });
+    const dom2 = await loadPage(port, seed);
+    const w2 = dom2.window; const d2 = w2.document;
+    errors = errors.concat(dom2._errors);
+    const $2 = (id) => d2.getElementById(id);
+    const click2 = (el) => el.dispatchEvent(new w2.MouseEvent('click', { bubbles: true, cancelable: true }));
+    check('after reload total is still 0', d2.querySelector('#counts .count b').textContent === '0');
+    click2($2('trashToggleBtn'));
+    check('trash survives reload with restore button', !!d2.querySelector('[data-restore]'));
+    click2(d2.querySelector('[data-restore]'));
+    await sleep(100);
+    check('restore brings back 15 questions with approvals', d2.querySelector('#counts .count b').textContent === '15' && d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
+
+    // --- 9. Source-answer editing + wrong-source filter (in reloaded page) ---
+    const inp2 = $2('searchInput'); inp2.value = 'ARM-003';
+    inp2.dispatchEvent(new w2.Event('input', { bubbles: true }));
+    check('search finds ARM-003 after restore', $2('qidLabel').textContent === 'ARM-003');
+    click2($2('editBtn'));
+    $2('editSourceAnswer').value = 'B';
+    $2('editSourceStatus').value = 'Wrong';
+    $2('editForm').dispatchEvent(new w2.Event('submit', { bubbles: true, cancelable: true }));
+    await sleep(50);
+    check('card shows edited source answer B / Wrong', $2('questionCard').textContent.indexOf('B') !== -1 && $2('questionCard').textContent.indexOf('Wrong') !== -1);
+    inp2.value = ''; inp2.dispatchEvent(new w2.Event('input', { bubbles: true }));
+    $2('filterSelect').value = 'wrongSource';
+    $2('filterSelect').dispatchEvent(new w2.Event('change', { bubbles: true }));
+    check('wrong-source filter matches the edited question', $2('qidLabel').textContent === 'ARM-003' && $2('positionLabel').textContent.indexOf('1 من 1') !== -1, $2('positionLabel').textContent);
+
+    // --- 10. Toast never blocks clicks; theme toggle applies the theme ---
+    check('toast has pointer-events none (never blocks buttons)', window.getComputedStyle($('toast')).pointerEvents === 'none' && window.getComputedStyle($('toast')).top === '12px');
+    click($('themeBtn')); // to light
+    check('theme toggle switches to light', document.documentElement.getAttribute('data-theme') === 'light' && window.localStorage.getItem('msk-review-theme') === 'light');
+    click($('themeBtn')); // back to dark
+    check('theme toggle switches back to dark', document.documentElement.getAttribute('data-theme') === 'dark');
+  } catch (e) {
+    results.push('FAIL — test crashed: ' + (e && e.stack || e));
+  } finally {
+    server.close();
+  }
+
+  console.log(results.join('\n'));
+  console.log('JS errors: ' + (errors.length ? errors.join(' | ') : 'none'));
+  const fails = results.filter((r) => r.startsWith('FAIL')).length;
+  console.log('TOTAL: ' + results.length + ' checks, ' + fails + ' failed');
+  process.exit(fails || errors.length ? 1 : 0);
+})().catch((e) => { console.error('TEST CRASH: ' + (e && e.stack || e)); process.exit(2); });
