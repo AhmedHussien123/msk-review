@@ -240,6 +240,14 @@
       onlineCount: (status && status.onlineCount != null) ? status.onlineCount
         : (lastStatus ? lastStatus.onlineCount : null)
     };
+    // An 'online' status is proof of live contact with the shared backend:
+    // the presence listener only fires when the server confirms a presence
+    // change (every tab heartbeats every 15s), and .info/connected only
+    // fires on a real connection. So the "آخر مزامنة" timestamp tracks the
+    // last live contact — a data change OR a heartbeat — instead of looking
+    // stale while the connection is alive. Offline / local-only / error
+    // statuses never move it.
+    if (lastStatus.mode === 'online') lastSyncAt = new Date();
     renderSyncStatus();
   }
   function updateSyncLine() { renderSyncStatus(); }
