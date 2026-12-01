@@ -22,7 +22,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
 <script src="app.js" defer></script>
 <script type="module" src="sync.js"></script>
 </head>
-<body>
+<body class="sync-pending">
 <header class="topbar">
   <div class="topbar-inner">
     <div>
@@ -30,7 +30,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       <p class="subtitle">مراجعة أسئلة الـ Musculoskeletal — Upper Limb</p>
     </div>
     <div class="header-actions">
-      <button id="themeBtn" type="button" title="تبديل بين الوضع الغامق والفاتح">☀️ فاتح</button>
+      <button id="themeBtn" type="button" title="الوضع الغامق حاليًا — اضغط للتبديل للفاتح">🌙 غامق</button>
       <button id="undoBtn" type="button" title="تراجع (Ctrl+Z)">↩ تراجع</button>
       <button id="shareBtn" type="button">🔗 مشاركة</button>
     </div>
@@ -46,6 +46,11 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
     <strong>المزامنة:</strong> <span id="syncStatusText">جارٍ الاتصال بالمزامنة…</span>
     <span id="syncOnline"></span>
   </div>
+
+  <!-- Loading gate: the working sections below stay hidden until the
+       first sync settles (live data arrived, or sync proved
+       unavailable), so nobody works on stale seed numbers. -->
+  <div id="loadingVeil" class="loading-veil" role="status">جارٍ تحميل البنك المشترك… الأرقام المعروضة قد تكون قديمة حتى تكتمل المزامنة.</div>
 
   <!-- Dashboard -->
   <section class="card dashboard" aria-label="لوحة المتابعة">
@@ -113,6 +118,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       <button id="detailsBtn" type="button" class="secondary">عرض التفاصيل وسبب الإجابة</button>
       <button id="editBtn" type="button" class="secondary">تعديل السؤال</button>
       <button id="mururBtn" type="button" class="secondary">⭐ مرور</button>
+      <button id="firstUnapprovedBtn" type="button" class="secondary">⏭ أول غير معتمد</button>
       <button id="dupBtn" type="button" class="secondary" hidden>عرض مجموعة التكرار</button>
     </div>
     <div id="detailsPanel" class="details" hidden></div>
@@ -141,7 +147,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
   <!-- Word files -->
   <section class="card word-section" aria-label="ملفات الوورد">
     <h2>ملفات الوورد</h2>
-    <p class="muted">تُنشأ من الأسئلة المعتمدة فقط — ويُستبعد منها أي سؤال قرار الاحتفاظ له Remove، حتى لو معتمد. ملف أسئلة وملف إجابات لكل طرف (UL / LL) فيه أسئلة معتمدة، مرتبة حسب الشابتر، والترقيم يبدأ من 1 في كل شابتر (كبير أو صغير).</p>
+    <p class="muted">تُنشأ من الأسئلة الجاهزة للتصدير فقط — معتمدة وبدون مشاكل مفتوحة (ليست محتاجة مراجعة ولا متنازع عليها ولا قرار تكرار معلق ولا مستبعدة). ويُستبعد منها أي سؤال قرار الاحتفاظ له Remove، حتى لو معتمد. ملف أسئلة وملف إجابات لكل طرف (UL / LL) فيه أسئلة جاهزة، مرتبة حسب الشابتر، والترقيم يبدأ من 1 في كل شابتر (كبير أو صغير).</p>
     <div class="word-buttons">
       <button id="previewWordBtn" type="button">معاينة ملفات الوورد</button>
       <button id="downloadWordBtn" type="button">تنزيل ملفات الوورد</button>
@@ -196,6 +202,10 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       </label>
       <button id="resetBtn" type="button" class="danger-outline">إعادة تعيين للبيانات الأصلية</button>
     </div>
+    <hr>
+    <h2>نسخ احتياطية تلقائية</h2>
+    <p class="muted">قبل أي عملية خطيرة (إعادة تعيين أو استيراد نسخة) وبشكل دوري مع كل حفظ، تُحفظ نسخة من البنك هنا في هذا المتصفح (آخر 5 نسخ). لو حصل مسح بالغلط، استرجع أقرب نسخة من هنا — الاسترجاع نفسه بيحفظ نسخة من الحالة الحالية أولاً.</p>
+    <div id="autoSnapList" class="files-list"></div>
     <p class="muted">رابط الريبو على GitHub: <a id="repoLink" href="https://github.com/AhmedHussien123/msk-review" target="_blank" rel="noopener">github.com/AhmedHussien123/msk-review</a></p>
   </section>
 </main>
@@ -306,6 +316,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
     <button type="button" class="modal-close" id="confirmCloseBtn" aria-label="إغلاق">×</button>
     <h2 id="confirmTitle">تأكيد</h2>
     <p id="confirmText"></p>
+    <input id="confirmWordInput" type="text" hidden autocomplete="off" placeholder="اكتب كلمة التأكيد هنا">
+    <p id="confirmWordHint" class="muted" hidden></p>
     <div class="modal-actions">
       <button type="button" id="confirmYesBtn" class="danger">أيوه، احذف</button>
       <button type="button" id="confirmNoBtn" class="secondary">إلغاء</button>

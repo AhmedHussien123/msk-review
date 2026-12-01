@@ -167,3 +167,12 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .excluded-note { background: var(--amber-bg); border: 1px solid var(--notice-border); border-radius: 8px; padding: 10px 12px; font-size: 14px; }
 .trash-row { border-style: dashed; }
 .empty { text-align: center; color: var(--muted); padding: 24px 0; }
+/* Loading gate: while the first sync has not settled, the working
+ * sections are hidden so nobody acts on stale seed numbers; only the
+ * sync notice and this veil stay visible. */
+#loadingVeil { display: none; background: var(--amber-bg); border: 1px solid var(--notice-border); border-radius: 12px; padding: 14px; margin-bottom: 16px; font-size: 15px; text-align: center; }
+body.sync-pending #loadingVeil { display: block; }
+body.sync-pending main > section { display: none; }
+/* Typed confirmation input inside the confirm modal. */
+#confirmWordInput { width: 100%; margin-top: 10px; }
+#confirmWordHint { margin: 6px 0 0; }
