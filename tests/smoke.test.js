@@ -77,7 +77,7 @@ async function loadPage(port, seedStorage) {
 
     // --- 1. Page renders, dark is the default ---
     check('page renders first question ARM-001', $('qidLabel').textContent === 'ARM-001', $('qidLabel').textContent);
-    check('total is 15', document.querySelector('#counts .count b').textContent === '15');
+    check('total is 85', document.querySelector('#counts .count b').textContent === '85');
     check('default theme is dark', document.documentElement.getAttribute('data-theme') === 'dark');
     // jsdom does not resolve CSS var() in computed styles, so theme colours
     // are verified from the stylesheet rules instead of computed colours.
@@ -98,15 +98,15 @@ async function loadPage(port, seedStorage) {
     check('light theme header is light (not dark)', themeVar(':root', '--topbar-bg') === '#dbe9f3', themeVar(':root', '--topbar-bg'));
     check('dark theme header is dark', themeVar('[data-theme="dark"]', '--topbar-bg') === '#0b1a26');
 
-    // --- 2. Dashboard: no contradiction (11/15 done = 73%, open issues listed) ---
-    check('progress is 73% (11/15 done), not 100%', $('progressText').textContent.indexOf('73') !== -1 && $('progressText').textContent.indexOf('11 من 15') !== -1, $('progressText').textContent);
+    // --- 2. Dashboard: no contradiction (11/85 done = 13%, open issues listed) ---
+    check('progress is 13% (11/85 done), not 100%', $('progressText').textContent.indexOf('13') !== -1 && $('progressText').textContent.indexOf('11 من 85') !== -1, $('progressText').textContent);
     check('open issues list ARM-003 and ARM-011', $('openIssues').textContent.indexOf('ARM-003') !== -1 && $('openIssues').textContent.indexOf('ARM-011') !== -1, $('openIssues').textContent.trim().slice(0, 120));
     check('open issues list DG-BICEPS-ORIGIN undecided', $('openIssues').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1);
     check('needs-decision count is 4 (2 review + 2 undecided dup)', document.querySelectorAll('#counts .count')[2].textContent.indexOf('4') !== -1, document.querySelectorAll('#counts .count')[2].textContent);
 
     // --- 3. Chapter filter has no empty chapters ---
     const chapterOpts = Array.from($('chapterFilter').options).map((o) => o.value);
-    check('chapter filter hides empty chapters (no Bones/Joints)', chapterOpts.indexOf('Bones') === -1 && chapterOpts.indexOf('Joints') === -1, chapterOpts.join(','));
+    check('chapter filter shows Bones now, still hides empty Joints', chapterOpts.indexOf('Bones') !== -1 && chapterOpts.indexOf('Joints') === -1, chapterOpts.join(','));
     check('chapter filter shows only chapters with questions', chapterOpts.indexOf('Muscles') !== -1 && chapterOpts.indexOf('Specials') !== -1);
 
     // --- 4. Confirm modal: Escape / backdrop / cancel ---
@@ -123,7 +123,7 @@ async function loadPage(port, seedStorage) {
     check('backdrop click cancels confirm', $('confirmModal').hidden);
     click(document.querySelector('[data-delete]'));
     click($('confirmNoBtn'));
-    check('cancel button closes confirm, no delete', $('confirmModal').hidden && document.querySelector('#counts .count b').textContent === '15');
+    check('cancel button closes confirm, no delete', $('confirmModal').hidden && document.querySelector('#counts .count b').textContent === '85');
     click($('wordCloseBtn'));
 
     // --- 5. Approve -> undo (Ctrl+Z) ---
@@ -172,7 +172,7 @@ async function loadPage(port, seedStorage) {
     click(document.querySelector('[data-delete]'));
     click($('confirmYesBtn'));
     await sleep(150);
-    check('delete removes all questions (total 0)', document.querySelector('#counts .count b').textContent === '0');
+    check('delete removes the file\u2019s questions (total 70)', document.querySelector('#counts .count b').textContent === '70');
     const trashRaw = window.localStorage.getItem('msk-review-trash-v1');
     check('deleted file persisted in trash key', !!trashRaw && trashRaw.indexOf('Anatomy_Quiz__Arm.pdf') !== -1);
     click($('trashToggleBtn'));
@@ -188,12 +188,12 @@ async function loadPage(port, seedStorage) {
     errors = errors.concat(dom2._errors);
     const $2 = (id) => d2.getElementById(id);
     const click2 = (el) => el.dispatchEvent(new w2.MouseEvent('click', { bubbles: true, cancelable: true }));
-    check('after reload total is still 0', d2.querySelector('#counts .count b').textContent === '0');
+    check('after reload total is still 70', d2.querySelector('#counts .count b').textContent === '70');
     click2($2('trashToggleBtn'));
     check('trash survives reload with restore button', !!d2.querySelector('[data-restore]'));
     click2(d2.querySelector('[data-restore]'));
     await sleep(100);
-    check('restore brings back 15 questions with approvals', d2.querySelector('#counts .count b').textContent === '15' && d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
+    check('restore brings back 15 questions with approvals (total 85)', d2.querySelector('#counts .count b').textContent === '85' && d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
 
     // --- 9. Source-answer editing + wrong-source filter (in reloaded page) ---
     const inp2 = $2('searchInput'); inp2.value = 'ARM-003';
@@ -231,7 +231,7 @@ async function loadPage(port, seedStorage) {
     check('offline fallback banner says local-only', $2('syncStatusText').textContent.indexOf('تعمل محليًا فقط') !== -1, $2('syncStatusText').textContent.slice(0, 80));
     check('seed decision: empty bank seeds', w2.MSK_APP.decideSeed(null).seed === true && w2.MSK_APP.decideSeed({ questions: [] }).seed === true);
     check('seed decision: existing bank never overwritten', w2.MSK_APP.decideSeed({ questions: [{ qid: 'X' }] }).seed === false);
-    check('seed bank has the 15 Arm questions', w2.MSK_APP.decideSeed(null).bank.questions.length === 15);
+    check('seed bank has the 85 questions', w2.MSK_APP.decideSeed(null).bank.questions.length === 85);
     // setSyncStatus renders the online state with the online count.
     w2.MSK_APP.setSyncStatus({ mode: 'online', onlineCount: 2, message: 'متصل — اختبار.' });
     check('setSyncStatus renders online + count', $2('syncNotice').classList.contains('sync-online') && $2('syncStatusText').textContent.indexOf('2') !== -1, $2('syncStatusText').textContent.slice(0, 80));
@@ -242,18 +242,18 @@ async function loadPage(port, seedStorage) {
     $2('filterSelect').dispatchEvent(new w2.Event('change', { bubbles: true }));
     setSearch2('');
     await sleep(50);
-    check('reset to all questions shows ARM-001', $2('qidLabel').textContent === 'ARM-001', $2('qidLabel').textContent);
+    check('reset to all questions shows MSK-IBW1-001', $2('qidLabel').textContent === 'MSK-IBW1-001', $2('qidLabel').textContent);
     const beforeBank = w2.MSK_APP.getBank();
     const remoteBank = JSON.parse(JSON.stringify(beforeBank));
     remoteBank.questions[0].question = 'REMOTE EDIT — سؤال معدل من متصفح آخر';
     w2.MSK_APP.applyRemote(remoteBank);
     await sleep(50);
-    check('applyRemote keeps current question ARM-001', $2('qidLabel').textContent === 'ARM-001', $2('qidLabel').textContent);
+    check('applyRemote keeps current question MSK-IBW1-001', $2('qidLabel').textContent === 'MSK-IBW1-001', $2('qidLabel').textContent);
     check('applyRemote shows the remote edit', $2('questionCard').textContent.indexOf('REMOTE EDIT') !== -1);
     check('applyRemote updates the localStorage cache', (w2.localStorage.getItem('msk-review-v1') || '').indexOf('REMOTE EDIT') !== -1);
     check('applyRemote restores original bank without moving position', (function () {
       w2.MSK_APP.applyRemote(beforeBank);
-      return $2('qidLabel').textContent === 'ARM-001';
+      return $2('qidLabel').textContent === 'MSK-IBW1-001';
     })());
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
