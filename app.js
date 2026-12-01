@@ -664,25 +664,79 @@
 
   /* Edit-tracking report for Dr Omar's final report: counts + lists of
    * wording-edited, option-completed and old-curriculum-excluded questions,
-   * each with its recorded reason. Renders only while the panel is open. */
+   * each with its recorded reason. editReportSections() is the single
+   * source of truth — the panel and the download below both render from
+   * it, so the downloaded file always contains exactly what the panel
+   * shows. Renders only while the panel is open. */
+  function editReportSections() {
+    function items(arr, noteFn) {
+      return arr.map(function (q) { return { qid: q.qid, note: noteFn(q) || 'بدون سبب مسجل' }; });
+    }
+    return [
+      { title: 'صياغة معدّلة', items: items(state.questions.filter(function (q) { return q.wordingEdited; }), function (q) { return q.wordingEditNote; }) },
+      { title: 'اختيار مكمَّل', items: items(state.questions.filter(function (q) { return q.optionCompleted; }), function (q) { return 'الاختيار المضاف: ' + (q.completedOption ? optLabel(q.completedOption) : '—'); }) },
+      { title: 'مستبعدة (منهج قديم)', items: items(state.questions.filter(function (q) { return q.oldCurriculum; }), function (q) { return q.oldCurriculumReason; }) }
+    ];
+  }
   function renderEditReport() {
     var box = $('editReport');
     if (!box || box.hidden) return;
-    var edited = state.questions.filter(function (q) { return q.wordingEdited; });
-    var completed = state.questions.filter(function (q) { return q.optionCompleted; });
-    var excluded = state.questions.filter(function (q) { return q.oldCurriculum; });
-    function list(arr, noteFn) {
-      if (!arr.length) return '<p class="muted">لا يوجد.</p>';
-      return '<ul>' + arr.map(function (q) {
-        return '<li><b>' + esc(q.qid) + '</b> — ' + esc(noteFn(q) || 'بدون سبب مسجل') + '</li>';
+    function list(items) {
+      if (!items.length) return '<p class="muted">لا يوجد.</p>';
+      return '<ul>' + items.map(function (it) {
+        return '<li><b>' + esc(it.qid) + '</b> — ' + esc(it.note) + '</li>';
       }).join('') + '</ul>';
     }
     box.innerHTML =
       '<h3>تقرير التعديلات (لتقرير د. عمر النهائي)</h3>' +
-      '<p><b>صياغة معدّلة:</b> ' + edited.length + '</p>' + list(edited, function (q) { return q.wordingEditNote; }) +
-      '<p><b>اختيار مكمَّل:</b> ' + completed.length + '</p>' + list(completed, function (q) { return 'الاختيار المضاف: ' + (q.completedOption ? optLabel(q.completedOption) : '—'); }) +
-      '<p><b>مستبعدة (منهج قديم):</b> ' + excluded.length + '</p>' + list(excluded, function (q) { return q.oldCurriculumReason; });
+      editReportSections().map(function (s) {
+        return '<p><b>' + esc(s.title) + ':</b> ' + s.items.length + '</p>' + list(s.items);
+      }).join('');
   }
+
+  /* Downloadable edit-tracking report, generated from live state at click
+   * time. Real .docx via the docx CDN library — same pattern as the Word
+   * files — with a Word-compatible .doc (HTML) fallback when the library
+   * is unavailable. */
+  function editReportDateText() {
+    return new Date().toISOString().slice(0, 10);
+  }
+  function downloadEditReportDoc(sections, dateText) {
+    var html = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="UTF-8"><title>MSK_Edit_Report</title></head><body dir="rtl">';
+    html += '<h1>تقرير التعديلات — بنك أسئلة MSK</h1><p>التاريخ: ' + esc(dateText) + '</p>';
+    sections.forEach(function (s) {
+      html += '<h2>' + esc(s.title) + ': ' + s.items.length + '</h2>';
+      if (!s.items.length) html += '<p>لا يوجد.</p>';
+      else html += '<ul>' + s.items.map(function (it) { return '<li><b>' + esc(it.qid) + '</b> — ' + esc(it.note) + '</li>'; }).join('') + '</ul>';
+    });
+    html += '</body></html>';
+    downloadBlob(new Blob(['\ufeff' + html], { type: 'application/msword' }), 'MSK_Edit_Report.doc');
+  }
+  function downloadEditReport() {
+    var lib = window.docx;
+    var sections = editReportSections();
+    var dateText = editReportDateText();
+    if (!lib) { downloadEditReportDoc(sections, dateText); return 'doc'; }
+    try {
+      var children = [];
+      children.push(new lib.Paragraph({ text: 'تقرير التعديلات — بنك أسئلة MSK', heading: lib.HeadingLevel.HEADING_1 }));
+      children.push(new lib.Paragraph({ text: 'التاريخ: ' + dateText }));
+      sections.forEach(function (s) {
+        children.push(new lib.Paragraph({ text: s.title + ': ' + s.items.length, heading: lib.HeadingLevel.HEADING_2 }));
+        if (!s.items.length) children.push(new lib.Paragraph({ text: 'لا يوجد.' }));
+        s.items.forEach(function (it) {
+          children.push(new lib.Paragraph({ text: it.qid + ' — ' + it.note }));
+        });
+      });
+      var doc = new lib.Document({ sections: [{ children: children }] });
+      lib.Packer.toBlob(doc).then(function (blob) { downloadBlob(blob, 'MSK_Edit_Report.docx'); });
+      return 'docx';
+    } catch (e) {
+      downloadEditReportDoc(sections, dateText);
+      return 'doc';
+    }
+  }
+  $('downloadEditReportBtn').addEventListener('click', downloadEditReport);
 
   function renderAll() {
     renderCounts(); renderChapterCounts(); renderEditReport(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderFileBanner();
@@ -1538,7 +1592,8 @@
     decideSeed: decideSeed,
     applyRemote: applyRemote,
     setSyncStatus: setSyncStatus,
-    markPending: markPending
+    markPending: markPending,
+    downloadEditReport: downloadEditReport
   };
   setTimeout(function () {
     if (!syncStatusReceived) {
