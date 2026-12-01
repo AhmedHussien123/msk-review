@@ -196,7 +196,7 @@ async function loadPage(port, seedStorage) {
     // --- 7c. مرور flag: toggle, badge, filter, dashboard count, edit checkbox ---
     check('dashboard shows مرور count 0 initially', document.querySelectorAll('#counts .count')[8].textContent.indexOf('مرور') !== -1, document.querySelectorAll('#counts .count')[8].textContent);
     setSearch('ARM-003');
-    click($('marurBtn'));
+    click($('mururBtn'));
     check('مرور toggle adds badge to card', $('questionCard').textContent.indexOf('مرور') !== -1);
     check('dashboard مرور count is 1', document.querySelectorAll('#counts .count')[8].textContent.indexOf('1') !== -1, document.querySelectorAll('#counts .count')[8].textContent);
     $('filterSelect').value = 'hardForReview';
@@ -205,7 +205,7 @@ async function loadPage(port, seedStorage) {
     $('filterSelect').value = 'all';
     $('filterSelect').dispatchEvent(new window.Event('change', { bubbles: true }));
     setSearch('ARM-003');
-    click($('marurBtn')); // unflag again
+    click($('mururBtn')); // unflag again
     check('مرور toggle off removes badge and count', $('questionCard').textContent.indexOf('مرور') === -1 && document.querySelectorAll('#counts .count')[8].textContent.indexOf('0') !== -1);
     click($('editBtn'));
     check('edit modal has مرور checkbox', !!$('editHard'));

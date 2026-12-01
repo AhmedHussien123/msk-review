@@ -492,7 +492,7 @@
       card.innerHTML = '<p class="empty">لا توجد أسئلة مطابقة للفلتر الحالي.</p>';
       pos.textContent = ''; qid.textContent = '';
       $('approveBtn').disabled = true;
-      $('marurBtn').disabled = true;
+      $('mururBtn').disabled = true;
       $('detailsPanel').hidden = true; $('dupPanel').hidden = true;
       $('dupBtn').hidden = true;
       return;
@@ -526,7 +526,7 @@
     var ap = $('approveBtn');
     ap.textContent = q.approved ? '✓ معتمدة — اضغط للإلغاء' : '✓ اعتماد';
     ap.classList.toggle('approved', !!q.approved);
-    var mb = $('marurBtn');
+    var mb = $('mururBtn');
     mb.textContent = q.hardForReview ? '⭐ مرور ✓' : '⭐ مرور';
     mb.disabled = false;
     $('dupBtn').hidden = !q.duplicateGroup;
@@ -777,7 +777,7 @@
     toast(q.qid + (q.approved ? ' أصبحت معتمدة ✓' : ' تم إلغاء الاعتماد'));
   });
   // مرور: flag a question as hard, for Dr Omar's surprise "المرور" review round.
-  $('marurBtn').addEventListener('click', function () {
+  $('mururBtn').addEventListener('click', function () {
     var list = filteredQuestions();
     if (!list.length) return;
     var q = list[currentIndex];
