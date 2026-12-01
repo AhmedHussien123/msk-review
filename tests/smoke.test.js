@@ -438,6 +438,155 @@ async function loadPage(port, seedStorage) {
       w2.MSK_APP.applyRemote(beforeBank);
       return $2('qidLabel').textContent === 'MSK-IBW1-001';
     })());
+
+    // --- 12. Instinct-review fixes: ready counts, approval blocking,
+    //     Word export excludes not-ready, empty-search Edit, RTL,
+    //     theme label, loading gate, typed confirm + auto snapshots ---
+    // Note: sections 9+ run on the RELOADED page (dom2/w2). State here:
+    // 85 questions, 15 approved, 11 ready, 4 approved-but-not-ready
+    // (ARM-001/009 dup-undecided + ARM-003/011 Needs Review); ARM-003's
+    // source answer was edited to B/Wrong in section 9.
+    const key2 = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    const tiles2 = d2.querySelectorAll('#counts .count');
+    check('headline is جاهز للتصدير 11/85, not a contradiction', $2('progressText').textContent.indexOf('جاهز للتصدير: 11 من 85') !== -1 && $2('progressText').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة: 4') !== -1, $2('progressText').textContent);
+    check('dashboard has a جاهز للتصدير tile with 11', tiles2.length === 10 && tiles2[9].textContent.indexOf('جاهز للتصدير') !== -1 && tiles2[9].textContent.indexOf('11') !== -1, tiles2.length + ' tiles');
+    check('open issues surface approved-but-not-ready', $2('openIssues').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة') !== -1 && $2('openIssues').textContent.indexOf('ARM-003') !== -1, $2('openIssues').textContent.slice(0, 200));
+    // Card: not-ready badge + dir="ltr" on stem and options.
+    setSearch2('ARM-003');
+    check('card shows معتمدة لكن فيها مشاكل badge', $2('questionCard').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة') !== -1);
+    check('question stem is dir=ltr', $2('questionCard').querySelector('.q-stem').getAttribute('dir') === 'ltr');
+    check('options list is dir=ltr', $2('questionCard').querySelector('.options').getAttribute('dir') === 'ltr');
+    setSearch2('');
+    // Approval is blocked while open issues exist (MSK-IBW1-034 has two:
+    // Needs Review + undecided duplicate decision).
+    setSearch2('MSK-IBW1-034');
+    click2($2('approveBtn'));
+    check('approve blocked for a question with open issues', $2('questionCard').textContent.indexOf('غير معتمدة') !== -1 && $2('toast').textContent.indexOf('محتاجة مراجعة') !== -1, $2('toast').textContent);
+    check('approved count stays 15 after blocked approve', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
+    // Resolve both blockers in the edit modal, then approval works.
+    click2($2('editBtn'));
+    $2('editReview').value = 'Verified';
+    $2('editKeep').value = 'Keep';
+    $2('editForm').dispatchEvent(new w2.Event('submit', { bubbles: true, cancelable: true }));
+    await sleep(50);
+    click2($2('approveBtn'));
+    check('approve works once blockers are resolved', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('16') !== -1);
+    key2('z', { ctrlKey: true }); await sleep(50); // undo approve
+    key2('z', { ctrlKey: true }); await sleep(50); // undo edit
+    check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
+    setSearch2('MSK-IBW1-034');
+    check('undo restores Needs Review badge', $2('questionCard').textContent.indexOf('محتاجة مراجعة') !== -1);
+    setSearch2('');
+    // First-unapproved button + auto-advance after approving.
+    click2($2('firstUnapprovedBtn'));
+    check('first-unapproved button lands on MSK-IBW1-001', $2('qidLabel').textContent === 'MSK-IBW1-001', $2('qidLabel').textContent);
+    click2($2('approveBtn'));
+    check('approving auto-advances to MSK-IBW1-002', $2('qidLabel').textContent === 'MSK-IBW1-002', $2('qidLabel').textContent);
+    check('approved count is 16 after approve', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('16') !== -1);
+    key2('z', { ctrlKey: true }); await sleep(50);
+    check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
+    // Empty search disables Edit (and Approve) too.
+    setSearch2('zzz-no-such-question');
+    check('empty search disables Edit and Approve', $2('editBtn').disabled === true && $2('approveBtn').disabled === true);
+    setSearch2('');
+    check('clearing search re-enables Edit', $2('editBtn').disabled === false);
+    // Word preview: ready-only meta + not-ready warning, stem excluded.
+    click2($2('previewWordBtn'));
+    check('Word preview meta says ready-only', $2('wordPreviewMeta').textContent.indexOf('جاهزة للتصدير') !== -1, $2('wordPreviewMeta').textContent.slice(0, 120));
+    check('Word preview warns about not-ready approved questions', $2('wordPreview').innerHTML.indexOf('معتمدة لكن فيها مشاكل مفتوحة') !== -1 && $2('wordPreview').innerHTML.indexOf('ARM-003') !== -1);
+    check('Word preview excludes the ARM-003 stem', $2('wordPreview').innerHTML.indexOf('Which of the following regarding cubital fossa is INCORRECT') === -1);
+    click2($2('wordCloseBtn'));
+    // Same at the .docx generation level (fake docx library).
+    const docxTexts2 = [];
+    w2.docx = {
+      HeadingLevel: { HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) docxTexts2.push(c._text); });
+        if (opts.text) docxTexts2.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click2($2('downloadWordBtn'));
+    await sleep(50);
+    check('.docx export excludes not-ready ARM-003 stem', !docxTexts2.some(function (t) { return t.indexOf('cubital fossa is INCORRECT') !== -1; }), docxTexts2.slice(0, 4).join(' | '));
+    check('.docx export still includes a ready question', docxTexts2.some(function (t) { return t.indexOf('One of the following is correct regarding the brachial artery:') !== -1; }));
+    w2.docx = undefined;
+    // Theme button names the CURRENT mode.
+    check('theme button names the current mode (dark)', $2('themeBtn').textContent.indexOf('غامق') !== -1, $2('themeBtn').textContent);
+    click2($2('themeBtn'));
+    check('theme button names light mode after switch', $2('themeBtn').textContent.indexOf('فاتح') !== -1 && d2.documentElement.getAttribute('data-theme') === 'light', $2('themeBtn').textContent);
+    click2($2('themeBtn'));
+    check('theme button back to dark', $2('themeBtn').textContent.indexOf('غامق') !== -1 && d2.documentElement.getAttribute('data-theme') === 'dark');
+    // Loading gate: starts pending in the static HTML, settled after load.
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+    check('static HTML starts with the loading gate on', indexHtml.indexOf('class="sync-pending"') !== -1 && indexHtml.indexOf('id="loadingVeil"') !== -1);
+    check('sync settled after load, veil hidden', w2.MSK_APP.isSyncSettled() === true && $2('loadingVeil').hidden === true && !d2.body.classList.contains('sync-pending'));
+    w2.MSK_APP._testResetSyncGate();
+    check('gate can be re-armed (pending again)', w2.MSK_APP.isSyncSettled() === false && d2.body.classList.contains('sync-pending') && $2('loadingVeil').hidden === false);
+    w2.MSK_APP.setSyncStatus({ mode: 'connecting', message: 'جارٍ الاتصال…' });
+    check('connecting does not settle the gate', w2.MSK_APP.isSyncSettled() === false);
+    w2.MSK_APP.setSyncStatus({ mode: 'local-only', message: 'تعمل محليًا فقط — اختبار.' });
+    check('local-only settles the gate', w2.MSK_APP.isSyncSettled() === true && $2('loadingVeil').hidden === true);
+    // Auto snapshots: section 11's applyRemote saves already snapshotted.
+    const snaps0 = JSON.parse(w2.localStorage.getItem('msk-review-autosnap-v1') || '[]');
+    check('auto snapshot exists after saves', snaps0.length >= 1 && snaps0[0].questions.length === 85, 'snaps: ' + snaps0.length);
+    // Throttle: a plain save inside the minute adds no snapshot.
+    setSearch2('MSK-IBW1-002');
+    click2($2('approveBtn')); // approve IBW1-002 (no blockers)
+    const snaps1 = JSON.parse(w2.localStorage.getItem('msk-review-autosnap-v1') || '[]');
+    check('plain save inside the throttle window adds no snapshot', snaps1.length === snaps0.length, snaps0.length + ' -> ' + snaps1.length);
+    key2('z', { ctrlKey: true }); await sleep(50); // undo the approval
+    check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
+    // Backup import needs the typed word "استبدل" (FileReader path).
+    const backupJson = JSON.stringify({ exportedAt: new Date().toISOString(), questions: w2.MSK_APP.getBank().questions, trash: [] });
+    const bfile = new w2.File([backupJson], 'backup.json', { type: 'application/json' });
+    const bfi = $2('backupFileInput');
+    try {
+      const dt = new w2.DataTransfer(); dt.items.add(bfile); bfi.files = dt.files;
+    } catch (e) {
+      Object.defineProperty(bfi, 'files', { value: [bfile] });
+    }
+    bfi.dispatchEvent(new w2.Event('change', { bubbles: true }));
+    await sleep(150); // FileReader is async
+    check('import opens typed confirm (استبدل)', !$2('confirmModal').hidden && $2('confirmYesBtn').disabled === true && $2('confirmWordHint').textContent.indexOf('استبدل') !== -1, $2('confirmWordHint').textContent);
+    $2('confirmWordInput').value = 'استبدل';
+    $2('confirmWordInput').dispatchEvent(new w2.Event('input', { bubbles: true }));
+    check('typing استبدل enables the import confirm', $2('confirmYesBtn').disabled === false);
+    click2($2('confirmNoBtn'));
+    check('import cancel closes the modal, bank unchanged', $2('confirmModal').hidden && d2.querySelector('#counts .count b').textContent === '85');
+    // Reset needs the typed word "امسح"; a pre-reset snapshot is forced.
+    click2($2('resetBtn'));
+    check('reset opens typed confirm (امسح)', !$2('confirmModal').hidden && $2('confirmYesBtn').disabled === true && $2('confirmWordHint').textContent.indexOf('امسح') !== -1, $2('confirmWordHint').textContent);
+    $2('confirmWordInput').value = 'غلط';
+    $2('confirmWordInput').dispatchEvent(new w2.Event('input', { bubbles: true }));
+    check('wrong word keeps reset confirm disabled', $2('confirmYesBtn').disabled === true);
+    $2('confirmWordInput').value = 'امسح';
+    $2('confirmWordInput').dispatchEvent(new w2.Event('input', { bubbles: true }));
+    check('typing امسح enables the reset confirm', $2('confirmYesBtn').disabled === false);
+    click2($2('confirmYesBtn'));
+    await sleep(100);
+    check('reset restores the seed (ARM-003 source answer reverts)', (function () {
+      setSearch2('ARM-003');
+      return $2('questionCard').textContent.indexOf('Missing') !== -1 && $2('questionCard').textContent.indexOf('Wrong') === -1;
+    })(), $2('questionCard').textContent.slice(0, 150));
+    const snaps2 = JSON.parse(w2.localStorage.getItem('msk-review-autosnap-v1') || '[]');
+    check('forced pre-reset snapshot is newest', snaps2.length >= 2 && snaps2[0].label.indexOf('قبل إعادة التعيين') !== -1, snaps2.map(function (s) { return s.label; }).join(' | '));
+    check('pre-reset snapshot kept the edited ARM-003', (snaps2[0].questions.find(function (q) { return q.qid === 'ARM-003'; }) || {}).sourceAnswer === 'B');
+    // Restore it from the UI list.
+    setSearch2('');
+    check('auto-snapshot list shows a restore button', !!d2.querySelector('[data-autosnap]'));
+    click2(d2.querySelector('[data-autosnap]'));
+    check('restore asks a plain confirm', !$2('confirmModal').hidden && $2('confirmYesBtn').disabled === false);
+    click2($2('confirmYesBtn'));
+    await sleep(100);
+    check('snapshot restore brings back the edited ARM-003', (function () {
+      setSearch2('ARM-003');
+      return $2('questionCard').textContent.indexOf('Wrong') !== -1;
+    })(), $2('questionCard').textContent.slice(0, 150));
+    setSearch2('');
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

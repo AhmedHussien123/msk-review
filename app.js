@@ -15,6 +15,9 @@
 
   var STORAGE_KEY = 'msk-review-v1';
   var TRASH_KEY = 'msk-review-trash-v1';
+  var SNAP_KEY = 'msk-review-autosnap-v1'; // automatic local backup snapshots (last 5)
+  var SNAP_MAX = 5;
+  var SNAP_MIN_INTERVAL_MS = 60000; // at most one automatic snapshot per minute
   var CHAPTERS = [
     'Bones', 'Muscles', 'Joints', 'Blood Supply',
     'Nerves & Dermatomes', 'Specials',
@@ -100,6 +103,23 @@
     return !q.approved || q.reviewStatus === 'Disputed' || q.reviewStatus === 'Needs Review'
       || isDupUndecided(q);
   }
+  /* Open issues OTHER than "not approved" — these are what block
+   * approval: a question with any of them cannot be approved until
+   * the issue is resolved (change the review status, decide the
+   * duplicate, or un-hold it). */
+  function approvalBlockers(q) {
+    var out = [];
+    if (q.reviewStatus === 'Needs Review') out.push('محتاجة مراجعة');
+    if (q.reviewStatus === 'Disputed') out.push('متنازع عليها');
+    if (isDupUndecided(q)) out.push('قرار التكرار لسه متقررش (' + (q.duplicateGroup || '') + ')');
+    if (q.heldOut) out.push('مستبعدة');
+    return out;
+  }
+  /* "جاهز للتصدير" = approved AND no open issue. This is the ONE
+   * number the dashboard leads with: "المعتمدة" alone used to count
+   * questions that still had open issues (85/85 approved with 8 still
+   * Needs Review), which made the counters contradict each other. */
+  function isReady(q) { return q.approved && !hasOpenIssue(q); }
 
   /* ---------- state ---------- */
   function seedState() {
@@ -122,6 +142,7 @@
   function writeCache() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage full/blocked */ }
     try { localStorage.setItem(TRASH_KEY, JSON.stringify(trash)); } catch (e) { /* storage full/blocked */ }
+    takeAutoSnapshot('حفظ تلقائي');
   }
   function saveState() {
     writeCache();
@@ -140,6 +161,66 @@
     schedulePush();
   }
 
+  /* ---------- automatic local backup snapshots ----------
+   * Before any destructive action (reset / backup import / snapshot
+   * restore) a snapshot of the CURRENT bank is forced, and every save
+   * also snapshots (throttled to one per minute). The last 5 snapshots
+   * live in localStorage only, so a wipe of the shared bank can be
+   * undone from this browser even though the shared bank itself keeps
+   * no server-side history. Each snapshot is ~100KB (85 questions);
+   * 5 is the cap so localStorage (~5MB) is never filled by snapshots. */
+  var lastSnapAt = 0;
+  function readSnaps() {
+    try { var raw = localStorage.getItem(SNAP_KEY); var a = raw ? JSON.parse(raw) : []; return Array.isArray(a) ? a : []; } catch (e) { return []; }
+  }
+  function writeSnaps(list) {
+    try { localStorage.setItem(SNAP_KEY, JSON.stringify(list)); } catch (e) { /* storage full/blocked */ }
+  }
+  function takeAutoSnapshot(reason, force) {
+    var now = Date.now();
+    if (!force && now - lastSnapAt < SNAP_MIN_INTERVAL_MS) return;
+    lastSnapAt = now;
+    var list = readSnaps();
+    list.unshift({ at: new Date().toISOString(), label: reason || 'حفظ تلقائي', questions: clone(state.questions), trash: clone(trash) });
+    if (list.length > SNAP_MAX) list.length = SNAP_MAX;
+    writeSnaps(list);
+  }
+  function renderAutoSnaps() {
+    var box = $('autoSnapList');
+    if (!box) return;
+    var list = readSnaps();
+    if (!list.length) {
+      box.innerHTML = '<p class="muted">لا توجد نسخ تلقائية بعد — تُحفظ نسخة قبل أي عملية خطيرة ومع كل حفظ (مرة كل دقيقة على الأكثر).</p>';
+      return;
+    }
+    box.innerHTML = list.map(function (s, i) {
+      var when = s.at ? new Date(s.at).toLocaleString('ar-EG') : '';
+      var n = Array.isArray(s.questions) ? s.questions.length : 0;
+      var ap = Array.isArray(s.questions) ? s.questions.filter(function (q) { return q.approved; }).length : 0;
+      return '<div class="file-row"><div class="file-row-top"><span class="file-name">' + esc(when) + '</span>' +
+        '<button type="button" data-autosnap="' + i + '">↩ استرجاع هذه النسخة</button></div>' +
+        '<p class="file-source">' + esc(s.label || '') + ' • ' + qCount(n) + ' • ' + ap + ' معتمدة</p></div>';
+    }).join('');
+    box.querySelectorAll('[data-autosnap]').forEach(function (b) {
+      b.addEventListener('click', function () { restoreAutoSnap(Number(b.getAttribute('data-autosnap'))); });
+    });
+  }
+  function restoreAutoSnap(idx) {
+    var snap = readSnaps()[idx];
+    if (!snap || !Array.isArray(snap.questions)) { toast('هذه النسخة غير صالحة.'); return; }
+    askConfirm('استرجاع نسخة تلقائية', 'سيتم استبدال الأسئلة الحالية بنسخة ' + (snap.at ? new Date(snap.at).toLocaleString('ar-EG') : '') + ' (' + qCount(snap.questions.length) + '). سيتم حفظ نسخة من الحالة الحالية أولاً، ويمكنك التراجع من زر "تراجع". متأكد؟', 'أيوه، استرجع')
+      .then(function (ok) {
+        if (!ok) return;
+        takeAutoSnapshot('قبل استرجاع نسخة تلقائية', true);
+        pushUndo();
+        state.questions = clone(snap.questions);
+        trash = clone(Array.isArray(snap.trash) ? snap.trash : []);
+        currentIndex = 0; currentFile = null;
+        saveState(); saveTrash(); renderAll();
+        toast('تم استرجاع النسخة التلقائية (' + qCount(snap.questions.length) + ').');
+      });
+  }
+
   /* ---------- Firebase sync plumbing (sync.js is optional) ----------
    * Every local change is written to the cache immediately and pushed
    * to the shared /bank (debounced 300 ms) when the sync module is
@@ -152,6 +233,22 @@
   var pendingWrites = 0;
   var syncStatusReceived = false;
   var lastSyncAt = null;
+  /* Loading gate: the dashboard/counters must not render as if live
+   * until the first sync settles — either live data arrived
+   * (applyRemote) or sync proved unavailable (any setSyncStatus with
+   * a mode other than 'connecting'). Until then the page shows a
+   * loading veil over the working sections (see index.html + the
+   * .sync-pending rules in styles.css), because the seed cache says
+   * "15 approved" while the live bank may say something else. */
+  var syncSettled = false;
+  function markSyncSettled() {
+    if (syncSettled) return;
+    syncSettled = true;
+    document.body.classList.remove('sync-pending');
+    var veil = $('loadingVeil');
+    if (veil) veil.hidden = true;
+    renderAll();
+  }
 
   function bankSnapshot() {
     return { questions: clone(state.questions), trash: clone(trash) };
@@ -189,6 +286,7 @@
   }
   function applyRemote(bank) {
     if (!bank || !Array.isArray(bank.questions)) return;
+    markSyncSettled(); // live data arrived: the numbers are real now.
     var incoming = bankJson(bank);
     lastSyncAt = new Date();
     if (incoming === lastPushedJson) {
@@ -253,6 +351,10 @@
     // stale while the connection is alive. Offline / local-only / error
     // statuses never move it.
     if (lastStatus.mode === 'online') lastSyncAt = new Date();
+    // Any settled status (online / offline / local-only / error) means
+    // we know the state of the world — 'connecting' is the only mode
+    // that keeps the loading veil up.
+    if (lastStatus.mode !== 'connecting') markSyncSettled();
     renderSyncStatus();
   }
   function updateSyncLine() { renderSyncStatus(); }
@@ -265,7 +367,12 @@
     document.documentElement.setAttribute('data-theme', t);
     try { localStorage.setItem(THEME_KEY, t); } catch (e) { /* storage unavailable */ }
     var b = $('themeBtn');
-    if (b) b.textContent = t === 'dark' ? '☀️ فاتح' : '🌙 غامق';
+    // The button names the CURRENT mode (not the mode it switches to):
+    // in dark mode it says "غامق", in light mode "فاتح".
+    if (b) {
+      b.textContent = t === 'dark' ? '🌙 غامق' : '☀️ فاتح';
+      b.title = t === 'dark' ? 'الوضع الغامق حاليًا — اضغط للتبديل للفاتح' : 'الوضع الفاتح حاليًا — اضغط للتبديل للغامق';
+    }
   }
   function initTheme() {
     var t = 'dark';
@@ -361,7 +468,8 @@
     return {
       total: qs.length,
       approved: qs.filter(function (q) { return q.approved; }).length,
-      done: qs.filter(function (q) { return !hasOpenIssue(q); }).length,
+      ready: qs.filter(isReady).length,
+      approvedNotReady: qs.filter(function (q) { return q.approved && hasOpenIssue(q); }).length,
       needsDecision: qs.filter(needsDecision).length,
       needsReview: qs.filter(function (q) { return q.reviewStatus === 'Needs Review'; }).length,
       disputed: qs.filter(function (q) { return q.reviewStatus === 'Disputed'; }).length,
@@ -394,18 +502,22 @@
       ['المجموع', c.total], ['المعتمدة', c.approved], ['محتاجة قرار', c.needsDecision],
       ['محتاجة مراجعة', c.needsReview], ['متنازع عليها', c.disputed],
       ['مجموعات مكررة', c.dupGroups + ' (' + qCount(c.dupRows) + ')'],
-      ['غير مصنف', c.unclassified], ['مستبعدة', c.heldOut], ['مرور', c.hardForReview]
+      ['غير مصنف', c.unclassified], ['مستبعدة', c.heldOut], ['مرور', c.hardForReview],
+      ['جاهز للتصدير', c.ready]
     ];
     $('counts').innerHTML = items.map(function (it) {
       return '<div class="count"><b>' + esc(it[1]) + '</b><span>' + esc(it[0]) + '</span></div>';
     }).join('');
-    // Progress = share of questions with NO open issue (approved AND not
-    // Needs Review/Disputed AND no undecided duplicate decision AND not
-    // held out). It can never be 100% while open issues exist.
-    var pct = c.total ? Math.round(100 * c.done / c.total) : 0;
+    // Headline = "جاهز للتصدير" (approved AND no open issue). The old
+    // text led with "مكتمل بدون مشاكل" while also printing "المعتمدة"
+    // next to it, so 85/85 approved next to 8 still Needs Review read
+    // as a contradiction. The approved-but-not-ready count is printed
+    // explicitly so nothing can be misread.
+    var pct = c.total ? Math.round(100 * c.ready / c.total) : 0;
     $('progressBar').style.width = pct + '%';
-    $('progressText').textContent = 'مكتمل بدون مشاكل مفتوحة: ' + c.done + ' من ' + c.total + ' (' + pct + '٪)' +
-      ' • المعتمدة: ' + c.approved + ' من ' + c.total;
+    $('progressText').textContent = 'جاهز للتصدير: ' + c.ready + ' من ' + c.total + ' (' + pct + '٪)' +
+      ' • المعتمدة: ' + c.approved + ' من ' + c.total +
+      ' • معتمدة لكن فيها مشاكل مفتوحة: ' + c.approvedNotReady;
     renderOpenIssues();
   }
   function renderOpenIssues() {
@@ -416,6 +528,11 @@
     if (o.review.length) parts.push(o.review.join(' و ') + ' محتاجين مراجعة');
     if (o.disputed.length) parts.push(o.disputed.join(' و ') + ' متنازع عليها');
     if (o.dupGroups.length) parts.push('مجموعة ' + o.dupGroups.join(' و ') + ' لسه متقررش Keep/Remove');
+    // Approved questions that still have open issues are surfaced
+    // explicitly — they are NOT silently un-approved, but they are not
+    // "ready" either, and they never reach the Word files.
+    var notReady = state.questions.filter(function (q) { return q.approved && hasOpenIssue(q); }).map(function (q) { return q.qid; });
+    if (notReady.length) parts.push('معتمدة لكن فيها مشاكل مفتوحة: ' + notReady.join('، '));
     if (o.unapproved.length) parts.push(o.unapproved.join(' و ') + ' مش معتمدة');
     if (o.heldOut.length) parts.push(o.heldOut.join(' و ') + ' مستبعدة');
     if (!parts.length) {
@@ -493,11 +610,13 @@
       pos.textContent = ''; qid.textContent = '';
       $('approveBtn').disabled = true;
       $('mururBtn').disabled = true;
+      $('editBtn').disabled = true; // no question loaded: Edit must not stay enabled
       $('detailsPanel').hidden = true; $('dupPanel').hidden = true;
       $('dupBtn').hidden = true;
       return;
     }
     $('approveBtn').disabled = false;
+    $('editBtn').disabled = false;
     var q = list[currentIndex];
     pos.textContent = 'سؤال ' + (currentIndex + 1) + ' من ' + list.length;
     qid.textContent = q.qid;
@@ -514,12 +633,15 @@
         (q.subtopic ? ' — ' + esc(q.subtopic) : '') + '</p>' +
       '<p class="meta-line"><b>إجابة المصدر:</b> ' + srcAns + ' <span class="badge badge-blue">' + srcStatus + '</span>' + statusBadge(q) +
         (q.approved ? ' <span class="badge badge-green">معتمدة ✓</span>' : ' <span class="badge badge-amber">غير معتمدة</span>') +
+        (q.approved && hasOpenIssue(q) ? ' <span class="badge badge-red">معتمدة لكن فيها مشاكل مفتوحة</span>' : '') +
         (q.heldOut ? ' <span class="badge badge-red">مستبعدة</span>' : '') +
         (q.hardForReview ? ' <span class="badge badge-amber">مرور</span>' : '') +
         (q.wordingEdited ? ' <span class="badge badge-blue">صياغة معدّلة</span>' : '') +
         (q.oldCurriculum ? ' <span class="badge badge-red">منهج قديم</span>' : '') + '</p>' +
-      '<p class="q-stem">' + esc(q.question) + '</p>' +
-      '<ul class="options">' + opts + '</ul>' +
+      // dir="ltr": the stem and options are English — inside the Arabic
+      // RTL page their punctuation/numbers jump to the wrong end without it.
+      '<p class="q-stem" dir="ltr">' + esc(q.question) + '</p>' +
+      '<ul class="options" dir="ltr">' + opts + '</ul>' +
       (q.duplicateGroup ? '<p class="meta-line"><b>مجموعة تكرار:</b> ' + esc(q.duplicateGroup) + ' — ' + esc(q.duplicateType || '') +
         ' — قرار الاحتفاظ: <b>' + esc(q.keepDecision || 'Undecided') + '</b>' +
         (q.keepDecision === 'Remove' ? ' <span class="badge badge-red">مستبعد من الوورد</span>' : '') + '</p>' : '');
@@ -571,7 +693,7 @@
             optLabel(o.letter) + ' ' + esc(o.text) + (o.letter === m.correctOption ? ' ✓' : '') + '</div>';
         }).join('');
         return '<div class="dup-card"><b>' + esc(m.qid) + '</b> ' + statusBadge(m) +
-          '<p>' + esc(m.question) + '</p>' + opts +
+          '<p dir="ltr">' + esc(m.question) + '</p>' + opts +
           '<p class="muted">ملاحظة التكرار: ' + esc(m.variantNote || '—') + '</p>' +
           '<p>قرار الاحتفاظ: <b>' + esc(m.keepDecision || 'Undecided') + '</b></p>' +
           '<button type="button" class="secondary" data-keep="' + esc(m.qid) + '">احتفاظ (Keep)</button> ' +
@@ -739,13 +861,24 @@
   $('downloadEditReportBtn').addEventListener('click', downloadEditReport);
 
   function renderAll() {
-    renderCounts(); renderChapterCounts(); renderEditReport(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderFileBanner();
+    renderCounts(); renderChapterCounts(); renderEditReport(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderAutoSnaps(); renderFileBanner();
   }
 
   /* ---------- confirm modal ---------- */
   var confirmResolve = null;
+  var confirmWord = null; // typed-confirmation word for destructive actions (null = plain confirm)
+  function refreshConfirmYes() {
+    $('confirmYesBtn').disabled = !!(confirmWord && $('confirmWordInput').value.trim() !== confirmWord);
+  }
   function closeConfirm(val) {
     $('confirmModal').hidden = true;
+    // Leave the modal pristine for the next confirm (plain or typed).
+    confirmWord = null;
+    var inp = $('confirmWordInput');
+    if (inp) { inp.value = ''; inp.hidden = true; }
+    var hint = $('confirmWordHint');
+    if (hint) hint.hidden = true;
+    $('confirmYesBtn').disabled = false;
     if (confirmResolve) { var r = confirmResolve; confirmResolve = null; r(val); }
   }
   function askConfirm(title, text, yesLabel) {
@@ -762,6 +895,30 @@
   $('confirmYesBtn').addEventListener('click', function () { closeConfirm(true); });
   $('confirmNoBtn').addEventListener('click', function () { closeConfirm(false); });
   $('confirmCloseBtn').addEventListener('click', function () { closeConfirm(false); });
+  $('confirmWordInput').addEventListener('input', refreshConfirmYes);
+  /* Destructive actions (reset to seed, backup import) need a TYPED
+   * confirmation, not just one click: the user must type a short word
+   * (shown in the dialog) before the confirm button enables. This is
+   * the only thing standing between a stray click and wiping the shared
+   * bank for everyone. askConfirm() itself is unchanged — ordinary
+   * confirms (delete file, undo, restore) keep working as before. */
+  function askDestructiveConfirm(title, text, yesLabel, word) {
+    if (confirmResolve) closeConfirm(false);
+    confirmWord = word;
+    $('confirmTitle').textContent = (title && title.trim()) ? title : 'تأكيد';
+    $('confirmText').textContent = (text && text.trim()) ? text : 'متأكد؟';
+    var input = $('confirmWordInput');
+    var hint = $('confirmWordHint');
+    input.value = '';
+    input.hidden = false;
+    hint.hidden = false;
+    hint.textContent = 'للتأكيد، اكتب كلمة: ' + word;
+    $('confirmYesBtn').textContent = yesLabel || 'أيوه، نفّذ';
+    refreshConfirmYes();
+    $('confirmModal').hidden = false;
+    try { input.focus(); } catch (e) { /* ignore */ }
+    return new Promise(function (resolve) { confirmResolve = resolve; });
+  }
   // Clicking the backdrop (outside the white box) cancels, like "إلغاء".
   $('confirmModal').addEventListener('click', function (e) {
     if (e.target === this) closeConfirm(false);
@@ -825,10 +982,41 @@
       toast('لا يمكن اعتماد سؤال بلا إجابة صحيحة — حدّد الإجابة من "تعديل السؤال" أولاً.');
       return;
     }
+    if (!q.approved) {
+      // Approving is blocked while open issues exist: approval must mean
+      // "ready to export". Name the blockers so the reviewer knows what
+      // to fix (review status, duplicate decision, held out). Already-
+      // approved questions with open issues are NOT silently un-approved;
+      // they surface as "معتمدة لكن فيها مشاكل مفتوحة" instead.
+      var blockers = approvalBlockers(q);
+      if (blockers.length) {
+        toast('لا يمكن اعتماد ' + q.qid + ' — فيه مشاكل مفتوحة: ' + blockers.join('، ') + '. حلّها الأول من "تعديل السؤال" أو مجموعة التكرار.');
+        return;
+      }
+    }
     pushUndo();
+    var wasApproving = !q.approved;
     q.approved = !q.approved;
     saveState(); renderAll();
     toast(q.qid + (q.approved ? ' أصبحت معتمدة ✓' : ' تم إلغاء الاعتماد'));
+    if (wasApproving) goTo(currentIndex + 1); // auto-advance to the next question
+  });
+  $('firstUnapprovedBtn').addEventListener('click', function () {
+    // Go to the first unapproved question in the whole bank (not just
+    // the current filter): clear the filters so the question is visible.
+    var idx = -1;
+    state.questions.forEach(function (q, i) { if (idx === -1 && !q.approved) idx = i; });
+    if (idx === -1) { toast('كل الأسئلة معتمدة ✓'); return; }
+    currentFilter = 'all'; currentChapter = 'all'; currentFile = null; searchTerm = '';
+    $('filterSelect').value = 'all';
+    $('chapterFilter').value = 'all';
+    $('fileFilter').value = 'all';
+    $('searchInput').value = '';
+    detailsOpen = false; dupOpen = false;
+    $('detailsBtn').textContent = 'عرض التفاصيل وسبب الإجابة';
+    $('dupBtn').textContent = 'عرض مجموعة التكرار';
+    currentIndex = idx;
+    renderAll();
   });
   // مرور: flag a question as hard, for Dr Omar's surprise "المرور" review round.
   $('mururBtn').addEventListener('click', function () {
@@ -1011,10 +1199,21 @@
   });
 
   /* ---------- Word files (limb-aware) ---------- */
-  // Included in Word: approved AND not held out AND keepDecision is NOT "Remove".
+  // Included in Word: READY questions only — approved AND no open issue
+  // (not Needs Review/Disputed, no undecided duplicate decision, not
+  // held out) AND keepDecision is NOT "Remove". Approving used to be
+  // independent of open issues, so approved-but-not-ready questions
+  // leaked into the export; they are now listed in the preview as a
+  // warning instead (see notReadyApproved()).
   function wordQuestions() {
     return state.questions.filter(function (q) {
-      return q.approved && !q.heldOut && q.keepDecision !== 'Remove';
+      return isReady(q) && q.keepDecision !== 'Remove';
+    });
+  }
+  // Approved but with open issues: excluded from Word, shown as a warning.
+  function notReadyApproved() {
+    return state.questions.filter(function (q) {
+      return q.approved && hasOpenIssue(q) && q.keepDecision !== 'Remove';
     });
   }
   // Approved questions excluded ONLY because their keep decision is Remove.
@@ -1058,7 +1257,7 @@
     groups.forEach(function (g) {
       html += '<h4>' + esc(g.chapter) + (g.subtopic ? ' — ' + esc(g.subtopic) : '') + '</h4>';
       g.questions.forEach(function (q, i) {
-        html += '<div class="wp-q"><b>' + (i + 1) + '. ' + esc(q.question) + '</b>';
+        html += '<div class="wp-q"><b dir="ltr">' + (i + 1) + '. ' + esc(q.question) + '</b>';
         optionsOf(q).forEach(function (o) {
           var isC = o.letter === q.correctOption;
           html += '<div class="wp-opt' + (answersVersion && isC ? ' correct' : '') + '">' +
@@ -1071,8 +1270,13 @@
   }
   function wordHtml(qs, answersVersion) {
     var limbs = limbsIn(qs);
-    if (!limbs.length) return '<p class="empty">لا توجد أسئلة معتمدة بعد.</p>';
+    if (!limbs.length) return '<p class="empty">لا توجد أسئلة جاهزة للتصدير بعد.</p>';
     var html = '';
+    var notReady = notReadyApproved();
+    if (notReady.length) {
+      html += '<p class="excluded-note">⚠ ' + qCount(notReady.length) + ' معتمدة لكن فيها مشاكل مفتوحة ولم تدخل ملفات الوورد: ' +
+        esc(notReady.map(function (q) { return q.qid; }).join('، ')) + '. حلّ المشاكل وستدخل تلقائيًا في التصدير.</p>';
+    }
     var excluded = excludedRemoved();
     if (excluded.length) {
       html += '<p class="excluded-note">⚠ تم استبعاد ' + qCount(excluded.length) + ' معتمدة من ملفات الوورد لأن قرار الاحتفاظ لها Remove: ' +
@@ -1088,8 +1292,10 @@
     var qs = wordQuestions();
     var limbs = limbsIn(qs);
     var files = limbs.map(function (l) { return wordFileName(l, false) + ' + ' + wordFileName(l, true); }).join('، ');
-    $('wordPreviewMeta').textContent = 'من الأسئلة المعتمدة فقط (ويُستبعد منها أي سؤال قراره Remove): ' + qCount(qs.length) +
-      '. الملفات: ' + (files || 'لا توجد ملفات بعد') + '. الترقيم يبدأ من 1 في كل شابتر. في نسخة الإجابات الإجابة الصحيحة باللون الأحمر فقط.';
+    var nr = notReadyApproved().length;
+    $('wordPreviewMeta').textContent = 'من الأسئلة الجاهزة للتصدير فقط (معتمدة وبدون مشاكل مفتوحة — ويُستبعد منها أي سؤال قراره Remove): ' + qCount(qs.length) +
+      (nr ? ' • معتمدة لكن فيها مشاكل مفتوحة (مستبعدة من التصدير): ' + nr + '.' : '') +
+      ' الملفات: ' + (files || 'لا توجد ملفات بعد') + '. الترقيم يبدأ من 1 في كل شابتر. في نسخة الإجابات الإجابة الصحيحة باللون الأحمر فقط.';
     renderWordPreview();
     $('wordModal').hidden = false;
   }
@@ -1112,7 +1318,7 @@
     groups.forEach(function (g) {
       html += '<h2>' + esc(g.chapter) + (g.subtopic ? ' — ' + esc(g.subtopic) : '') + '</h2>';
       g.questions.forEach(function (q, i) {
-        html += '<p><b>' + (i + 1) + '. ' + esc(q.question) + '</b></p>';
+        html += '<p dir="ltr"><b>' + (i + 1) + '. ' + esc(q.question) + '</b></p>';
         optionsOf(q).forEach(function (o) {
           var isC = o.letter === q.correctOption;
           var style = (answersVersion && isC) ? ' style="color:#FF0000;font-weight:bold"' : '';
@@ -1157,8 +1363,8 @@
   function downloadWordFiles() {
     var qs = wordQuestions();
     if (!qs.length) {
-      $('wordStatus').textContent = 'لا توجد أسئلة معتمدة بعد — اعتمد أسئلة أولاً.';
-      toast('لا توجد أسئلة معتمدة بعد');
+      $('wordStatus').textContent = 'لا توجد أسئلة جاهزة للتصدير بعد — اعتمد أسئلة بدون مشاكل مفتوحة أولاً.';
+      toast('لا توجد أسئلة جاهزة للتصدير بعد');
       return;
     }
     var limbs = limbsIn(qs);
@@ -1176,7 +1382,9 @@
       : 'مكتبة docx غير متاحة، فتم تنزيل الملفات بصيغة .doc المتوافقة مع Word بدلاً من .docx.';
     var excl = excludedRemoved();
     if (excl.length) fmt += ' تم استبعاد ' + qCount(excl.length) + ' لأن قرارها Remove (' + excl.map(function (q) { return q.qid; }).join('، ') + ').';
-    $('wordStatus').textContent = fmt + ' عدد الأسئلة: ' + qCount(qs.length) + ' (معتمدة فقط، بدون المستبعدة).';
+    var nr = notReadyApproved();
+    if (nr.length) fmt += ' تم استبعاد ' + qCount(nr.length) + ' معتمدة لكن فيها مشاكل مفتوحة (' + nr.map(function (q) { return q.qid; }).join('، ') + ').';
+    $('wordStatus').textContent = fmt + ' عدد الأسئلة: ' + qCount(qs.length) + ' (جاهزة للتصدير فقط).';
     toast(fmt);
   }
   $('downloadWordBtn').addEventListener('click', downloadWordFiles);
@@ -1522,9 +1730,10 @@
         var data = JSON.parse(reader.result);
         var arr = Array.isArray(data) ? data : data.questions;
         if (!Array.isArray(arr)) throw new Error('bad');
-        askConfirm('استيراد نسخة احتياطية', 'سيتم استبدال كل الأسئلة الحالية (وسلة المحذوفات) بالنسخة الاحتياطية. متأكد؟', 'أيوه، استبدل')
+        askDestructiveConfirm('استيراد نسخة احتياطية', 'سيتم استبدال كل الأسئلة الحالية (وسلة المحذوفات) بالنسخة الاحتياطية. سيتم حفظ نسخة تلقائية من الحالة الحالية أولاً.', 'أيوه، استبدل', 'استبدل')
           .then(function (ok) {
             if (!ok) return;
+            takeAutoSnapshot('قبل استيراد نسخة احتياطية', true);
             pushUndo();
             state.questions = arr.map(function (raw) { return normalizeQuestion(raw, raw.source || '', raw.sourceFile || 'backup.json'); });
             // Backup import keeps the approval flags saved in the backup.
@@ -1540,15 +1749,16 @@
     this.value = '';
   });
   $('resetBtn').addEventListener('click', function () {
-    askConfirm('إعادة تعيين', 'سيتم حذف كل التعديلات والاعتماد والملفات المحذوفة (بما فيها سلة المحذوفات) والرجوع للـ 15 سؤال الأصليين. متأكد؟', 'أيوه، أعد التعيين')
+    askDestructiveConfirm('إعادة تعيين', 'سيتم حذف كل التعديلات والاعتماد والملفات المحذوفة (بما فيها سلة المحذوفات) والرجوع لبيانات البداية الأصلية. سيتم حفظ نسخة تلقائية من الحالة الحالية أولاً.', 'أيوه، أعد التعيين', 'امسح')
       .then(function (ok) {
         if (!ok) return;
+        takeAutoSnapshot('قبل إعادة التعيين', true);
         pushUndo();
         state = seedState();
         trash = [];
         currentIndex = 0; currentFile = null;
         saveState(); saveTrash(); renderAll();
-        toast('تمت إعادة التعيين للبيانات الأصلية (15 سؤال).');
+        toast('تمت إعادة التعيين للبيانات الأصلية (' + qCount(state.questions.length) + ').');
       });
   });
 
@@ -1593,7 +1803,16 @@
     applyRemote: applyRemote,
     setSyncStatus: setSyncStatus,
     markPending: markPending,
-    downloadEditReport: downloadEditReport
+    downloadEditReport: downloadEditReport,
+    isSyncSettled: function () { return syncSettled; },
+    // Test hook: re-arm the loading gate so tests can observe the
+    // pending → settled transition deterministically.
+    _testResetSyncGate: function () {
+      syncSettled = false;
+      document.body.classList.add('sync-pending');
+      var veil = $('loadingVeil');
+      if (veil) veil.hidden = false;
+    }
   };
   setTimeout(function () {
     if (!syncStatusReceived) {

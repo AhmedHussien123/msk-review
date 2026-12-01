@@ -57,11 +57,17 @@ the verified Excel classification (Muscles 5 / Nerves 4 / Surface 3 / Bones 1).
   There is **no "clear all questions" button**.
 - Word section of its own with two side-by-side buttons: "معاينة ملفات الوورد"
   (in-site preview, Questions and Answers versions) and "تنزيل ملفات الوورد"
-  (real downloads), from **approved questions only**, grouped by
-  chapter/sub-chapter, numbering restarting at 1 per chapter group, source
-  under each question, correct option red **only** in the Answers version.
+  (real downloads), from **ready-to-export questions only** — approved AND
+  with no open issue (not Needs Review/Disputed, no undecided duplicate
+  decision, not held out) — grouped by chapter/sub-chapter, numbering
+  restarting at 1 per chapter group, source under each question, correct
+  option red **only** in the Answers version. Approving a question that has
+  open issues is blocked (with a message naming the issues); already-approved
+  questions with open issues are NOT silently un-approved, they surface as
+  "معتمدة لكن فيها مشاكل مفتوحة" in the dashboard and the card, and are
+  listed in the Word preview as a warning instead of entering the files.
   **Limb-aware:** one Questions file and one Answers file per limb that has
-  approved questions — `MSK_UL_Questions.docx` / `MSK_UL_Answers.docx`,
+  ready questions — `MSK_UL_Questions.docx` / `MSK_UL_Answers.docx`,
   `MSK_LL_Questions.docx` / `MSK_LL_Answers.docx` (current data is UL only,
   so 2 files). The preview shows the limb and file name of each file.
   Downloads use the `docx` library from a CDN
@@ -71,7 +77,7 @@ the verified Excel classification (Muscles 5 / Nerves 4 / Surface 3 / Bones 1).
 - **Keep/Remove affects Word export:** a duplicate-group question whose keep
   decision is `Remove` is EXCLUDED from Word preview and downloads (both
   versions) even if it is approved. `Keep` and `Undecided` are included if
-  approved. The preview lists the excluded approved-but-Removed questions
+  ready. The preview lists the excluded approved-but-Removed questions
   with their qids. The decision can be set from the duplicate-group view
   (Keep / Remove / Undecided buttons) or from the edit modal.
 - **Trash / سلة المحذوفات:** deleting a file moves its questions (with
@@ -87,15 +93,18 @@ the verified Excel classification (Muscles 5 / Nerves 4 / Surface 3 / Bones 1).
   filter matches questions whose status is Wrong. No source answers are
   invented: the 15 Arm questions stay empty/Missing because the Arm file
   is unsolved in the source.
-- **Dashboard definitions (same as the Space):** progress % is the share of
-  questions with NO open issue — approved AND reviewStatus is not
+- **Dashboard definitions (same as the Space):** the headline number is
+  "جاهز للتصدير" — approved AND with no open issue (reviewStatus is not
   "Needs Review"/"Disputed" AND no undecided duplicate keep decision AND
-  not held out. "محتاجة قرار" = unapproved + Disputed + Needs Review +
-  undecided duplicate groups. The dashboard lists the remaining open
-  issues by qid under the counters, so it can never show 100% while
-  issues remain. With the current seed: 11/15 done (73%) — ARM-003 and
-  ARM-011 need review, and DG-BICEPS-ORIGIN (ARM-001 + ARM-009) is still
-  undecided.
+  not held out). "المعتمدة" is printed next to it, plus an explicit count
+  of "معتمدة لكن فيها مشاكل مفتوحة", so the counters can no longer
+  contradict each other (85/85 approved with 8 still Needs Review used to
+  read as a contradiction). "محتاجة قرار" = unapproved + Disputed +
+  Needs Review + undecided duplicate groups. The dashboard lists the
+  remaining open issues by qid under the counters, including the
+  approved-but-not-ready ones, so it can never show 100% while issues
+  remain. With the current seed: 11/85 ready (13%) — ARM-003 and ARM-011
+  need review, and DG-BICEPS-ORIGIN (ARM-001 + ARM-009) is still undecided.
 - Arabic plural counts (1 سؤال، 2 سؤالان، 3+ أسئلة); the chapter filter
   shows only chapters that have questions; filter labels are Arabic;
   the toast sits at the top and never blocks clicks; the header follows
