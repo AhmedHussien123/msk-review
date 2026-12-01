@@ -79,6 +79,11 @@
     });
     return out;
   }
+  /* Option letters are stored as capitals (A..F, matching correctOption)
+   * but always DISPLAYED lowercase with a closing parenthesis: a) b) c) d).
+   * Use optLabel() at every render site (card, dup panel, Word preview,
+   * .doc fallback, .docx export) so the format can never drift. */
+  function optLabel(letter) { return String(letter).toLowerCase() + ')'; }
   function isDupUndecided(q) {
     return !!q.duplicateGroup && q.keepDecision !== 'Keep' && q.keepDecision !== 'Remove';
   }
@@ -342,6 +347,7 @@
         case 'heldOut': return !!q.heldOut;
         case 'approved': return !!q.approved;
         case 'flagged': return !!(q.flagForClaude && q.flagForClaude.trim());
+        case 'hardForReview': return !!q.hardForReview;
         case 'wrongSource': return q.sourceAnswerStatus === 'Wrong';
         case 'unclassified': return isUnclassified(q);
         default: return true;
@@ -362,7 +368,8 @@
       dupGroups: Object.keys(dupGroups).length,
       dupRows: qs.filter(function (q) { return !!q.duplicateGroup; }).length,
       unclassified: qs.filter(isUnclassified).length,
-      heldOut: qs.filter(function (q) { return !!q.heldOut; }).length
+      heldOut: qs.filter(function (q) { return !!q.heldOut; }).length,
+      hardForReview: qs.filter(function (q) { return !!q.hardForReview; }).length
     };
   }
   /* Human-readable list of what is still open, by qid. */
@@ -387,7 +394,7 @@
       ['المجموع', c.total], ['المعتمدة', c.approved], ['محتاجة قرار', c.needsDecision],
       ['محتاجة مراجعة', c.needsReview], ['متنازع عليها', c.disputed],
       ['مجموعات مكررة', c.dupGroups + ' (' + qCount(c.dupRows) + ')'],
-      ['غير مصنف', c.unclassified], ['مستبعدة', c.heldOut]
+      ['غير مصنف', c.unclassified], ['مستبعدة', c.heldOut], ['مرور', c.hardForReview]
     ];
     $('counts').innerHTML = items.map(function (it) {
       return '<div class="count"><b>' + esc(it[1]) + '</b><span>' + esc(it[0]) + '</span></div>';
@@ -485,6 +492,7 @@
       card.innerHTML = '<p class="empty">لا توجد أسئلة مطابقة للفلتر الحالي.</p>';
       pos.textContent = ''; qid.textContent = '';
       $('approveBtn').disabled = true;
+      $('mururBtn').disabled = true;
       $('detailsPanel').hidden = true; $('dupPanel').hidden = true;
       $('dupBtn').hidden = true;
       return;
@@ -498,7 +506,7 @@
     var opts = optionsOf(q).map(function (o) {
       var cls = o.letter === q.correctOption ? ' class="correct"' : '';
       var mark = o.letter === q.correctOption ? ' <span class="correct-mark">✓ الإجابة الصحيحة</span>' : '';
-      return '<li' + cls + '><span class="opt-letter">' + o.letter + ')</span><span>' + esc(o.text) + mark + '</span></li>';
+      return '<li' + cls + '><span class="opt-letter">' + optLabel(o.letter) + '</span><span>' + esc(o.text) + mark + '</span></li>';
     }).join('');
     card.innerHTML =
       '<p class="meta-line"><b>المصدر:</b> ' + esc(q.source || '—') + ' <span class="muted">(' + esc(q.sourceFile || '') + ')</span></p>' +
@@ -506,7 +514,10 @@
         (q.subtopic ? ' — ' + esc(q.subtopic) : '') + '</p>' +
       '<p class="meta-line"><b>إجابة المصدر:</b> ' + srcAns + ' <span class="badge badge-blue">' + srcStatus + '</span>' + statusBadge(q) +
         (q.approved ? ' <span class="badge badge-green">معتمدة ✓</span>' : ' <span class="badge badge-amber">غير معتمدة</span>') +
-        (q.heldOut ? ' <span class="badge badge-red">مستبعدة</span>' : '') + '</p>' +
+        (q.heldOut ? ' <span class="badge badge-red">مستبعدة</span>' : '') +
+        (q.hardForReview ? ' <span class="badge badge-amber">مرور</span>' : '') +
+        (q.wordingEdited ? ' <span class="badge badge-blue">صياغة معدّلة</span>' : '') +
+        (q.oldCurriculum ? ' <span class="badge badge-red">منهج قديم</span>' : '') + '</p>' +
       '<p class="q-stem">' + esc(q.question) + '</p>' +
       '<ul class="options">' + opts + '</ul>' +
       (q.duplicateGroup ? '<p class="meta-line"><b>مجموعة تكرار:</b> ' + esc(q.duplicateGroup) + ' — ' + esc(q.duplicateType || '') +
@@ -515,6 +526,9 @@
     var ap = $('approveBtn');
     ap.textContent = q.approved ? '✓ معتمدة — اضغط للإلغاء' : '✓ اعتماد';
     ap.classList.toggle('approved', !!q.approved);
+    var mb = $('mururBtn');
+    mb.textContent = q.hardForReview ? '⭐ مرور ✓' : '⭐ مرور';
+    mb.disabled = false;
     $('dupBtn').hidden = !q.duplicateGroup;
     renderDetails(q);
     renderDup(q);
@@ -532,6 +546,10 @@
       ['نوع التكرار', q.duplicateType], ['ملاحظة قرار الاحتفاظ', q.decisionNote],
       ['ملاحظة الاختيارات', q.optionsNote], ['المسؤول (Owner)', q.owner],
       ['علامة للمراجعة (Flag)', q.flagForClaude],
+      ['سؤال صعب (مرور)', q.hardForReview ? 'نعم' : ''],
+      ['تم تعديل الصياغة', q.wordingEdited ? 'نعم' + (q.wordingEditNote ? ' — ' + q.wordingEditNote : '') : ''],
+      ['تم إكمال اختيار ناقص', q.optionCompleted ? 'نعم — الاختيار المضاف: ' + (q.completedOption ? optLabel(q.completedOption) : '—') : ''],
+      ['منهج قديم (مستبعد)', q.oldCurriculum ? 'نعم' + (q.oldCurriculumReason ? ' — ' + q.oldCurriculumReason : '') : ''],
       ['الطرف (Limb)', q.limb], ['الموديول', q.module]
     ];
     panel.innerHTML = '<dl>' + rows.map(function (r) {
@@ -550,7 +568,7 @@
       '<div class="dup-grid">' + members.map(function (m) {
         var opts = optionsOf(m).map(function (o) {
           return '<div class="wp-opt' + (o.letter === m.correctOption ? ' correct' : '') + '">' +
-            o.letter + ') ' + esc(o.text) + (o.letter === m.correctOption ? ' ✓' : '') + '</div>';
+            optLabel(o.letter) + ' ' + esc(o.text) + (o.letter === m.correctOption ? ' ✓' : '') + '</div>';
         }).join('');
         return '<div class="dup-card"><b>' + esc(m.qid) + '</b> ' + statusBadge(m) +
           '<p>' + esc(m.question) + '</p>' + opts +
@@ -644,8 +662,30 @@
     $('fileBannerText').textContent = 'تعرض أسئلة الملف: ' + currentFile;
   }
 
+  /* Edit-tracking report for Dr Omar's final report: counts + lists of
+   * wording-edited, option-completed and old-curriculum-excluded questions,
+   * each with its recorded reason. Renders only while the panel is open. */
+  function renderEditReport() {
+    var box = $('editReport');
+    if (!box || box.hidden) return;
+    var edited = state.questions.filter(function (q) { return q.wordingEdited; });
+    var completed = state.questions.filter(function (q) { return q.optionCompleted; });
+    var excluded = state.questions.filter(function (q) { return q.oldCurriculum; });
+    function list(arr, noteFn) {
+      if (!arr.length) return '<p class="muted">لا يوجد.</p>';
+      return '<ul>' + arr.map(function (q) {
+        return '<li><b>' + esc(q.qid) + '</b> — ' + esc(noteFn(q) || 'بدون سبب مسجل') + '</li>';
+      }).join('') + '</ul>';
+    }
+    box.innerHTML =
+      '<h3>تقرير التعديلات (لتقرير د. عمر النهائي)</h3>' +
+      '<p><b>صياغة معدّلة:</b> ' + edited.length + '</p>' + list(edited, function (q) { return q.wordingEditNote; }) +
+      '<p><b>اختيار مكمَّل:</b> ' + completed.length + '</p>' + list(completed, function (q) { return 'الاختيار المضاف: ' + (q.completedOption ? optLabel(q.completedOption) : '—'); }) +
+      '<p><b>مستبعدة (منهج قديم):</b> ' + excluded.length + '</p>' + list(excluded, function (q) { return q.oldCurriculumReason; });
+  }
+
   function renderAll() {
-    renderCounts(); renderChapterCounts(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderFileBanner();
+    renderCounts(); renderChapterCounts(); renderEditReport(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderFileBanner();
   }
 
   /* ---------- confirm modal ---------- */
@@ -727,10 +767,24 @@
     var list = filteredQuestions();
     if (!list.length) return;
     var q = list[currentIndex];
+    if (!q.approved && !q.correctOption) {
+      toast('لا يمكن اعتماد سؤال بلا إجابة صحيحة — حدّد الإجابة من "تعديل السؤال" أولاً.');
+      return;
+    }
     pushUndo();
     q.approved = !q.approved;
     saveState(); renderAll();
     toast(q.qid + (q.approved ? ' أصبحت معتمدة ✓' : ' تم إلغاء الاعتماد'));
+  });
+  // مرور: flag a question as hard, for Dr Omar's surprise "المرور" review round.
+  $('mururBtn').addEventListener('click', function () {
+    var list = filteredQuestions();
+    if (!list.length) return;
+    var q = list[currentIndex];
+    pushUndo();
+    q.hardForReview = !q.hardForReview;
+    saveState(); renderAll();
+    toast(q.qid + (q.hardForReview ? ' اتعلمت مرور ⭐' : ' اتشالت من المرور'));
   });
   $('detailsBtn').addEventListener('click', function () {
     detailsOpen = !detailsOpen;
@@ -783,6 +837,12 @@
     this.textContent = box.hidden ? 'عرض العدّادات حسب الشابتر' : 'إخفاء العدّادات حسب الشابتر';
     renderChapterCounts();
   });
+  $('editReportBtn').addEventListener('click', function () {
+    var box = $('editReport');
+    box.hidden = !box.hidden;
+    this.textContent = box.hidden ? 'عرض تقرير التعديلات' : 'إخفاء تقرير التعديلات';
+    renderEditReport();
+  });
 
   /* ---------- files section toggle ---------- */
   $('filesToggleBtn').addEventListener('click', function () {
@@ -809,7 +869,7 @@
     $('editStem').value = q.question || '';
     var grid = $('editOptions');
     grid.innerHTML = ['A','B','C','D','E','F'].map(function (L) {
-      return '<label>الاختيار ' + L + ':<input type="text" data-opt="' + L + '" value="' + esc(q['option' + L] || '') + '"></label>';
+      return '<label>الاختيار ' + optLabel(L) + ':<input type="text" data-opt="' + L + '" value="' + esc(q['option' + L] || '') + '"></label>';
     }).join('');
     $('editError').hidden = true;
     var chSel = $('editChapter');
@@ -821,7 +881,7 @@
     $('editCorrect').value = q.correctOption || 'A';
     var saSel = $('editSourceAnswer');
     saSel.innerHTML = '<option value="">(فارغة — لا توجد إجابة في المصدر)</option>' +
-      ['A','B','C','D','E','F'].map(function (L) { return '<option value="' + L + '">' + L + '</option>'; }).join('');
+      ['A','B','C','D','E','F'].map(function (L) { return '<option value="' + L + '">' + optLabel(L) + '</option>'; }).join('');
     saSel.value = q.sourceAnswer || '';
     var ssSel = $('editSourceStatus');
     ssSel.innerHTML = SOURCE_STATUSES.map(function (s) {
@@ -834,6 +894,13 @@
     $('editNotes').value = q.notes || '';
     $('editOwner').value = q.owner || '';
     $('editFlag').value = q.flagForClaude || '';
+    $('editHard').checked = !!q.hardForReview;
+    $('editWordingEdited').checked = !!q.wordingEdited;
+    $('editWordingNote').value = q.wordingEditNote || '';
+    $('editOptionCompleted').checked = !!q.optionCompleted;
+    $('editCompletedOption').value = q.completedOption || '';
+    $('editOldCurriculum').checked = !!q.oldCurriculum;
+    $('editOldCurrReason').value = q.oldCurriculumReason || '';
     $('editModal').hidden = false;
   }
   $('editBtn').addEventListener('click', openEdit);
@@ -876,6 +943,13 @@
     q.notes = $('editNotes').value.trim();
     q.owner = $('editOwner').value.trim();
     q.flagForClaude = $('editFlag').value.trim();
+    q.hardForReview = $('editHard').checked;
+    q.wordingEdited = $('editWordingEdited').checked;
+    q.wordingEditNote = $('editWordingNote').value.trim();
+    q.optionCompleted = $('editOptionCompleted').checked;
+    q.completedOption = $('editCompletedOption').value;
+    q.oldCurriculum = $('editOldCurriculum').checked;
+    q.oldCurriculumReason = $('editOldCurrReason').value.trim();
     saveState();
     $('editModal').hidden = true;
     renderAll();
@@ -934,7 +1008,7 @@
         optionsOf(q).forEach(function (o) {
           var isC = o.letter === q.correctOption;
           html += '<div class="wp-opt' + (answersVersion && isC ? ' correct' : '') + '">' +
-            o.letter + ') ' + esc(o.text) + (answersVersion && isC ? ' ✓' : '') + '</div>';
+            optLabel(o.letter) + ' ' + esc(o.text) + (answersVersion && isC ? ' ✓' : '') + '</div>';
         });
         html += '<div class="wp-source">المصدر: ' + esc(q.source || '—') + '</div></div>';
       });
@@ -988,7 +1062,7 @@
         optionsOf(q).forEach(function (o) {
           var isC = o.letter === q.correctOption;
           var style = (answersVersion && isC) ? ' style="color:#FF0000;font-weight:bold"' : '';
-          html += '<p' + style + '>' + o.letter + ') ' + esc(o.text) + '</p>';
+          html += '<p' + style + '>' + optLabel(o.letter) + ' ' + esc(o.text) + '</p>';
         });
         html += '<p><small>المصدر: ' + esc(q.source || '—') + '</small></p>';
       });
@@ -1009,7 +1083,7 @@
             var isC = o.letter === q.correctOption;
             children.push(new lib.Paragraph({
               children: [new lib.TextRun({
-                text: o.letter + ') ' + o.text,
+                text: optLabel(o.letter) + ' ' + o.text,
                 bold: !!(answersVersion && isC),
                 color: (answersVersion && isC) ? 'FF0000' : '000000'
               })]
@@ -1053,6 +1127,209 @@
   }
   $('downloadWordBtn').addEventListener('click', downloadWordFiles);
 
+  /* ---------- PDF import (site-side, mechanical only, no AI) ----------
+   * The browser extracts the PDF text with pdf.js (CDN, see index.html)
+   * and this code splits it into questions. No LLM, no API key, no
+   * server: chapter suggestions are keyword counts (same approach as the
+   * librarian bot's classification) and answers are recorded ONLY when
+   * explicitly stated in the text. Everything imported lands as an
+   * unapproved draft (reviewStatus 'New') for a human to check. */
+
+  var CHAPTER_KEYWORDS = {
+    'Bones': ['bone', 'bones', 'عظم', 'عظام', 'skeleton', 'هيكل'],
+    'Muscles': ['muscle', 'muscles', 'عضل', 'عضلة', 'عضلات', 'flexor', 'extensor', 'قابض', 'باسط', 'tendon', 'وتر'],
+    'Joints': ['joint', 'joints', 'مفصل', 'مفاصل', 'ligament', 'رباط'],
+    'Blood Supply': ['artery', 'arteries', 'vein', 'veins', 'شريان', 'شرايين', 'وريد', 'أوردة', 'blood supply', 'vascular', 'أوعية'],
+    'Nerves & Dermatomes': ['nerve', 'nerves', 'عصب', 'أعصاب', 'dermatome', 'dermatomes', 'plexus', 'ضفيرة', 'brachial'],
+    'Specials': ['special', 'specials'],
+    'Surface anatomy & clinical & N injuries': ['surface', 'clinical', 'injury', 'injuries', 'سطحي', 'سريري', 'إصابة', 'إصابات', 'fracture', 'كسر', 'wound', 'جرح']
+  };
+  /* Suggest a chapter by keyword hits in the text; '' when nothing
+   * matched (unclassified — the reviewer decides in the edit modal). */
+  function suggestChapter(text) {
+    var t = ' ' + String(text || '').toLowerCase() + ' ';
+    var best = '', bestN = 0;
+    CHAPTERS.forEach(function (ch) {
+      var kws = CHAPTER_KEYWORDS[ch] || [];
+      var n = 0;
+      kws.forEach(function (k) {
+        var kw = k.toLowerCase();
+        var idx = t.indexOf(kw);
+        while (idx !== -1) { n++; idx = t.indexOf(kw, idx + kw.length); }
+      });
+      if (n > bestN) { bestN = n; best = ch; }
+    });
+    return best;
+  }
+  var ARABIC_OPTION_LETTERS = { 'أ': 'A', 'ب': 'B', 'ج': 'C', 'د': 'D', 'ه': 'E', 'هـ': 'E', 'و': 'F' };
+  /* Parse one question block (head line + following lines) into a question
+   * object, or null when the block has no usable stem/options. Options must
+   * form a sequential run starting at a/A (a, b, c, d…) — a lone 'D.' in a
+   * stem (e.g. "vitamin D.") is ignored because the run never starts at a. */
+  function parseQuestionBlock(block) {
+    var lines = block.body.slice();
+    var answerLetter = '';
+    // Answer lines ("Answer: b", "الإجابة: ب") are removed before option
+    // parsing so the answer letter is never mistaken for an option.
+    lines = lines.filter(function (line) {
+      var m = line.match(/^\s*(?:answer|ans\.?|correct(?:\s+answer)?|الإجابة|الصحيحة)\b\s*[:：]?\s*\(?\s*([a-fA-Fأبجدهـو])\s*\)?/i);
+      if (!m) return true;
+      if (!answerLetter) answerLetter = ARABIC_OPTION_LETTERS[m[1]] || m[1].toUpperCase();
+      return false;
+    });
+    var text = (block.head + '\n' + lines.join('\n')).replace(/[ \t]+/g, ' ');
+    var markerRe = /\(?([a-fA-F])[.)]\s+/g;
+    var markers = [];
+    var m;
+    while ((m = markerRe.exec(text)) !== null) markers.push({ letter: m[1].toUpperCase(), start: m.index, end: m.index + m[0].length });
+    if (!markers.length || markers[0].letter !== 'A') return null;
+    var opts = {};
+    var expected = 0; // 0 = A, 1 = B, …
+    var stemEnd = markers[0].start;
+    for (var i = 0; i < markers.length; i++) {
+      var mk = markers[i];
+      if (mk.letter.charCodeAt(0) - 65 !== expected) break;
+      var nextStart = (i + 1 < markers.length) ? markers[i + 1].start : text.length;
+      opts[mk.letter] = text.slice(mk.end, nextStart).replace(/\s+/g, ' ').trim();
+      expected++;
+    }
+    if (expected < 2) return null; // fewer than 2 options: not a usable MCQ
+    var stem = text.slice(0, stemEnd).replace(/\s+/g, ' ').trim();
+    if (!stem) return null;
+    var optText = Object.keys(opts).map(function (L) { return opts[L]; }).join(' ');
+    var q = { question: stem, chapter: suggestChapter(stem + ' ' + optText), reviewStatus: 'New' };
+    ['A','B','C','D','E','F'].forEach(function (L) { q['option' + L] = opts[L] || ''; });
+    q.correctOption = answerLetter;
+    q.sourceAnswer = answerLetter;
+    q.sourceAnswerStatus = answerLetter ? 'Unverified' : 'Missing';
+    return q;
+  }
+  /* Parse extracted PDF text into questions. Pure (no DOM, no pdf.js) so
+   * the smoke test can exercise it directly. Accepted question starts:
+   * "1.", "1)", "1-", "Q1", "Q 1.", "Question 1", "Question #1".
+   * Returns { questions, skipped } — blocks without usable options are
+   * counted in skipped, never imported as broken questions. */
+  function parseQuestionsFromText(text, source, sourceFile) {
+    var stem = String(sourceFile || 'import.pdf').replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').toUpperCase();
+    if (!stem) stem = 'PDF';
+    var lines = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    var qStart = /^\s*(?:Q(?:uestion)?\s*#?\s*(\d+)|(\d+))\s*[.\)\:\-]\s*(.*)$/i;
+    var blocks = [];
+    var cur = null;
+    lines.forEach(function (line) {
+      var m = line.match(qStart);
+      if (m) {
+        if (cur) blocks.push(cur);
+        cur = { num: m[1] || m[2], head: (m[3] || '').trim(), body: [] };
+      } else if (cur) {
+        cur.body.push(line);
+      }
+    });
+    if (cur) blocks.push(cur);
+    var questions = [], skipped = 0;
+    blocks.forEach(function (b) {
+      var parsed = parseQuestionBlock(b);
+      if (!parsed) { skipped++; return; }
+      parsed.qid = 'PDF-' + stem + '-' + b.num;
+      parsed.source = source || '';
+      parsed.sourceFile = sourceFile || '';
+      questions.push(parsed);
+    });
+    return { questions: questions, skipped: skipped };
+  }
+  var PDFJS_VERSION = '3.11.174';
+  var PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@' + PDFJS_VERSION + '/build/pdf.worker.min.js';
+  /* Extract plain text from a PDF File with pdf.js (browser only). Throws
+   * an Error with message 'pdfjs-missing' when the CDN library failed to
+   * load, so the UI can say so clearly instead of failing silently. */
+  async function extractPdfText(file) {
+    var lib = window.pdfjsLib;
+    if (!lib) throw new Error('pdfjs-missing');
+    try {
+      if (lib.GlobalWorkerOptions && !lib.GlobalWorkerOptions.workerSrc) {
+        lib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER;
+      }
+    } catch (e) { /* workerSrc already set */ }
+    var data = await file.arrayBuffer();
+    var pdf = await lib.getDocument({ data: data }).promise;
+    var pages = [];
+    for (var i = 1; i <= pdf.numPages; i++) {
+      var page = await pdf.getPage(i);
+      var content = await page.getTextContent();
+      // Line breaks: hasEOL is unreliable across PDF producers (some emit
+      // a whole page as one run), so also split when the text baseline
+      // (transform[5], the y coordinate) jumps by more than 5pt — a new
+      // line is ~10–17pt below the previous one, while superscripts move
+      // only a few points. Same-line fragments join with no separator.
+      var lines = [];
+      var cur = '';
+      var prevY = null;
+      content.items.forEach(function (it) {
+        var y = (it.transform && typeof it.transform[5] === 'number') ? it.transform[5] : null;
+        var newLine = !!it.hasEOL || (prevY !== null && y !== null && Math.abs(y - prevY) > 5);
+        if (newLine && cur) { lines.push(cur); cur = ''; }
+        cur += it.str;
+        if (y !== null) prevY = y;
+      });
+      if (cur) lines.push(cur);
+      pages.push(lines.join('\n'));
+    }
+    return pages.join('\n');
+  }
+  var pendingPdfQuestions = null;
+  /* Read a PDF file, parse it, and show a preview; the import itself only
+   * happens when the user presses "استيراد الأسئلة كمسودات". */
+  async function importPdfFile(file) {
+    var status = $('pdfStatus');
+    var source = $('pdfSourceInput').value.trim();
+    if (!source) { status.textContent = 'اكتب اسم المصدر الأول.'; return; }
+    if (!window.pdfjsLib) {
+      status.textContent = 'تعذّر تحميل مكتبة قراءة PDF (pdf.js) — تحقق من الاتصال بالإنترنت ثم أعد تحميل الصفحة وحاول مرة أخرى.';
+      return;
+    }
+    status.textContent = 'جارٍ استخراج النص من PDF…';
+    $('pdfImportBtn').disabled = true;
+    $('pdfPreview').hidden = true;
+    pendingPdfQuestions = null;
+    try {
+      var text = await extractPdfText(file);
+      var res = parseQuestionsFromText(text, source, file.name);
+      pendingPdfQuestions = res.questions;
+      var prev = $('pdfPreview');
+      prev.hidden = false;
+      var shown = res.questions.slice(0, 10).map(function (q, i) {
+        var optCount = ['A','B','C','D','E','F'].filter(function (L) { return q['option' + L]; }).length;
+        return '<li><b>' + (i + 1) + '.</b> ' + esc(q.question.slice(0, 120)) +
+          ' — الشابتر المقترح: ' + esc(q.chapter || 'غير مصنف') +
+          ' — ' + optCount + ' اختيارات' +
+          (q.correctOption ? ' — الإجابة: ' + optLabel(q.correctOption) : ' — بلا إجابة') + '</li>';
+      }).join('');
+      prev.innerHTML = '<p><b>تم تحليل ' + res.questions.length + ' سؤال</b>' +
+        (res.skipped ? ' (وتخطّي ' + res.skipped + ' كتلة لم تُفهم كسؤال باختيارات)' : '') + ':</p><ol>' + shown + '</ol>' +
+        (res.questions.length > 10 ? '<p class="muted">…و' + (res.questions.length - 10) + ' سؤال آخر.</p>' : '');
+      status.textContent = res.questions.length
+        ? 'راجع المعاينة ثم اضغط "استيراد الأسئلة كمسودات".'
+        : 'لم يتم العثور على أسئلة باختيارات في هذا الملف.';
+      $('pdfImportBtn').disabled = !res.questions.length;
+    } catch (e) {
+      status.textContent = 'تعذّرت قراءة الملف: ' + (e && e.message ? e.message : 'خطأ غير معروف');
+      pendingPdfQuestions = null;
+    }
+  }
+  $('pdfFileInput').addEventListener('change', function () {
+    var f = this.files[0];
+    this.value = '';
+    if (f) importPdfFile(f);
+  });
+  $('pdfImportBtn').addEventListener('click', function () {
+    if (!pendingPdfQuestions || !pendingPdfQuestions.length) return;
+    importPdfQuestions(pendingPdfQuestions);
+    pendingPdfQuestions = null;
+    $('pdfImportBtn').disabled = true;
+    $('pdfPreview').hidden = true;
+    $('pdfStatus').textContent = '';
+  });
+
   /* ---------- add file / import ---------- */
   $('jsonFileInput').addEventListener('change', function () {
     pendingJsonFile = this.files[0] || null;
@@ -1080,7 +1357,10 @@
     ['A','B','C','D','E','F'].forEach(function (L) { if (q['option' + L] == null) q['option' + L] = ''; });
     q.chapter = q.chapter || '';
     q.subtopic = q.subtopic || '';
-    q.correctOption = q.correctOption || 'A';
+    // No invented answers: a question with no recorded correct option
+    // stays unanswered (correctOption '') instead of defaulting to 'A'.
+    // The approve button refuses to approve such a question (see below).
+    q.correctOption = q.correctOption || '';
     q.reviewStatus = q.reviewStatus || 'New';
     q.source = source || q.source || '';
     q.sourceFile = sourceFile || q.sourceFile || '';
@@ -1097,19 +1377,29 @@
     q.optionsNote = q.optionsNote || '';
     q.owner = q.owner || '';
     q.flagForClaude = q.flagForClaude || '';
+    q.hardForReview = !!q.hardForReview;
+    // Edit tracking for Dr Omar's final report (recorded in the edit modal,
+    // surfaced in the dashboard "تقرير التعديلات" section).
+    q.wordingEdited = !!q.wordingEdited;
+    q.wordingEditNote = q.wordingEditNote || '';
+    q.optionCompleted = !!q.optionCompleted;
+    q.completedOption = q.completedOption || '';
+    q.oldCurriculum = !!q.oldCurriculum;
+    q.oldCurriculumReason = q.oldCurriculumReason || '';
     q.heldOut = !!q.heldOut;
     q.limb = (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL';
     q.approved = false; // imported questions always start unapproved (manual approval only)
     q.approvedBy = '';
     return q;
   }
-  function importQuestions(arr, fileName) {
-    var source = $('newSourceInput').value.trim();
-    if (!source) { toast('اكتب اسم المصدر الأول.'); return; }
+  /* Shared append step for every import path (JSON + PDF): de-duplicate
+   * qids, push one undo snapshot, append, save and re-render. Returns the
+   * imported questions (with final qids). Imported questions always start
+   * unapproved (normalizeQuestion forces approved=false). */
+  function appendQuestions(normalizedArr, fileName) {
     var existing = {};
     state.questions.forEach(function (q) { existing[q.qid] = true; });
-    var imported = arr.map(function (raw) {
-      var q = normalizeQuestion(raw, source, fileName);
+    var imported = normalizedArr.map(function (q) {
       if (existing[q.qid]) {
         var base = q.qid, n = 2;
         while (existing[base + '-' + n]) n++;
@@ -1121,16 +1411,33 @@
     pushUndo();
     state.questions = state.questions.concat(imported);
     saveState(); renderAll();
+    return imported;
+  }
+  function importQuestions(arr, fileName) {
+    var source = $('newSourceInput').value.trim();
+    if (!source) { toast('اكتب اسم المصدر الأول.'); return; }
+    var imported = appendQuestions(arr.map(function (raw) { return normalizeQuestion(raw, source, fileName); }), fileName);
     $('jsonFileInput').value = ''; pendingJsonFile = null; $('importJsonBtn').disabled = true;
     toast('تم استيراد ' + qCount(imported.length) + ' من ' + fileName + ' — كلها غير معتمدة.');
+  }
+  function importPdfQuestions(parsed) {
+    var fileName = (parsed[0] && parsed[0].sourceFile) || 'pdf-import.pdf';
+    var imported = appendQuestions(parsed.map(function (raw) {
+      return normalizeQuestion(raw, raw.source || '', raw.sourceFile || fileName);
+    }), fileName);
+    toast('تم استيراد ' + qCount(imported.length) + ' كمسودات من ' + fileName + ' — كلها غير معتمدة ومحتاجة مراجعة.');
   }
   $('docFileInput').addEventListener('change', function () {
     var f = this.files[0];
     if (!f) return;
     var note = $('docNote');
     note.hidden = false;
-    note.innerHTML = 'ملف "' + esc(f.name) + '" لا يمكن استخراجه هنا: استخراج الأسئلة من PDF/Word وحلّها وتصنيفها يحتاج سيرفر Muse (السبيس الأصلي)، والمتصفح وحده لا يستطيع ذلك. ' +
-      'الحل: استخرج الأسئلة في سبيس Muse ثم صدّرها JSON واستوردها هنا، أو استخدم "تنزيل قالب JSON للاستيراد" واملأه بالأسئلة.';
+    if (/\.pdf$/i.test(f.name)) {
+      note.innerHTML = 'ملفات PDF تُستورد من قسم "استيراد أسئلة من PDF" أعلاه — ارفع الملف هناك وسيتم استخراج الأسئلة منه مباشرة.';
+    } else {
+      note.innerHTML = 'ملف "' + esc(f.name) + '" لا يمكن استخراجه هنا: استخراج الأسئلة من Word وحلّها وتصنيفها يحتاج سبيس Muse (السبيس الأصلي)، والمتصفح وحده لا يستطيع ذلك. ' +
+        'الحل: استخرج الأسئلة في سبيس Muse ثم صدّرها JSON واستوردها هنا، أو استخدم "تنزيل قالب JSON للاستيراد" واملأه بالأسئلة.';
+    }
     this.value = '';
   });
   $('templateBtn').addEventListener('click', function () {
@@ -1222,6 +1529,11 @@
       b.updatedBy = (window.MSK_SYNC && window.MSK_SYNC.uid) || 'local';
       return b;
     },
+    optLabel: optLabel,
+    suggestChapter: suggestChapter,
+    parseQuestionsFromText: parseQuestionsFromText,
+    importPdfFile: importPdfFile,
+    importPdfQuestions: importPdfQuestions,
     getSeedBank: seedBankForSync,
     decideSeed: decideSeed,
     applyRemote: applyRemote,

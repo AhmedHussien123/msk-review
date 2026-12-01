@@ -10,10 +10,13 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
 </script>
 <link rel="stylesheet" href="styles.css">
 <!-- External requests this site makes: the docx library (real .docx Word
-     downloads; falls back to Word-compatible .doc if it fails to load)
+     downloads; falls back to Word-compatible .doc if it fails to load),
+     pdf.js (PDF text extraction for the upload page below; if it fails
+     to load, the upload section says so instead of failing silently),
      and the Firebase SDK (live shared question bank; if it fails to load,
      the site works on its localStorage cache only and says so). -->
 <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js" defer></script>
 <script src="data.js" defer></script>
 <script src="firebase-config.js" defer></script>
 <script src="app.js" defer></script>
@@ -51,6 +54,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
     <div id="openIssues"></div>
     <button id="chapterCountsBtn" type="button" class="secondary">عرض العدّادات حسب الشابتر</button>
     <div id="chapterCounts" class="chapter-counts" hidden></div>
+    <button id="editReportBtn" type="button" class="secondary">عرض تقرير التعديلات</button>
+    <div id="editReport" class="chapter-counts" hidden></div>
   </section>
 
   <!-- Toolbar: filters + search -->
@@ -66,6 +71,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           <option value="heldOut">مستبعدة</option>
           <option value="approved">المعتمدة</option>
           <option value="flagged">المُعلَّمة للمراجعة</option>
+          <option value="hardForReview">أسئلة المرور</option>
           <option value="wrongSource">إجابة المصدر غلط</option>
           <option value="unclassified">غير مصنف</option>
         </select>
@@ -105,6 +111,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
     <div class="card-actions">
       <button id="detailsBtn" type="button" class="secondary">عرض التفاصيل وسبب الإجابة</button>
       <button id="editBtn" type="button" class="secondary">تعديل السؤال</button>
+      <button id="mururBtn" type="button" class="secondary">⭐ مرور</button>
       <button id="dupBtn" type="button" class="secondary" hidden>عرض مجموعة التكرار</button>
     </div>
     <div id="detailsPanel" class="details" hidden></div>
@@ -139,6 +146,25 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       <button id="downloadWordBtn" type="button">تنزيل ملفات الوورد</button>
     </div>
     <p id="wordStatus" class="muted"></p>
+  </section>
+
+  <!-- PDF import (site-side, mechanical only, no AI) -->
+  <section class="card pdf-import" aria-label="استيراد أسئلة من PDF">
+    <h2>استيراد أسئلة من PDF</h2>
+    <p class="muted">ارفع ملف PDF وسيقوم المتصفح باستخراج النص منه وتقسيمه لأسئلة (رقم السؤال + اختيارات a/b/c/d)، مع اقتراح شابتر لكل سؤال من الكلمات المفتاحية. الأسئلة المستوردة تدخل كمسودات غير معتمدة (محتاجة مراجعة) — ولا يتم اختراع إجابات: السؤال الذي لا توجد إجابة مصرّح بها في الملف يبقى بلا إجابة.</p>
+    <div class="add-file-row">
+      <label>اسم المصدر:
+        <input id="pdfSourceInput" type="text" placeholder="مثال: Anatomy MSK Atlas">
+      </label>
+      <label>ملف PDF:
+        <input id="pdfFileInput" type="file" accept=".pdf,application/pdf">
+      </label>
+    </div>
+    <p id="pdfStatus" class="muted"></p>
+    <div id="pdfPreview" class="chapter-counts" hidden></div>
+    <div class="add-file-row">
+      <button id="pdfImportBtn" type="button" disabled>استيراد الأسئلة كمسودات</button>
+    </div>
   </section>
 
   <!-- Add file / backup -->
@@ -192,8 +218,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       </label>
       <label>الإجابة الصحيحة:
         <select id="editCorrect">
-          <option value="A">A</option><option value="B">B</option><option value="C">C</option>
-          <option value="D">D</option><option value="E">E</option><option value="F">F</option>
+          <option value="A">a)</option><option value="B">b)</option><option value="C">c)</option>
+          <option value="D">d)</option><option value="E">e)</option><option value="F">f)</option>
         </select>
       </label>
       <label>إجابة المصدر:
@@ -228,6 +254,24 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       </label>
       <label>علامة للمراجعة (Flag):
         <input id="editFlag" type="text">
+      </label>
+      <label><input type="checkbox" id="editHard"> سؤال صعب — للمرور</label>
+      <p class="track-head"><b>تتبّع التعديلات (لتقرير د. عمر)</b></p>
+      <label><input type="checkbox" id="editWordingEdited"> تم تعديل صياغة السؤال</label>
+      <label>سبب/ملاحظة تعديل الصياغة:
+        <input id="editWordingNote" type="text" placeholder="مثال: تصحيح إملائي في السؤال">
+      </label>
+      <label><input type="checkbox" id="editOptionCompleted"> تم إكمال اختيار ناقص</label>
+      <label>الاختيار المضاف:
+        <select id="editCompletedOption">
+          <option value="">—</option>
+          <option value="A">a)</option><option value="B">b)</option><option value="C">c)</option>
+          <option value="D">d)</option><option value="E">e)</option><option value="F">f)</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="editOldCurriculum"> استبعاد: منهج قديم</label>
+      <label>سبب الاستبعاد (منهج قديم):
+        <input id="editOldCurrReason" type="text" placeholder="مثال: السؤال من المنهج القديم، غير موجود في الكتاب الحالي">
       </label>
       <div class="modal-actions">
         <button type="submit">حفظ</button>
