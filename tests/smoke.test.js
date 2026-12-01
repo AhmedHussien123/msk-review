@@ -229,12 +229,16 @@ async function loadPage(port, seedStorage) {
     check('Firebase config is present (public client config)', !!w2.MSK_FIREBASE_CONFIG && w2.MSK_FIREBASE_CONFIG.projectId === 'msk-review-52ea4' && w2.MSK_FIREBASE_CONFIG.databaseURL === 'https://msk-review-52ea4-default-rtdb.firebaseio.com', w2.MSK_FIREBASE_CONFIG && w2.MSK_FIREBASE_CONFIG.projectId);
     check('MSK_APP sync API is exposed', typeof w2.MSK_APP === 'object' && typeof w2.MSK_APP.decideSeed === 'function' && typeof w2.MSK_APP.applyRemote === 'function' && typeof w2.MSK_APP.setSyncStatus === 'function' && typeof w2.MSK_APP.getBank === 'function');
     check('offline fallback banner says local-only', $2('syncStatusText').textContent.indexOf('تعمل محليًا فقط') !== -1, $2('syncStatusText').textContent.slice(0, 80));
+    check('no last-sync timestamp before any online contact', $2('syncStatusText').textContent.indexOf('آخر مزامنة') === -1, $2('syncStatusText').textContent.slice(0, 80));
     check('seed decision: empty bank seeds', w2.MSK_APP.decideSeed(null).seed === true && w2.MSK_APP.decideSeed({ questions: [] }).seed === true);
     check('seed decision: existing bank never overwritten', w2.MSK_APP.decideSeed({ questions: [{ qid: 'X' }] }).seed === false);
     check('seed bank has the 85 questions', w2.MSK_APP.decideSeed(null).bank.questions.length === 85);
     // setSyncStatus renders the online state with the online count.
     w2.MSK_APP.setSyncStatus({ mode: 'online', onlineCount: 2, message: 'متصل — اختبار.' });
     check('setSyncStatus renders online + count', $2('syncNotice').classList.contains('sync-online') && $2('syncStatusText').textContent.indexOf('2') !== -1, $2('syncStatusText').textContent.slice(0, 80));
+    // An online status (e.g. a presence/heartbeat update) also refreshes
+    // the last-sync timestamp, even with no data change.
+    check('online status refreshes the last-sync timestamp', $2('syncStatusText').textContent.indexOf('آخر مزامنة') !== -1, $2('syncStatusText').textContent.slice(0, 120));
     // applyRemote: a remote edit replaces the bank but keeps the user
     // on the same question (position by qid) and updates the cache.
     // First reset the filters (section 9 left them on wrongSource/ARM-003).
