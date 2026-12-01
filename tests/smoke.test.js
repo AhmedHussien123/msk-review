@@ -245,6 +245,62 @@ async function loadPage(port, seedStorage) {
     click($('editReportBtn')); // hide the report again
     setSearch('');
 
+    // --- 7f. Edit report download (.docx + .doc fallback) ---
+    check('edit report download button exists', !!$('downloadEditReportBtn'));
+    // Re-apply the same tracking flags as 7d on ARM-003.
+    setSearch('ARM-003');
+    click($('editBtn'));
+    $('editWordingEdited').checked = true;
+    $('editWordingNote').value = 'تصحيح إملائي';
+    $('editOptionCompleted').checked = true;
+    $('editCompletedOption').value = 'D';
+    $('editOldCurriculum').checked = true;
+    $('editOldCurrReason').value = 'منهج قديم 2019';
+    $('editForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    // Fake the docx library (same stub shape as 7b, plus HEADING_1): capture
+    // every Paragraph text that would go into the .docx, without a download.
+    const reportTexts = [];
+    window.docx = {
+      HeadingLevel: { HEADING_1: 'h1', HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) reportTexts.push(c._text); });
+        if (opts.text) reportTexts.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click($('downloadEditReportBtn'));
+    await sleep(50);
+    check('downloaded .docx report has title + date', reportTexts.indexOf('تقرير التعديلات — بنك أسئلة MSK') !== -1 && reportTexts.some(function (t) { return /^التاريخ: \d{4}-\d{2}-\d{2}$/.test(t); }), reportTexts.slice(0, 4).join(' | '));
+    check('downloaded report lists tracked question with reasons', reportTexts.some(function (t) { return t.indexOf('ARM-003') !== -1 && t.indexOf('تصحيح إملائي') !== -1; }) && reportTexts.some(function (t) { return t.indexOf('ARM-003') !== -1 && t.indexOf('منهج قديم 2019') !== -1; }) && reportTexts.some(function (t) { return t.indexOf('d)') !== -1; }), reportTexts.join(' | '));
+    check('downloaded report counts are 1/1/1', reportTexts.indexOf('صياغة معدّلة: 1') !== -1 && reportTexts.indexOf('اختيار مكمَّل: 1') !== -1 && reportTexts.indexOf('مستبعدة (منهج قديم): 1') !== -1, reportTexts.join(' | '));
+    // Empty case: reset the flags and download again.
+    click($('editBtn'));
+    $('editWordingEdited').checked = false;
+    $('editWordingNote').value = '';
+    $('editOptionCompleted').checked = false;
+    $('editCompletedOption').value = '';
+    $('editOldCurriculum').checked = false;
+    $('editOldCurrReason').value = '';
+    $('editForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    reportTexts.length = 0;
+    click($('downloadEditReportBtn'));
+    await sleep(50);
+    check('downloaded report shows 0/0/0 and لا يوجد when nothing is tracked', reportTexts.indexOf('صياغة معدّلة: 0') !== -1 && reportTexts.indexOf('اختيار مكمَّل: 0') !== -1 && reportTexts.indexOf('مستبعدة (منهج قديم): 0') !== -1 && reportTexts.filter(function (t) { return t === 'لا يوجد.'; }).length === 3, reportTexts.join(' | '));
+    // .doc fallback: no docx library -> a .doc download via an anchor click.
+    // Patch the anchor click so jsdom never attempts a real navigation.
+    window.docx = undefined;
+    const anchorClicks = [];
+    const origAnchorClick = window.HTMLAnchorElement.prototype.click;
+    window.HTMLAnchorElement.prototype.click = function () { anchorClicks.push(this.download + '|' + String(this.href).slice(0, 24)); };
+    click($('downloadEditReportBtn'));
+    await sleep(250);
+    check('.doc fallback downloads MSK_Edit_Report.doc', anchorClicks.some(function (c) { return c.indexOf('MSK_Edit_Report.doc') === 0; }), anchorClicks.join(' | '));
+    window.HTMLAnchorElement.prototype.click = origAnchorClick;
+    setSearch('');
+
     // --- 7e. PDF import: parser + chapter suggestion + missing-library message + import as drafts ---
     const samplePdfText = [
       '1. Which muscle flexes the elbow?',
