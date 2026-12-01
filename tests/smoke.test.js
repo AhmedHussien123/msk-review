@@ -167,6 +167,129 @@ async function loadPage(port, seedStorage) {
     setSearch('');
     await sleep(50);
 
+    // --- 7b. Lowercase options a) b) c) d) in card, Word preview, .docx ---
+    check('optLabel renders lowercase a)', window.MSK_APP.optLabel('A') === 'a)' && window.MSK_APP.optLabel('D') === 'd)');
+    check('question card shows lowercase options', $('questionCard').innerHTML.indexOf('opt-letter">a)</span>') !== -1, $('questionCard').innerHTML.slice(0, 200));
+    click($('previewWordBtn'));
+    const previewHtml2 = $('wordPreview').innerHTML;
+    check('Word preview uses lowercase options', previewHtml2.indexOf('>a) ') !== -1 && previewHtml2.indexOf('>A) ') === -1, previewHtml2.slice(0, 200));
+    click($('wordCloseBtn'));
+    // Fake the docx library: capture every Paragraph/TextRun text that
+    // would go into the .docx, without ever triggering a download.
+    const docxTexts = [];
+    window.docx = {
+      HeadingLevel: { HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) docxTexts.push(c._text); });
+        if (opts.text) docxTexts.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click($('downloadWordBtn'));
+    await sleep(50);
+    check('.docx content uses lowercase options', docxTexts.some(function (t) { return t.indexOf('a) ') === 0; }) && !docxTexts.some(function (t) { return /^[A-F]\) /.test(t); }), docxTexts.slice(0, 6).join(' | '));
+    window.docx = undefined;
+
+    // --- 7c. مرور flag: toggle, badge, filter, dashboard count, edit checkbox ---
+    check('dashboard shows مرور count 0 initially', document.querySelectorAll('#counts .count')[8].textContent.indexOf('مرور') !== -1, document.querySelectorAll('#counts .count')[8].textContent);
+    setSearch('ARM-003');
+    click($('marurBtn'));
+    check('مرور toggle adds badge to card', $('questionCard').textContent.indexOf('مرور') !== -1);
+    check('dashboard مرور count is 1', document.querySelectorAll('#counts .count')[8].textContent.indexOf('1') !== -1, document.querySelectorAll('#counts .count')[8].textContent);
+    $('filterSelect').value = 'hardForReview';
+    $('filterSelect').dispatchEvent(new window.Event('change', { bubbles: true }));
+    check('مرور filter lists only the flagged question', $('qidLabel').textContent === 'ARM-003' && $('positionLabel').textContent.indexOf('1 من 1') !== -1, $('positionLabel').textContent);
+    $('filterSelect').value = 'all';
+    $('filterSelect').dispatchEvent(new window.Event('change', { bubbles: true }));
+    setSearch('ARM-003');
+    click($('marurBtn')); // unflag again
+    check('مرور toggle off removes badge and count', $('questionCard').textContent.indexOf('مرور') === -1 && document.querySelectorAll('#counts .count')[8].textContent.indexOf('0') !== -1);
+    click($('editBtn'));
+    check('edit modal has مرور checkbox', !!$('editHard'));
+    $('editHard').checked = true;
+    $('editForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    check('edit modal checkbox flags مرور', $('questionCard').textContent.indexOf('مرور') !== -1);
+    click($('editBtn'));
+    $('editHard').checked = false;
+    $('editForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    check('edit modal checkbox unflags مرور', $('questionCard').textContent.indexOf('مرور') === -1);
+    setSearch('');
+
+    // --- 7d. Edit tracking for Dr Omar's report ---
+    setSearch('ARM-003');
+    click($('editBtn'));
+    $('editWordingEdited').checked = true;
+    $('editWordingNote').value = 'تصحيح إملائي';
+    $('editOptionCompleted').checked = true;
+    $('editCompletedOption').value = 'D';
+    $('editOldCurriculum').checked = true;
+    $('editOldCurrReason').value = 'منهج قديم 2019';
+    $('editForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    check('card shows tracking badges', $('questionCard').textContent.indexOf('صياغة معدّلة') !== -1 && $('questionCard').textContent.indexOf('منهج قديم') !== -1, $('questionCard').textContent.slice(0, 200));
+    click($('editReportBtn'));
+    check('edit report lists the tracked question with reasons', $('editReport').textContent.indexOf('ARM-003') !== -1 && $('editReport').textContent.indexOf('تصحيح إملائي') !== -1 && $('editReport').textContent.indexOf('منهج قديم 2019') !== -1 && $('editReport').textContent.indexOf('d)') !== -1, $('editReport').textContent.slice(0, 300));
+    check('edit report counts are 1/1/1', $('editReport').textContent.indexOf('صياغة معدّلة: 1') !== -1 && $('editReport').textContent.indexOf('اختيار مكمَّل: 1') !== -1 && $('editReport').textContent.indexOf('مستبعدة (منهج قديم): 1') !== -1, $('editReport').textContent.slice(0, 200));
+    // reset the tracking flags so the bank stays pristine for later sections
+    click($('editBtn'));
+    $('editWordingEdited').checked = false;
+    $('editWordingNote').value = '';
+    $('editOptionCompleted').checked = false;
+    $('editCompletedOption').value = '';
+    $('editOldCurriculum').checked = false;
+    $('editOldCurrReason').value = '';
+    $('editForm').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    check('edit report back to 0/0/0 after reset', $('editReport').textContent.indexOf('صياغة معدّلة: 0') !== -1 && $('editReport').textContent.indexOf('اختيار مكمَّل: 0') !== -1 && $('editReport').textContent.indexOf('مستبعدة (منهج قديم): 0') !== -1);
+    click($('editReportBtn')); // hide the report again
+    setSearch('');
+
+    // --- 7e. PDF import: parser + chapter suggestion + missing-library message + import as drafts ---
+    const samplePdfText = [
+      '1. Which muscle flexes the elbow?',
+      'a) Biceps brachii',
+      'b) Triceps brachii',
+      'c) Deltoid',
+      'd) Brachialis',
+      'Answer: a',
+      '',
+      '2. The axillary artery is a continuation of which artery?',
+      'A) Subclavian artery',
+      'B) Brachial artery',
+      'C) Aorta',
+      'D) Carotid artery',
+      '',
+      '3. A block with no options at all',
+      'Some text here',
+      '',
+      'Q4. Which nerve supplies the thenar muscles?',
+      'a) Median nerve',
+      'b) Ulnar nerve',
+      'c) Radial nerve',
+      'd) Axillary nerve',
+      'Answer: a'
+    ].join('\n');
+    const parsed = window.MSK_APP.parseQuestionsFromText(samplePdfText, 'Test Source', 'test.pdf');
+    check('PDF parser finds 3 questions, skips 1 option-less block', parsed.questions.length === 3 && parsed.skipped === 1, parsed.questions.length + '/' + parsed.skipped);
+    check('PDF parser detects the stated answer', parsed.questions[0].correctOption === 'A' && parsed.questions[0].sourceAnswer === 'A');
+    check('PDF parser leaves unanswered questions unanswered', parsed.questions[1].correctOption === '' && parsed.questions[1].sourceAnswer === '');
+    check('PDF parser suggests chapters by keyword', parsed.questions[0].chapter === 'Muscles' && parsed.questions[1].chapter === 'Blood Supply' && parsed.questions[2].chapter === 'Nerves & Dermatomes', parsed.questions.map(function (q) { return q.chapter; }).join(','));
+    check('suggestChapter returns empty when nothing matches', window.MSK_APP.suggestChapter('hello world') === '');
+    check('upload section exists', !!$('pdfFileInput') && !!$('pdfImportBtn') && !!$('pdfSourceInput'));
+    $('pdfSourceInput').value = 'Test Source';
+    window.pdfjsLib = undefined; // force the missing-library path deterministically
+    await window.MSK_APP.importPdfFile({ name: 'test.pdf' });
+    check('upload shows a clear message when pdf.js fails to load', $('pdfStatus').textContent.indexOf('pdf.js') !== -1, $('pdfStatus').textContent.slice(0, 100));
+    window.MSK_APP.importPdfQuestions(parsed.questions);
+    check('PDF import adds 3 drafts, approved stays 15', document.querySelector('#counts .count b').textContent === '88' && document.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1, document.querySelector('#counts .count b').textContent);
+    setSearch('Which muscle flexes');
+    check('imported draft is findable by its stem', $('qidLabel').textContent === 'PDF-TEST-1', $('qidLabel').textContent);
+    setSearch('');
+    key('z', { ctrlKey: true }); // undo the import so later sections see the clean 85-question bank
+    await sleep(50);
+    check('undo removes the imported drafts', document.querySelector('#counts .count b').textContent === '85');
+
     // --- 8. Delete -> reload -> restore from trash ---
     click($('filesToggleBtn'));
     click(document.querySelector('[data-delete]'));
