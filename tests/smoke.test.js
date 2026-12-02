@@ -961,6 +961,40 @@ async function loadPage(port, seedStorage, opts) {
     errors = errors.concat(dom6._errors);
     const $6 = (id) => d6.getElementById(id);
     check('logout: no session restore after a reload', !$6('nameOverlay').hidden && $6('meName').textContent === 'سجّل اسمك', $6('meName').textContent);
+    // 18. Activity sync backfill: local-only entries upload once sync is
+    //     ready, exactly once, and a failed push stays pending for retry.
+    const localBefore = w3.MSK_APP.getReviewer().activity.filter(function (a) { return a.id && a.id.charAt(0) === 'a'; });
+    check('act: there are local-only activities to backfill', localBefore.length > 0, String(localBefore.length));
+    const pushed3 = [];
+    w3.MSK_SYNC = { pushActivity: function (entry) { pushed3.push(entry); return Promise.resolve('-remote' + pushed3.length); } };
+    w3.MSK_APP._testBackfillActivity();
+    await sleep(50);
+    check('act: backfill pushes every local-only entry once', pushed3.length === localBefore.length, pushed3.length + '/' + localBefore.length);
+    const afterBackfill = w3.MSK_APP.getReviewer().activity;
+    check('act: backfilled entries now carry remote keys', afterBackfill.every(function (a) { return !a.id || a.id.charAt(0) === '-'; }), afterBackfill.map(function (a) { return a.id; }).join(','));
+    w3.MSK_APP._testBackfillActivity();
+    await sleep(50);
+    check('act: second backfill pushes nothing (idempotent)', pushed3.length === localBefore.length, String(pushed3.length));
+    // Failure path: the mock rejects BEFORE the entry is merged in, so the
+    // trailing backfill inside mergeActivity attempts the push and fails.
+    w3.MSK_SYNC = { pushActivity: function () { return Promise.reject(new Error('boom')); } };
+    w3.MSK_APP._testMergeActivity([{ id: 'a-fail-1', by: 'أحمد', what: 'اختبار فاشل', detail: '', time: '', ts: 9999999999999, type: '', qid: '' }]);
+    await sleep(50);
+    const failedEntry = w3.MSK_APP.getReviewer().activity.find(function (a) { return a.what === 'اختبار فاشل'; });
+    check('act: failed push keeps the entry pending with its local id', !!failedEntry && failedEntry.id === 'a-fail-1', failedEntry && failedEntry.id);
+    // Adopt: a remote copy of a local entry links it instead of duplicating.
+    const seed7 = {};
+    seed7['msk-review-activity-v1'] = JSON.stringify([{ id: 'a-local-7', by: 'أحمد', what: 'نشاط قديم', detail: 'تفصيل', time: '04:00 ص', ts: 1796170000000, type: '', qid: '' }]);
+    const dom7 = await loadPage(port, seed7, { skipGate: true });
+    const w7 = dom7.window; const d7 = w7.document;
+    errors = errors.concat(dom7._errors);
+    const pushed7 = [];
+    w7.MSK_SYNC = { pushActivity: function (entry) { pushed7.push(entry); return Promise.resolve('-rk7'); } };
+    w7.MSK_APP._testMergeActivity([{ id: '-remote7', by: 'أحمد', what: 'نشاط قديم', detail: 'تفصيل', time: '04:00 ص', ts: 1796170000000, type: '', qid: '' }]);
+    await sleep(50);
+    const adopted = w7.MSK_APP.getReviewer().activity.find(function (a) { return a.what === 'نشاط قديم'; });
+    check('act: remote copy links the local entry instead of duplicating', !!adopted && adopted.id === '-remote7' && w7.MSK_APP.getReviewer().activity.filter(function (a) { return a.what === 'نشاط قديم'; }).length === 1, adopted && adopted.id);
+    check('act: linked entry is not pushed again by the backfill', pushed7.length === 0, String(pushed7.length));
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

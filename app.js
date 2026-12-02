@@ -363,12 +363,46 @@
   }
   function pushActivityRemote(entry) {
     var s = window.MSK_SYNC;
-    if (s && typeof s.pushActivity === 'function') {
-      try {
-        var p = s.pushActivity({ by: entry.by, what: entry.what, detail: entry.detail, time: entry.time, ts: entry.ts, type: entry.type, qid: entry.qid });
-        if (p && p.then) p.then(function (key) { if (key) { entry.id = key; saveActivity(); } }).catch(function () {});
-      } catch (e) {}
+    if (!s || typeof s.pushActivity !== 'function') return Promise.resolve(false);
+    try {
+      var p = s.pushActivity({ by: entry.by, what: entry.what, detail: entry.detail, time: entry.time, ts: entry.ts, type: entry.type, qid: entry.qid });
+      if (!p || !p.then) return Promise.resolve(false);
+      return p.then(function (key) {
+        if (key) { entry.id = key; saveActivity(); return true; }
+        return false;
+      }).catch(function (err) {
+        /* Was silently swallowed: a failed push looked exactly like a
+         * working one, and the shared log stayed empty with no clue.
+         * Surface it, and let the backfill retry it. */
+        if (window.console && console.warn) console.warn('[activity] push failed, will retry:', err && (err.code || err.message || err));
+        return false;
+      });
+    } catch (e) {
+      if (window.console && console.warn) console.warn('[activity] push failed, will retry:', e);
+      return Promise.resolve(false);
     }
+  }
+  /* Backfill: upload every local-only activity entry (local ids start
+   * with 'a'; Firebase push keys start with '-') once sync is ready.
+   * This heals the two failure modes that left /activity empty: pushes
+   * attempted before MSK_SYNC existed (e.g. logging in seconds after
+   * load), and pushes that failed silently. Entries that already have a
+   * remote key are skipped, so a reload never double-pushes. Runs after
+   * every /activity snapshot merge and after a successful login. */
+  var pushingIds = {};
+  var backfillTimer = null;
+  function backfillActivity() {
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.pushActivity !== 'function') return;
+    activity.forEach(function (e) {
+      if (!e || !e.id || e.id.charAt(0) !== 'a' || pushingIds[e.id]) return;
+      var oldId = e.id;
+      pushingIds[oldId] = true;
+      pushActivityRemote(e).then(function (ok) {
+        delete pushingIds[oldId];
+        if (!ok && !backfillTimer) backfillTimer = setTimeout(function () { backfillTimer = null; backfillActivity(); }, 30000);
+      });
+    });
   }
   function pushPinRequestRemote(req) {
     var s = window.MSK_SYNC;
@@ -547,6 +581,7 @@
         writeSession(n, hash); // remember me on this device
         renderMe();
         $('nameOverlay').hidden = true;
+        backfillActivity(); // sync may have become ready since load
         if (first) { logActivity('دخل الموقع وسجّل اسمه كمراجع', 'تم التحقق بالـ PIN'); toast('أهلاً يا ' + n + ' — كل اللي هتعمله هيتسجّل باسمك في سجل المراجعين'); }
         else if (changed) { logActivity('بدّل المراجع المسجّل إلى «' + n + '»', 'تم التحقق بالـ PIN'); toast('بقيت مسجّل باسم ' + n); }
       });
@@ -950,18 +985,28 @@
     var changed = false;
     entries.forEach(function (e) {
       if (!e || !e.what) return;
-      var dup = activity.some(function (a) {
-        return a.id === e.id || (a.ts === e.ts && a.by === e.by && a.what === e.what && a.detail === (e.detail || ''));
+      var dup = null;
+      activity.forEach(function (a) {
+        if (a.id === e.id || (a.ts === e.ts && a.by === e.by && a.what === e.what && a.detail === (e.detail || ''))) dup = a;
       });
-      if (dup) return;
+      if (dup) {
+        /* Link a local-only entry to its remote copy, so the backfill
+         * does not push it a second time. */
+        if (dup.id && dup.id.charAt(0) === 'a' && e.id && e.id.charAt(0) === '-') { dup.id = e.id; changed = true; }
+        return;
+      }
       activity.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), by: e.by || 'مراجع', what: e.what, detail: e.detail || '', time: e.time || '', ts: e.ts || 0, type: e.type || '', qid: e.qid || '' });
       changed = true;
     });
-    if (!changed) return;
-    activity.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
-    if (activity.length > ACTIVITY_MAX) activity.length = ACTIVITY_MAX;
-    saveActivity();
-    renderActivity();
+    if (changed) {
+      activity.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+      if (activity.length > ACTIVITY_MAX) activity.length = ACTIVITY_MAX;
+      saveActivity();
+      renderActivity();
+    }
+    /* Even with nothing new to merge (e.g. an empty /activity), this is
+     * the moment sync is known-ready — backfill local-only entries. */
+    backfillActivity();
   }
   function mergePinReqs(entries) {
     if (!Array.isArray(entries)) return;
@@ -3168,6 +3213,10 @@
     getReviewer: function () {
       return { reviewer: reviewer, activity: clone(activity), pinResetRequests: clone(pinResetRequests) };
     },
+    // Test hooks: run the activity backfill, and merge a remote activity
+    // snapshot, as if Firebase had delivered it.
+    _testBackfillActivity: backfillActivity,
+    _testMergeActivity: mergeActivity,
     // Test hook: log out and clear the session (reviewer, activity,
     // requests) WITHOUT wiping the stored PIN bindings — a real logout
     // must not erase other reviewers' PINs. Then re-open the gate.
