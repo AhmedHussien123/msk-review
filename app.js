@@ -1622,6 +1622,32 @@
     if (si && si.value !== searchTerm) si.value = searchTerm;
   }
   var VIEW_TITLES = { dashboard: 'لوحة المتابعة', review: 'مراجعة الأسئلة', duplicates: 'مجموعات التكرار', report: 'تقرير التعديلات', import: 'استيراد PDF', trash: 'سلة المهملات', guide: 'ابدأ من هنا', profile: 'بروفايل المراجع' };
+  /* ---------- Focus mode (mobile review) ---------- */
+  // One question filling the screen, a big approve button, filters behind
+  // a single button. Default: ON on small screens, OFF on desktop; the
+  // choice is remembered per device. Applies only on the review view.
+  var FOCUS_KEY = 'msk-review-focus-v1';
+  var focusPref = null;
+  try { var _fp = localStorage.getItem(FOCUS_KEY); focusPref = _fp === null ? null : _fp === '1'; } catch (e) {}
+  function focusModeOn() {
+    if (focusPref !== null) return focusPref;
+    try { return !!(window.matchMedia && window.matchMedia('(max-width: 900px)').matches); } catch (e) { return false; }
+  }
+  function updateFocusProgress() {
+    var p = $('focusProgress'); if (!p) return;
+    if (currentView !== 'review') { p.textContent = ''; return; }
+    var list = filteredQuestions();
+    p.textContent = list.length ? ('سؤال ' + (currentIndex + 1) + ' من ' + list.length) : '';
+  }
+  function applyFocusMode() {
+    var on = currentView === 'review' && focusModeOn();
+    document.body.classList.toggle('focus-mode', on);
+    if (!on) document.body.classList.remove('focus-filters-open');
+    var t = $('focusToggleBtn'); if (t) t.textContent = on ? '✕ إلغاء التركيز' : '🎯 وضع التركيز';
+    var f = $('focusFilterBtn'); if (f) { f.hidden = !on; if (!on) f.textContent = '🔍 الفلاتر'; }
+    var p = $('focusProgress'); if (p) p.hidden = !on;
+    updateFocusProgress();
+  }
   function showView(view) {
     currentView = view;
     document.querySelectorAll('.view').forEach(function (s) { s.classList.toggle('active', s.id === 'view-' + view); });
@@ -1633,6 +1659,7 @@
     if (view === 'dashboard') renderDashboard();
     if (view === 'duplicates') renderDupView();
     if (view === 'profile') renderProfile();
+    applyFocusMode();
   }
   function jumpToQid(qid) {
     currentFilter = 'all'; currentChapter = 'all'; currentFile = null; currentSource = 'all'; hardOnly = false; searchTerm = '';
@@ -1840,10 +1867,12 @@
     if (!q) {
       $('detailsPanel').hidden = true;
       $('dupPanel').hidden = true;
+      updateFocusProgress();
       return;
     }
     renderDetails(q);
     renderDup(q);
+    updateFocusProgress();
   }
   function renderDetails(q) {
     var panel = $('detailsPanel');
@@ -2361,6 +2390,16 @@
     detailsOpen = false; dupOpen = false;
     currentIndex = idx;
     renderAll();
+  });
+  $('focusToggleBtn').addEventListener('click', function () {
+    // Flip the remembered preference (default is the small-screen default).
+    focusPref = !focusModeOn();
+    try { localStorage.setItem(FOCUS_KEY, focusPref ? '1' : '0'); } catch (e) {}
+    applyFocusMode();
+  });
+  $('focusFilterBtn').addEventListener('click', function () {
+    var open = document.body.classList.toggle('focus-filters-open');
+    this.textContent = open ? '✕ إغلاق الفلاتر' : '🔍 الفلاتر';
   });
   $('undoBtn').addEventListener('click', doUndo);
 
