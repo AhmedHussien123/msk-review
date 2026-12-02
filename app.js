@@ -1398,9 +1398,12 @@
     // explicitly so nothing can be misread.
     var pct = c.total ? Math.round(100 * c.ready / c.total) : 0;
     $('progressBar').style.width = pct + '%';
+    // Name the two disjoint parts the approved total splits into, so the
+    // tiles can't be mis-added (63 ready + 8 needs-review is NOT the
+    // total — needs-review is one kind of open issue inside the 22).
     $('progressText').textContent = 'جاهز للتصدير: ' + c.ready + ' من ' + c.total + ' (' + pct + '٪)' +
       ' • المعتمدة: ' + c.approved + ' من ' + c.total +
-      ' • معتمدة لكن فيها مشاكل مفتوحة: ' + c.approvedNotReady;
+      ' (منها ' + c.ready + ' جاهزة، و ' + c.approvedNotReady + ' فيها مشاكل مفتوحة)';
     renderOpenIssues();
   }
   function renderOpenIssues() {
