@@ -809,6 +809,7 @@ async function loadPage(port, seedStorage, opts) {
     // make its computed display none — checking the hidden property alone
     // would NOT have caught this (it was already true).
     check('gate: cancel button is really hidden while logged out', $3('nameCancel').hidden === true && w3.getComputedStyle($3('nameCancel')).display === 'none', w3.getComputedStyle($3('nameCancel')).display);
+    check('logout hook: remembered session is cleared', w3.localStorage.getItem('msk-review-session-v1') === null);
     await pick3('أحمد', '9999');
     check('login: wrong PIN rejected with a clear message', $3('pinErr').classList.contains('show') && $3('pinErr').textContent.indexOf('مش بتاع') !== -1 && !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك', $3('pinErr').textContent);
     await pick3('أحمد', '1234');
@@ -827,6 +828,20 @@ async function loadPage(port, seedStorage, opts) {
     errors = errors.concat(dom4._errors);
     const $4 = (id) => d4.getElementById(id);
     check('log: entries survive a reload', $4('activityLog').textContent.indexOf('اعتمد') !== -1 && $4('activityLog').textContent.indexOf('MSK-IBW1-001') !== -1 && $4('activityLog').textContent.indexOf('أحمد') !== -1, $4('activityLog').textContent.slice(0, 200));
+    // 7b. Remember-me: the seeded session (written at login) restores the
+    // reviewer across the reload — the gate stays closed, no PIN asked.
+    check('session: remembered login survives a reload (no gate, still أحمد)', $4('nameOverlay').hidden === true && $4('meName').textContent === 'أحمد', $4('meName').textContent);
+    // 7c. A stale session (hash no longer matches the binding — e.g. the
+    // PIN was reset) is dropped and the gate re-opens.
+    const staleSeed = {
+      'msk-review-reviewers-v1': JSON.stringify({ 'أحمد': { pinHash: ahmedHash, updatedAt: Date.now() } }),
+      'msk-review-session-v1': JSON.stringify({ name: 'أحمد', pinHash: '0000000000000000' }),
+    };
+    const dom5 = await loadPage(port, staleSeed, { skipGate: false });
+    const w5 = dom5.window; const d5 = w5.document;
+    errors = errors.concat(dom5._errors);
+    const $5 = (id) => d5.getElementById(id);
+    check('session: stale session is dropped, gate re-opens', !$5('nameOverlay').hidden && $5('meName').textContent === 'سجّل اسمك' && w5.localStorage.getItem('msk-review-session-v1') === null, $5('meName').textContent);
     // 8. Profile: counts per action type; question row links back to review.
     click3($3('meBtn'));
     check('profile: opens the profile view', $3('view-profile').classList.contains('active'));
