@@ -448,6 +448,50 @@
   function validateGate() {
     $('nameGo').disabled = !(pickedName() && $('pinInput').value.trim().length === 4);
   }
+  /* "Remember me on this device": after a successful PIN login the
+   * session is stored in localStorage, so a refresh does NOT ask for
+   * the PIN again. Only the PIN *hash* is stored, never the PIN, and
+   * it is checked against the stored binding — if the PIN was reset
+   * since (admin reset, from any device), the session is dropped and
+   * the gate re-opens. Switching names overwrites the session; the
+   * test logout hook clears it. */
+  var SESSION_KEY = 'msk-review-session-v1';
+  function readSession() {
+    try { var o = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); return (o && o.name && o.pinHash) ? o : null; }
+    catch (e) { return null; }
+  }
+  function writeSession(name, pinHash) {
+    try { localStorage.setItem(SESSION_KEY, JSON.stringify({ name: name, pinHash: pinHash })); } catch (e) {}
+  }
+  function clearSession() {
+    try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+  }
+  // Restore a remembered login at boot (synchronous, local mirror only,
+  // fail-closed). Returns true when the gate can stay closed.
+  function tryRestoreSession() {
+    var s = readSession();
+    if (!s) return false;
+    var local = reviewersLocal[s.name];
+    if (!local || local.pinHash !== s.pinHash) { clearSession(); return false; }
+    reviewer = s.name;
+    renderMe();
+    return true;
+  }
+  // Async re-check (prefers Firebase): if the binding changed since the
+  // session was stored — e.g. an admin reset the PIN from another device
+  // — drop the remembered login and re-open the gate.
+  function validateSessionAsync() {
+    var s = readSession();
+    if (!s || reviewer !== s.name) return;
+    getReviewerHash(s.name).then(function (h) {
+      if (!h || h === s.pinHash) return;
+      clearSession();
+      reviewer = '';
+      renderMe(); renderActivity();
+      openNameGate();
+      toast('الـ PIN بتاعك اتغيّر — سجّل دخولك تاني بالـ PIN الجديد.');
+    });
+  }
   function openNameGate() {
     // Pre-fill the last reviewer name from localStorage (convenience
     // only — the PIN is always required). The in-session reviewer wins
@@ -486,6 +530,7 @@
         var first = !reviewer, changed = reviewer && reviewer !== n;
         reviewer = n;
         try { localStorage.setItem(REVIEWER_KEY, n); } catch (e) {}
+        writeSession(n, hash); // remember me on this device
         renderMe();
         $('nameOverlay').hidden = true;
         if (first) { logActivity('دخل الموقع وسجّل اسمه كمراجع', 'تم التحقق بالـ PIN'); toast('أهلاً يا ' + n + ' — كل اللي هتعمله هيتسجّل باسمك في سجل المراجعين'); }
@@ -791,6 +836,7 @@
         if (!target || newPin.length !== 4) return;
         hashPin(newPin).then(function (hash) {
           setReviewerHash(target, hash);
+          if (target === reviewer) writeSession(target, hash); // own PIN reset: keep the session valid
           lastPinReset = { name: target, pin: newPin };
           adminResetPick = '';
           logActivity('أعيد تعيين PIN ' + target + ' بواسطة الأدمن', 'المراجع نسى الـ PIN بتاعه، والأدمن عيّنله PIN جديد من قسم الأدمن في بروفايله');
@@ -819,6 +865,7 @@
           var newPin = inp.value.trim();
           hashPin(newPin).then(function (hash) {
             setReviewerHash(req.name, hash);
+            if (req.name === reviewer) writeSession(req.name, hash); // own PIN reset: keep the session valid
             lastPinReset = { name: req.name, pin: newPin };
             resolvePinRequest(req.key);
             logActivity('أعيد تعيين PIN ' + req.name + ' بواسطة الأدمن', 'بناءً على طلب إعادة التعيين اللي بعته المراجع — الأدمن عيّن PIN جديد واتبعت للمراجع');
@@ -3086,6 +3133,7 @@
       loginPick = ''; adminResetPick = ''; lastPinReset = null; forgotPick = ''; lastForgotName = '';
       try {
         localStorage.removeItem(REVIEWER_KEY);
+        localStorage.removeItem(SESSION_KEY);
         localStorage.removeItem(ACTIVITY_KEY);
         localStorage.removeItem(PINREQ_KEY);
       } catch (e) {}
@@ -3102,15 +3150,20 @@
     }
   };
   /* ---------- identity boot ----------
-   * The login gate opens on every entry (no auto-login) — unless the
+   * A remembered login (localStorage session, written on PIN login)
+   * restores the reviewer without asking for the PIN again — unless the
    * test hook window.MSK_SKIP_LOGIN_GATE is set, in which case sections
-   * 1–14 of the smoke test run without logging in. */
+   * 1–14 of the smoke test run without logging in. With no valid
+   * session the login gate opens on every entry. */
   loadActivity();
   loadPinReqs();
   loadReviewersLocal();
   renderMe();
   renderActivity();
-  if (!window.MSK_SKIP_LOGIN_GATE) openNameGate();
+  if (!window.MSK_SKIP_LOGIN_GATE) {
+    if (!tryRestoreSession()) openNameGate();
+    else validateSessionAsync();
+  }
   subscribeIdentity();
   setTimeout(function () {
     if (!syncStatusReceived) {
