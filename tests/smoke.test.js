@@ -1012,6 +1012,46 @@ async function loadPage(port, seedStorage, opts) {
     var split8 = head8.match(/منها (\d+) جاهزة، و (\d+) فيها مشاكل مفتوحة/);
     var appr8 = head8.match(/المعتمدة: (\d+) من/);
     check('headline split adds up to the approved count', !!split8 && !!appr8 && (+split8[1] + +split8[2]) === +appr8[1], head8);
+    // 20. Focus mode (mobile review): toggle, filters sheet, progress,
+    //     review-only scope, remembered preference.
+    var cssText = fs.readFileSync(path.join(ROOT, 'styles.css'), 'utf8');
+    check('focus CSS hides the question list', cssText.indexOf('body.focus-mode .qlist') !== -1, 'missing focus .qlist rule');
+    check('focus CSS enlarges the approve button', cssText.indexOf('body.focus-mode #approveBtn') !== -1, 'missing focus #approveBtn rule');
+    check('focus CSS turns filters into a bottom sheet', cssText.indexOf('body.focus-mode.focus-filters-open #view-review .filters') !== -1, 'missing focus filters-sheet rule');
+    var navReview8 = d8.querySelector('[data-view="review"]');
+    navReview8.click();
+    await sleep(150);
+    check('focus off by default on a wide screen (jsdom)', !d8.body.classList.contains('focus-mode'), d8.body.className);
+    check('focus toggle button exists', !!d8.getElementById('focusToggleBtn'), 'no focusToggleBtn');
+    d8.getElementById('focusToggleBtn').click();
+    await sleep(50);
+    check('focus toggle turns focus mode on', d8.body.classList.contains('focus-mode'), d8.body.className);
+    check('focus shows the filters button', !d8.getElementById('focusFilterBtn').hidden, 'focusFilterBtn still hidden');
+    check('focus shows position سؤال 1 من 85', d8.getElementById('focusProgress').textContent === 'سؤال 1 من 85', d8.getElementById('focusProgress').textContent);
+    check('focus choice is remembered', w8.localStorage.getItem('msk-review-focus-v1') === '1', w8.localStorage.getItem('msk-review-focus-v1'));
+    d8.getElementById('focusFilterBtn').click();
+    check('filters button opens the filters sheet', d8.body.classList.contains('focus-filters-open') && d8.getElementById('focusFilterBtn').textContent.indexOf('إغلاق') !== -1, d8.getElementById('focusFilterBtn').textContent);
+    d8.getElementById('focusFilterBtn').click();
+    check('filters button closes the sheet again', !d8.body.classList.contains('focus-filters-open'), d8.body.className);
+    d8.querySelector('[data-view="dashboard"]').click();
+    await sleep(150);
+    check('focus applies only on the review view', !d8.body.classList.contains('focus-mode'), d8.body.className);
+    navReview8.click();
+    await sleep(150);
+    check('focus comes back on the review view (preference kept)', d8.body.classList.contains('focus-mode'), d8.body.className);
+    // Persistence across reloads, both ways.
+    const dom9 = await loadPage(port, { 'msk-review-focus-v1': '1' }, { skipGate: true });
+    const w9 = dom9.window; const d9 = w9.document;
+    errors = errors.concat(dom9._errors);
+    d9.querySelector('[data-view="review"]').click();
+    await sleep(150);
+    check('remembered focus=1 restores focus mode', d9.body.classList.contains('focus-mode'), d9.body.className);
+    const dom10 = await loadPage(port, { 'msk-review-focus-v1': '0' }, { skipGate: true });
+    const w10 = dom10.window; const d10 = w10.document;
+    errors = errors.concat(dom10._errors);
+    d10.querySelector('[data-view="review"]').click();
+    await sleep(150);
+    check('remembered focus=0 keeps focus mode off', !d10.body.classList.contains('focus-mode'), d10.body.className);
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

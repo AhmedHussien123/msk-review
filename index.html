@@ -138,6 +138,11 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
 
       <!-- ===== Review ===== -->
       <section class="view" id="view-review">
+        <div class="focus-bar">
+          <button class="btn small" id="focusToggleBtn" type="button">🎯 وضع التركيز</button>
+          <button class="btn small primary" id="focusFilterBtn" type="button" hidden>🔍 الفلاتر</button>
+          <span class="focus-progress" id="focusProgress" hidden></span>
+        </div>
         <div class="filters">
           <input type="search" id="searchInput" placeholder="ابحث في نص السؤال أو الكود…" aria-label="بحث">
           <select id="chapterFilter" aria-label="الشابتر">
