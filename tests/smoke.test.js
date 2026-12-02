@@ -1052,6 +1052,20 @@ async function loadPage(port, seedStorage, opts) {
     d10.querySelector('[data-view="review"]').click();
     await sleep(150);
     check('remembered focus=0 keeps focus mode off', !d10.body.classList.contains('focus-mode'), d10.body.className);
+    // 21. Delete button text must stay readable: the legacy filled
+    //     `button.danger` rule paints the background red while the new-UI
+    //     `.btn.danger` rule paints the text red — without an explicit
+    //     transparent background the word "حذف" vanished into a pink box.
+    var css21 = fs.readFileSync(path.join(ROOT, 'styles.css'), 'utf8');
+    check('delete button rule sets a transparent background', css21.indexOf('.btn.danger{ color:var(--red); border-color:var(--line2); background:transparent; }') !== -1, 'missing background:transparent on .btn.danger');
+    var delBtn = d8.getElementById('delBtn');
+    check('delete button exists on the review card', !!delBtn, 'no delBtn');
+    if (delBtn) {
+      var delStyle = w8.getComputedStyle(delBtn);
+      check('delete button text color differs from its background', delStyle.color !== delStyle.backgroundColor, 'color=' + delStyle.color + ' bg=' + delStyle.backgroundColor);
+      check('delete button background is transparent', delStyle.backgroundColor === 'rgba(0, 0, 0, 0)' || delStyle.backgroundColor === 'transparent', delStyle.backgroundColor);
+      check('delete button shows the word حذف', delBtn.textContent.indexOf('حذف') !== -1, delBtn.textContent);
+    }
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
