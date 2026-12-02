@@ -112,7 +112,7 @@ async function loadPage(port, seedStorage, opts) {
     // --- 3. Chapter filter has no empty chapters ---
     const chapterOpts = Array.from($('chapterFilter').options).map((o) => o.value);
     check('chapter filter shows Bones now, still hides empty Joints', chapterOpts.indexOf('Bones') !== -1 && chapterOpts.indexOf('Joints') === -1, chapterOpts.join(','));
-    check('chapter filter shows only chapters with questions', chapterOpts.indexOf('Muscles') !== -1 && chapterOpts.indexOf('Specials') !== -1);
+    check('chapter filter shows only chapters with questions', chapterOpts.indexOf('Scapular Ms') !== -1 && chapterOpts.indexOf('Specials') !== -1 && chapterOpts.indexOf('Muscles') === -1 && chapterOpts.indexOf('Blood Supply') === -1);
 
     // --- 4. Confirm modal: Escape / backdrop / cancel ---
     click($('previewWordBtn'));
@@ -335,7 +335,7 @@ async function loadPage(port, seedStorage, opts) {
     check('PDF parser finds 3 questions, skips 1 option-less block', parsed.questions.length === 3 && parsed.skipped === 1, parsed.questions.length + '/' + parsed.skipped);
     check('PDF parser detects the stated answer', parsed.questions[0].correctOption === 'A' && parsed.questions[0].sourceAnswer === 'A');
     check('PDF parser leaves unanswered questions unanswered', parsed.questions[1].correctOption === '' && parsed.questions[1].sourceAnswer === '');
-    check('PDF parser suggests chapters by keyword', parsed.questions[0].chapter === 'Muscles' && parsed.questions[1].chapter === 'Blood Supply' && parsed.questions[2].chapter === 'Nerves & Dermatomes', parsed.questions.map(function (q) { return q.chapter; }).join(','));
+    check('PDF parser suggests chapters by keyword', parsed.questions[0].chapter === 'Serratus & Arm Ms' && parsed.questions[1].chapter === 'Arteries' && parsed.questions[2].chapter === 'Nerves & Dermatomes', parsed.questions.map(function (q) { return q.chapter; }).join(','));
     check('suggestChapter returns empty when nothing matches', window.MSK_APP.suggestChapter('hello world') === '');
     check('upload section exists', !!$('pdfFileInput') && !!$('pdfImportBtn') && !!$('pdfSourceInput'));
     $('pdfSourceInput').value = 'Test Source';
@@ -926,7 +926,27 @@ async function loadPage(port, seedStorage, opts) {
     click3($3('downloadEditReportBtn'));
     await sleep(50);
     check('report: dup decision row carries بواسطة أحمد', reportTexts3.some(function (t) { return t.indexOf('DG-BICEPS-ORIGIN') !== -1 && t.indexOf('بواسطة أحمد') !== -1; }), reportTexts3.join(' | '));
-    // 15. Logout: the profile button drops the reviewer AND the session.
+    // 16. Dr Omar's 15 chapters: effective chapter = subtopic when it
+    //     names one of the 15, else the stored chapter, else unclassified.
+    // (Clear any leftover search from earlier section-15 steps first.)
+    setSearch3('');
+    await sleep(50);
+    const chOpts16 = Array.from($3('chapterFilter').options).map((o) => o.value);
+    check('ch15: filter lists Dr Omar chapters, no legacy names, empty ones hidden', chOpts16.indexOf('Bones') !== -1 && chOpts16.indexOf('Pectoral Ms') !== -1 && chOpts16.indexOf('Surface anatomy & clinical & N injuries') !== -1 && chOpts16.indexOf('Muscles') === -1 && chOpts16.indexOf('Blood Supply') === -1 && chOpts16.indexOf('Flexors of FA') === -1, chOpts16.join(','));
+    $3('chapterFilter').value = 'Pectoral Ms';
+    $3('chapterFilter').dispatchEvent(new w3.Event('change', { bubbles: true }));
+    await sleep(50);
+    check('ch15: filter by Pectoral Ms shows MSK-IBW1-052', $3('qidLabel').textContent === 'MSK-IBW1-052', $3('qidLabel').textContent);
+    $3('chapterFilter').value = 'all';
+    $3('chapterFilter').dispatchEvent(new w3.Event('change', { bubbles: true }));
+    setSearch3('MSK-IBW1-070');
+    await sleep(50);
+    check('ch15: MSK-IBW1-070 (Muscles, no subtopic) is unclassified', $3('qidLabel').textContent === 'MSK-IBW1-070' && d3.querySelector('.qchap .chip') && d3.querySelector('.qchap .chip').textContent === 'غير مصنف', $3('qidLabel').textContent);
+    const barLabels = Array.from(d3.querySelectorAll('#chapterBars .bar-row span:first-child')).map((el) => el.textContent);
+    check('ch15: dashboard bars use the 15 chapters, no Muscles bar', barLabels.indexOf('Scapular Ms') !== -1 && barLabels.indexOf('Muscles') === -1 && barLabels.indexOf('غير مصنف') !== -1, barLabels.join(','));
+    setSearch3('');
+    await sleep(50);
+    // 17. Logout: the profile button drops the reviewer AND the session.
     click3($3('meBtn'));
     check('logout: profile shows a logout button', !!$3('profLogout'));
     click3($3('profLogout'));

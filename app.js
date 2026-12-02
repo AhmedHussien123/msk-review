@@ -18,9 +18,13 @@
   var SNAP_KEY = 'msk-review-autosnap-v1'; // automatic local backup snapshots (last 5)
   var SNAP_MAX = 5;
   var SNAP_MIN_INTERVAL_MS = 60000; // at most one automatic snapshot per minute
+  /* Dr Omar's 15 UL chapters, in his teaching order. Stored data still
+   * carries the old 7-chapter values (and subtopics); displayChapter()
+   * below maps those to this list, so nothing stored needs migrating. */
   var CHAPTERS = [
-    'Bones', 'Muscles', 'Joints', 'Blood Supply',
-    'Nerves & Dermatomes', 'Specials',
+    'Bones', 'Pectoral Ms', 'Back Ms', 'Scapular Ms', 'Serratus & Arm Ms',
+    'Flexors of FA', 'Extensors of FA', 'Hand Ms', 'Joints', 'Arteries',
+    'Veins', 'Lymphatics', 'Nerves & Dermatomes', 'Specials',
     'Surface anatomy & clinical & N injuries'
   ];
   var REVIEW_STATUSES = ['New', 'Verified', 'Needs Review', 'Disputed'];
@@ -66,10 +70,20 @@
       toast('تعذر تنزيل الملف في هذا المتصفح.');
     }
   }
+  /* Effective chapter in Dr Omar's 15: the subtopic wins when it names
+   * one of the 15 (it already does for most questions), else the stored
+   * chapter when it names one of the 15, else unclassified. Stored data
+   * is never rewritten by this — the mapping is derived at render time.
+   * (Verified against the live bank: only 1 of 85 questions has neither
+   * — MSK-IBW1-070, stored 'Muscles' with no subtopic.) */
   function displayChapter(q) {
-    return q.chapter && q.chapter.trim() ? q.chapter : 'غير مصنف';
+    var sub = q.subtopic && q.subtopic.trim();
+    if (sub && CHAPTERS.indexOf(sub) !== -1) return sub;
+    var ch = q.chapter && q.chapter.trim();
+    if (ch && CHAPTERS.indexOf(ch) !== -1) return ch;
+    return 'غير مصنف';
   }
-  function isUnclassified(q) { return !q.chapter || !q.chapter.trim(); }
+  function isUnclassified(q) { return displayChapter(q) === 'غير مصنف'; }
   function displayLimb(q) { return (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL'; }
   function limbLabel(limb) {
     return limb === 'UL' ? 'Upper Limb (UL)' : limb === 'LL' ? 'Lower Limb (LL)' : limb;
@@ -712,7 +726,7 @@
     function qRow(qid) {
       var p = questionPlace(qid);
       if (p.where === 'bank') {
-        return '<button class="queue-item" data-popen="' + esc(qid) + '"><span class="sdot ' + statusOfQ(p.q) + '"></span><span class="mono" dir="ltr">' + esc(qid) + '</span><span class="grow ltr">' + esc(p.q.question) + '</span>' + (p.q.chapter ? '<span class="chip plain">' + esc(p.q.chapter) + '</span>' : '<span class="chip red">غير مصنّف</span>') + '</button>';
+        return '<button class="queue-item" data-popen="' + esc(qid) + '"><span class="sdot ' + statusOfQ(p.q) + '"></span><span class="mono" dir="ltr">' + esc(qid) + '</span><span class="grow ltr">' + esc(p.q.question) + '</span>' + (displayChapter(p.q) === 'غير مصنف' ? '<span class="chip red">غير مصنّف</span>' : '<span class="chip plain">' + esc(displayChapter(p.q)) + '</span>') + '</button>';
       }
       if (p.where === 'trash') {
         return '<button class="queue-item" data-ptrash="' + esc(qid) + '"><span class="mono" dir="ltr">' + esc(qid) + '</span><span class="grow ltr">' + esc(p.q.question) + '</span><span class="chip red">في سلة المهملات</span></button>';
@@ -1256,7 +1270,7 @@
       if (hardOnly && !q.hardForReview) return false;
       if (currentChapter !== 'all') {
         if (currentChapter === '__unclassified') { if (!isUnclassified(q)) return false; }
-        else if (q.chapter !== currentChapter) return false;
+        else if (displayChapter(q) !== currentChapter) return false;
       }
       if (term) {
         var hay = [q.qid, q.question, q.topic, q.source, q.chapter, q.subtopic,
@@ -1395,9 +1409,10 @@
     var chSel = $('chapterFilter');
     var cur = chSel.value || 'all';
     // Only chapters that actually have questions — never show empty ones.
+    // In Dr Omar's order, by effective chapter (subtopic-aware).
     var chapters = [];
-    state.questions.forEach(function (q) {
-      if (q.chapter && chapters.indexOf(q.chapter) === -1) chapters.push(q.chapter);
+    CHAPTERS.forEach(function (c) {
+      if (state.questions.some(function (q) { return displayChapter(q) === c; })) chapters.push(c);
     });
     var hasUnclassified = state.questions.some(isUnclassified);
     var html = '<option value="all">كل الشباتر</option>';
@@ -2429,7 +2444,7 @@
     chSel.innerHTML = CHAPTERS.map(function (c) {
       return '<option value="' + esc(c) + '">' + esc(c) + '</option>';
     }).join('') + '<option value="">غير مصنف</option>';
-    chSel.value = q.chapter || '';
+    chSel.value = displayChapter(q) === 'غير مصنف' ? '' : displayChapter(q);
     $('editSubtopic').value = q.subtopic || '';
     $('editCorrect').value = q.correctOption || 'A';
     var saSel = $('editSourceAnswer');
@@ -2560,15 +2575,23 @@
     return 'MSK_' + limb + '_' + (answersVersion ? 'Answers' : 'Questions') + '.docx';
   }
   function groupForWord(qs) {
-    // Group by chapter, then subtopic. Numbering restarts at 1 in each group.
+    // Group by effective chapter, then subtopic (when it differs from the
+    // chapter — it usually IS the chapter now, so no duplicated heading).
+    // Numbering restarts at 1 in each group; groups follow Dr Omar's order.
     var order = [];
     var map = {};
     qs.forEach(function (q) {
       var ch = displayChapter(q);
       var sub = (q.subtopic || '').trim();
+      if (sub === ch) sub = '';
       var key = ch + '||' + sub;
       if (!map[key]) { map[key] = { chapter: ch, subtopic: sub, questions: [] }; order.push(map[key]); }
       map[key].questions.push(q);
+    });
+    order.sort(function (a, b) {
+      var ia = CHAPTERS.indexOf(a.chapter), ib = CHAPTERS.indexOf(b.chapter);
+      if (ia === -1) ia = 999; if (ib === -1) ib = 999;
+      return ia - ib;
     });
     return order;
   }
@@ -2721,9 +2744,17 @@
 
   var CHAPTER_KEYWORDS = {
     'Bones': ['bone', 'bones', 'عظم', 'عظام', 'skeleton', 'هيكل'],
-    'Muscles': ['muscle', 'muscles', 'عضل', 'عضلة', 'عضلات', 'flexor', 'extensor', 'قابض', 'باسط', 'tendon', 'وتر'],
+    'Pectoral Ms': ['pectoralis', 'pectoral', 'عضلة صدرية', 'صدر'],
+    'Back Ms': ['trapezius', 'latissimus', 'rhomboid', 'erector spinae', 'ظهر'],
+    'Scapular Ms': ['scapular', 'deltoid', 'supraspinatus', 'infraspinatus', 'teres', 'subscapularis', 'لوح الكتف', 'كتف'],
+    'Serratus & Arm Ms': ['serratus', 'biceps', 'brachialis', 'triceps', 'brachial', 'ذراع', 'عضد'],
+    'Flexors of FA': ['flexor', 'قابض', 'forearm', 'ساعد'],
+    'Extensors of FA': ['extensor', 'باسط', 'forearm', 'ساعد'],
+    'Hand Ms': ['hand', 'thenar', 'hypothenar', 'interosseous', 'lumbrical', 'يد', 'كف'],
     'Joints': ['joint', 'joints', 'مفصل', 'مفاصل', 'ligament', 'رباط'],
-    'Blood Supply': ['artery', 'arteries', 'vein', 'veins', 'شريان', 'شرايين', 'وريد', 'أوردة', 'blood supply', 'vascular', 'أوعية'],
+    'Arteries': ['artery', 'arteries', 'شريان', 'شرايين'],
+    'Veins': ['vein', 'veins', 'وريد', 'أوردة'],
+    'Lymphatics': ['lymph', 'lymphatic', 'lymphatics', 'لمف', 'لمفاوي'],
     'Nerves & Dermatomes': ['nerve', 'nerves', 'عصب', 'أعصاب', 'dermatome', 'dermatomes', 'plexus', 'ضفيرة', 'brachial'],
     'Specials': ['special', 'specials'],
     'Surface anatomy & clinical & N injuries': ['surface', 'clinical', 'injury', 'injuries', 'سطحي', 'سريري', 'إصابة', 'إصابات', 'fracture', 'كسر', 'wound', 'جرح']
@@ -3034,7 +3065,7 @@
       qid: 'NEW-001', question: 'نص السؤال هنا',
       optionA: 'اختيار أ', optionB: 'اختيار ب', optionC: 'اختيار ج', optionD: 'اختيار د',
       optionE: '', optionF: '',
-      chapter: 'Muscles', subtopic: 'Serratus & Arm Ms', correctOption: 'A',
+      chapter: 'Serratus & Arm Ms', subtopic: 'Serratus & Arm Ms', correctOption: 'A',
       reviewStatus: 'New', sourceAnswer: '', sourceAnswerStatus: 'Missing',
       answerReason: '', notes: '', topic: '', duplicateGroup: '', duplicateType: '',
       variantNote: '', keepDecision: 'Undecided', dupDissolved: false, heldOut: false, limb: 'UL'
