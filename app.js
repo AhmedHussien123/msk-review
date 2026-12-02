@@ -132,14 +132,16 @@
     groupByDup(true).forEach(function (g) {
       var type = dupTypeLabel(g.members[0]);
       var qids = g.members.map(function (m) { return m.qid; });
+      var by = '';
+      g.members.forEach(function (m) { if (!by && m.dupDecidedBy) by = m.dupDecidedBy; });
       if (g.dissolved) {
-        rows.push({ gid: g.gid, questions: qids, decision: 'دول مش تكرار — اتفكّت المجموعة، والسؤالان بقوا مستقلين', type: type });
+        rows.push({ gid: g.gid, questions: qids, decision: 'دول مش تكرار — اتفكّت المجموعة، والسؤالان بقوا مستقلين', type: type, by: by });
         return;
       }
       var kept = g.members.filter(function (m) { return m.keepDecision === 'Keep'; });
       var removed = g.members.filter(function (m) { return m.keepDecision === 'Remove'; });
       if (g.members.length >= 2 && kept.length === 1 && removed.length === g.members.length - 1) {
-        rows.push({ gid: g.gid, questions: qids, decision: 'Keep ' + kept[0].qid + ' · Remove ' + removed.map(function (m) { return m.qid; }).join('، ') + ' (يُستبعد)', type: type });
+        rows.push({ gid: g.gid, questions: qids, decision: 'Keep ' + kept[0].qid + ' · Remove ' + removed.map(function (m) { return m.qid; }).join('، ') + ' (يُستبعد)', type: type, by: by });
       }
     });
     return rows;
@@ -217,6 +219,696 @@
   function saveTrash() {
     writeCache();
     schedulePush();
+  }
+
+  /* ---------- reviewer identity + activity log (piece 3) ----------
+   * PIN login (name + personal 4-digit PIN), per-reviewer profile, admin
+   * PIN resets, forgot-PIN requests, and the reviewers log — all
+   * Firebase-backed (sibling RTDB nodes /reviewers, /activity,
+   * /pinResetRequests; NEVER inside /bank, which pushBank whole-replaces).
+   * The localStorage mirror below is the PRIMARY store in app.js (same
+   * pattern as the bank): the feature works local-only and in jsdom
+   * tests; Firebase is the shared mirror when window.MSK_SYNC exposes
+   * the identity APIs (see sync.js). PINs are stored as SHA-256 hashes
+   * (crypto.subtle when available; a documented non-crypto fallback in
+   * jsdom / non-secure contexts only). Never plaintext. Known caveat:
+   * a 4-digit hash under the current read-all rules is brute-forceable
+   * — a lightweight deterrent for a 4-person team, not real security. */
+  var TEAM = ['عبد الرحمن', 'أحمد', 'ملك', 'سلمى'];
+  var PICKER_TEAM = ['عبد الرحمن', 'أحمد'];
+  var ADMIN_NAME = TEAM[0];
+  var REVIEWER_KEY = 'msk-review-reviewer-v1';
+  var REVIEWERS_KEY = 'msk-review-reviewers-v1';
+  var ACTIVITY_KEY = 'msk-review-activity-v1';
+  var PINREQ_KEY = 'msk-review-pinreq-v1';
+  var ACTIVITY_MAX = 200;
+  var reviewer = ''; // current logged-in name; NOT in `state` — never synced via /bank, never snapshotted
+  var activity = [];
+  var pinResetRequests = [];
+  var reviewersLocal = {};
+  var loginPick = '';
+  var adminResetPick = '';
+  var lastPinReset = null;
+  var forgotPick = '';
+  var lastForgotName = '';
+
+  var AV_COLORS = ['#1d5fa8', '#177245', '#9a6206', '#b3372c', '#0e7490', '#16406b'];
+  function avColor(name) {
+    var h = 0; name = String(name || '');
+    for (var i = 0; i < name.length; i++) h += name.charCodeAt(i);
+    return AV_COLORS[h % AV_COLORS.length];
+  }
+  function nowTime() {
+    try { return new Date().toLocaleTimeString('ar-EG', { hour: 'numeric', minute: '2-digit' }); }
+    catch (e) { return 'الآن'; }
+  }
+  /* cyrb53 — TEST/DEV FALLBACK ONLY (jsdom / non-secure contexts lack
+   * crypto.subtle and TextEncoder). It is NOT cryptographic; the hash is
+   * a 4-digit-PIN deterrent, not a password hash. Production (GitHub
+   * Pages = https) always has crypto.subtle, so real browsers never
+   * take this path. */
+  function cyrb53Hex(str) {
+    var h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (var i = 0, ch; i < str.length; i++) {
+      ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+  }
+  function hashPin(pin) {
+    pin = String(pin);
+    try {
+      if (window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function' && typeof TextEncoder !== 'undefined') {
+        return window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(pin)).then(function (buf) {
+          var bytes = new Uint8Array(buf), out = '';
+          for (var i = 0; i < bytes.length; i++) out += ('0' + bytes[i].toString(16)).slice(-2);
+          return out;
+        }).catch(function () { return cyrb53Hex(pin); });
+      }
+    } catch (e) { /* fall through to the fallback */ }
+    return Promise.resolve(cyrb53Hex(pin));
+  }
+  function loadReviewersLocal() {
+    try { var raw = localStorage.getItem(REVIEWERS_KEY); var o = raw ? JSON.parse(raw) : {}; reviewersLocal = (o && typeof o === 'object') ? o : {}; }
+    catch (e) { reviewersLocal = {}; }
+  }
+  function saveReviewersLocal() {
+    try { localStorage.setItem(REVIEWERS_KEY, JSON.stringify(reviewersLocal)); } catch (e) {}
+  }
+  function loadActivity() {
+    try { var raw = localStorage.getItem(ACTIVITY_KEY); var a = raw ? JSON.parse(raw) : []; activity = Array.isArray(a) ? a : []; }
+    catch (e) { activity = []; }
+  }
+  function saveActivity() {
+    try { localStorage.setItem(ACTIVITY_KEY, JSON.stringify(activity.slice(0, ACTIVITY_MAX))); } catch (e) {}
+  }
+  function loadPinReqs() {
+    try { var raw = localStorage.getItem(PINREQ_KEY); var a = raw ? JSON.parse(raw) : []; pinResetRequests = Array.isArray(a) ? a : []; }
+    catch (e) { pinResetRequests = []; }
+  }
+  function savePinReqs() {
+    try { localStorage.setItem(PINREQ_KEY, JSON.stringify(pinResetRequests)); } catch (e) {}
+  }
+  /* Firebase-backed accessors: local mirror first, remote second (both
+   * writes go to BOTH; reads prefer Firebase with a 2 s timeout, then
+   * fall back to local). All no-op-safe when window.MSK_SYNC lacks the
+   * identity APIs — local-only mode keeps working. */
+  function getReviewerHash(name) {
+    var local = reviewersLocal[name];
+    var s = window.MSK_SYNC;
+    if (s && typeof s.getReviewerHash === 'function') {
+      return new Promise(function (resolve) {
+        var done = false;
+        var timer = setTimeout(function () { if (!done) { done = true; resolve(local ? local.pinHash : null); } }, 2000);
+        var p = null;
+        try { p = s.getReviewerHash(name); } catch (e) { p = null; }
+        if (!p || typeof p.then !== 'function') { clearTimeout(timer); resolve(local ? local.pinHash : null); return; }
+        p.then(function (h) {
+          if (done) return; done = true; clearTimeout(timer);
+          if (h) {
+            reviewersLocal[name] = { pinHash: h, updatedAt: Date.now() };
+            saveReviewersLocal();
+            resolve(h);
+          } else resolve(local ? local.pinHash : null);
+        }, function () { if (!done) { done = true; clearTimeout(timer); resolve(local ? local.pinHash : null); } });
+      });
+    }
+    return Promise.resolve(local ? local.pinHash : null);
+  }
+  function setReviewerHash(name, hash) {
+    reviewersLocal[name] = { pinHash: hash, updatedAt: Date.now() };
+    saveReviewersLocal();
+    var s = window.MSK_SYNC;
+    if (s && typeof s.setReviewerHash === 'function') {
+      try { var p = s.setReviewerHash(name, hash); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+    }
+    return Promise.resolve();
+  }
+  function pushActivityRemote(entry) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushActivity === 'function') {
+      try {
+        var p = s.pushActivity({ by: entry.by, what: entry.what, detail: entry.detail, time: entry.time, ts: entry.ts, type: entry.type, qid: entry.qid });
+        if (p && p.then) p.then(function (key) { if (key) { entry.id = key; saveActivity(); } }).catch(function () {});
+      } catch (e) {}
+    }
+  }
+  function pushPinRequestRemote(req) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushPinRequest === 'function') {
+      try {
+        var p = s.pushPinRequest({ name: req.name, time: req.time, ts: req.ts, resolved: !!req.resolved });
+        if (p && p.then) p.then(function (key) { if (key) { req.key = key; savePinReqs(); } }).catch(function () {});
+      } catch (e) {}
+    }
+  }
+  function resolvePinRequest(key) {
+    pinResetRequests.forEach(function (r) { if (r.key === key) r.resolved = true; });
+    savePinReqs();
+    var s = window.MSK_SYNC;
+    if (s && typeof s.resolvePinRequest === 'function') {
+      try { var p = s.resolvePinRequest(key); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+    }
+  }
+  function logActivity(what, detail, meta) {
+    var entry = {
+      id: 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      by: reviewer || 'مراجع',
+      what: what,
+      detail: detail || '',
+      time: nowTime(),
+      ts: Date.now(),
+      type: (meta && meta.type) || '',
+      qid: (meta && meta.qid) || ''
+    };
+    activity.unshift(entry);
+    if (activity.length > ACTIVITY_MAX) activity.length = ACTIVITY_MAX;
+    saveActivity();
+    pushActivityRemote(entry);
+    renderActivity();
+    renderProfile();
+  }
+  function renderActivity() {
+    var box = $('activityLog');
+    if (!box) return;
+    var counts = {};
+    activity.forEach(function (a) { counts[a.by] = (counts[a.by] || 0) + 1; });
+    var sum = $('revSummary');
+    if (sum) {
+      sum.innerHTML = Object.keys(counts).map(function (n) {
+        return '<span class="chip plain"><span class="me-av" style="background:' + avColor(n) + '; width:18px; height:18px; font-size:10px">' + esc(n.trim().charAt(0)) + '</span>' + esc(n) + ' · ' + counts[n] + ' نشاط</span>';
+      }).join('');
+    }
+    box.innerHTML = activity.length ? activity.map(function (a) {
+      return '<div class="log-row"><span class="log-av" style="background:' + avColor(a.by) + '">' + esc(a.by.trim().charAt(0)) + '</span>' +
+        '<span class="lg-main"><b>' + esc(a.by) + '</b> — ' + esc(a.what) +
+        (a.detail ? '<span class="lg-detail">' + esc(a.detail) + '</span>' : '') + '</span>' +
+        '<span class="lg-time">' + esc(a.time) + '</span></div>';
+    }).join('') : '<div class="empty">لسه مفيش نشاط متسجّل</div>';
+  }
+  function renderMe() {
+    var n = reviewer, av = $('meAv'), nm = $('meName');
+    if (nm) nm.textContent = n || 'سجّل اسمك';
+    if (av) { av.textContent = n ? n.trim().charAt(0) : '؟'; av.style.background = n ? avColor(n) : ''; }
+  }
+
+  /* ---------- login gate (name + personal 4-digit PIN) ----------
+   * Opens on EVERY entry (no auto-login). The last reviewer name is
+   * pre-filled from localStorage (convenience only — the PIN is always
+   * required). A new name binds its PIN on first use. A known name with
+   * a different PIN is rejected — changing your OWN PIN via the gate is
+   * impossible by design; own-PIN change goes through the admin reset
+   * ("نسيت الـ PIN؟" → forgot flow). */
+  function teamMember(name) { return TEAM.indexOf(name) >= 0 ? name : null; }
+  function pickedName() {
+    var typed = $('nameInput').value.trim();
+    return typed || loginPick;
+  }
+  function renderPicker() {
+    var box = $('revPicker');
+    if (!box) return;
+    box.innerHTML = PICKER_TEAM.map(function (m) {
+      return '<button type="button" data-rev="' + esc(m) + '"' + (loginPick === m && !$('nameInput').value.trim() ? ' class="sel"' : '') + '><span class="me-av" style="background:' + avColor(m) + '">' + esc(m.charAt(0)) + '</span>' + esc(m) + '</button>';
+    }).join('');
+    box.querySelectorAll('[data-rev]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        loginPick = b.getAttribute('data-rev');
+        $('nameInput').value = '';
+        hidePinErr(); validateGate(); renderPicker();
+        $('pinInput').focus();
+      });
+    });
+    $('pinHint').innerHTML = 'كل مراجع بيحدّد الـ PIN بتاعه أول مرة يدخل بيه، وبيبقى ملزم بيه بعد كده.';
+  }
+  function hidePinErr() { var e = $('pinErr'); e.textContent = ''; e.classList.remove('show'); }
+  function showPinErr(msg) { var e = $('pinErr'); e.textContent = msg; e.classList.add('show'); }
+  function validateGate() {
+    $('nameGo').disabled = !(pickedName() && $('pinInput').value.trim().length === 4);
+  }
+  function openNameGate() {
+    // Pre-fill the last reviewer name from localStorage (convenience
+    // only — the PIN is always required). The in-session reviewer wins
+    // when set (name switch flow); nameCancel visibility still depends
+    // on the session reviewer, not the stored name.
+    var eff = reviewer;
+    if (!eff) { try { eff = localStorage.getItem(REVIEWER_KEY) || ''; } catch (e) { eff = ''; } }
+    loginPick = (eff && teamMember(eff)) ? eff : '';
+    $('nameInput').value = (eff && !teamMember(eff)) ? eff : '';
+    $('pinInput').value = '';
+    hidePinErr();
+    $('nameCancel').hidden = !reviewer;
+    renderPicker(); validateGate();
+    $('nameOverlay').hidden = false;
+    setTimeout(function () { (loginPick ? $('pinInput') : $('nameInput')).focus(); }, 60);
+  }
+  $('nameInput').addEventListener('input', function () { hidePinErr(); renderPicker(); validateGate(); });
+  $('pinInput').addEventListener('input', function () {
+    this.value = this.value.replace(/[^0-9]/g, '').slice(0, 4);
+    hidePinErr(); validateGate();
+  });
+  $('pinInput').addEventListener('keydown', function (e) { if (e.key === 'Enter' && !$('nameGo').disabled) $('nameGo').click(); });
+  $('nameInput').addEventListener('keydown', function (e) { if (e.key === 'Enter' && !$('nameGo').disabled) $('nameGo').click(); });
+  $('nameCancel').addEventListener('click', function () { $('nameOverlay').hidden = true; });
+  $('nameGo').addEventListener('click', function () {
+    var n = pickedName(), pin = $('pinInput').value.trim();
+    if (!n || pin.length !== 4) return;
+    hashPin(pin).then(function (hash) {
+      return getReviewerHash(n).then(function (stored) {
+        if (stored && stored !== hash) {
+          showPinErr('الـ PIN ده مش بتاع ' + n + ' — الدخول اترفض. لو نسيت الـ PIN بتاعك، دوس «نسيت الـ PIN؟» وابعث طلب إعادة تعيين للأدمن.');
+          $('pinInput').value = ''; validateGate(); $('pinInput').focus();
+          return;
+        }
+        if (!stored) setReviewerHash(n, hash);
+        var first = !reviewer, changed = reviewer && reviewer !== n;
+        reviewer = n;
+        try { localStorage.setItem(REVIEWER_KEY, n); } catch (e) {}
+        renderMe();
+        $('nameOverlay').hidden = true;
+        if (first) { logActivity('دخل الموقع وسجّل اسمه كمراجع', 'تم التحقق بالـ PIN'); toast('أهلاً يا ' + n + ' — كل اللي هتعمله هيتسجّل باسمك في سجل المراجعين'); }
+        else if (changed) { logActivity('بدّل المراجع المسجّل إلى «' + n + '»', 'تم التحقق بالـ PIN'); toast('بقيت مسجّل باسم ' + n); }
+      });
+    });
+  });
+  $('meBtn').addEventListener('click', function () {
+    if (reviewer) { renderProfile(); showView('profile'); }
+    else openNameGate();
+  });
+
+  /* ---------- forgot PIN — a reset REQUEST goes to the admin ----------
+   * «نسيت الـ PIN؟» never opens a self-service reset form: the reviewer
+   * only confirms their name and sends a request; the admin sets a new
+   * PIN from the admin section in their profile. */
+  function forgotTargetName() {
+    var typed = $('forgotNameInput').value.trim();
+    return typed || forgotPick;
+  }
+  function hideForgotErr() { var e = $('forgotErr'); e.textContent = ''; e.classList.remove('show'); }
+  function showForgotErr(msg) { var e = $('forgotErr'); e.textContent = msg; e.classList.add('show'); }
+  function renderForgotPicker() {
+    var box = $('forgotPicker');
+    if (!box) return;
+    box.innerHTML = PICKER_TEAM.map(function (m) {
+      return '<button type="button" data-frev="' + esc(m) + '"' + (forgotPick === m && !$('forgotNameInput').value.trim() ? ' class="sel"' : '') + '><span class="me-av" style="background:' + avColor(m) + '">' + esc(m.charAt(0)) + '</span>' + esc(m) + '</button>';
+    }).join('');
+    box.querySelectorAll('[data-frev]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        forgotPick = b.getAttribute('data-frev');
+        $('forgotNameInput').value = '';
+        hideForgotErr(); validateForgot(); renderForgotPicker();
+        $('forgotGo').focus();
+      });
+    });
+  }
+  function validateForgot() {
+    $('forgotGo').disabled = !forgotTargetName();
+  }
+  function openForgot(preset) {
+    var base = (typeof preset === 'string' && preset) ? preset : pickedName();
+    forgotPick = base && PICKER_TEAM.indexOf(base) >= 0 ? base : '';
+    $('forgotNameInput').value = base && PICKER_TEAM.indexOf(base) === -1 ? base : '';
+    hideForgotErr();
+    $('forgotForm').hidden = false;
+    $('forgotDone').hidden = true;
+    renderForgotPicker(); validateForgot();
+    $('nameOverlay').hidden = true;
+    $('forgotOverlay').hidden = false;
+    setTimeout(function () { (forgotPick ? $('forgotGo') : $('forgotNameInput')).focus(); }, 60);
+  }
+  function closeForgotToLogin() {
+    $('forgotOverlay').hidden = true;
+    openNameGate();
+    /* Restore the login form to the name the request was sent as. */
+    if (lastForgotName) {
+      if (PICKER_TEAM.indexOf(lastForgotName) >= 0) { loginPick = lastForgotName; $('nameInput').value = ''; }
+      else { loginPick = ''; $('nameInput').value = lastForgotName; }
+      renderPicker(); validateGate();
+    }
+  }
+  $('forgotPin').addEventListener('click', function () { openForgot(); });
+  $('forgotCancel').addEventListener('click', closeForgotToLogin);
+  $('forgotDoneBtn').addEventListener('click', closeForgotToLogin);
+  $('forgotNameInput').addEventListener('input', function () { hideForgotErr(); renderForgotPicker(); validateForgot(); });
+  $('forgotNameInput').addEventListener('keydown', function (e) { if (e.key === 'Enter' && !$('forgotGo').disabled) $('forgotGo').click(); });
+  $('forgotGo').addEventListener('click', function () {
+    var n = forgotTargetName();
+    if (!n) return;
+    var already = pinResetRequests.some(function (r) { return r.name === n && !r.resolved; });
+    if (already) {
+      showForgotErr('فيه طلب إعادة تعيين معلّق باسم ' + n + ' بالفعل — الأدمن هيشوفه ويعيّن الـ PIN الجديد ويبعتهولك.');
+      return;
+    }
+    var req = { key: 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), name: n, time: nowTime(), ts: Date.now(), resolved: false };
+    pinResetRequests.push(req);
+    savePinReqs();
+    pushPinRequestRemote(req);
+    lastForgotName = n;
+    $('forgotDoneDetail').textContent = 'الطلب اتبعت باسم «' + n + '» وهيظهر للأدمن في قسم الأدمن في بروفايله. أول ما يعيّن الـ PIN الجديد هيبعتهولك، وساعتها تقدر تدخل بيه.';
+    $('forgotForm').hidden = true;
+    $('forgotDone').hidden = false;
+    renderProfile();
+    setTimeout(function () { $('forgotDoneBtn').focus(); }, 60);
+  });
+
+  /* ---------- modal dismissal — Escape + backdrop ----------
+   * The name gate is the entry point, not a dialog: Escape/backdrop
+   * must NOT dismiss it while nobody is logged in yet. */
+  $('nameOverlay').addEventListener('click', function (e) {
+    if (e.target !== this) return;
+    if (!reviewer) return;
+    this.hidden = true;
+  });
+  $('forgotOverlay').addEventListener('click', function (e) {
+    if (e.target !== this) return;
+    closeForgotToLogin();
+  });
+
+  /* ---------- reviewer profile ----------
+   * Clicking your name in the top bar opens your profile: your activity
+   * from the reviewers log, and the questions you touched grouped by
+   * touch type, each linking back to the review screen (or the trash).
+   * The admin section shows ONLY on the admin's profile (TEAM[0]).
+   * Changing your OWN PIN via the gate is impossible by design — use
+   * «نسيت الـ PIN؟» to send the admin a reset request. */
+  var ACT_TYPES = [
+    { key: 'approve', label: 'اعتمدت', chip: 'green' },
+    { key: 'edit', label: 'عدّلت', chip: 'blue' },
+    { key: 'delete', label: 'حذفت', chip: 'red' },
+    { key: 'restore', label: 'استرجعت', chip: 'plain' },
+    { key: 'hard', label: 'علّمت مرور ★', chip: 'gold' },
+    { key: 'dup', label: 'حسمت تكرار', chip: 'amber' },
+    { key: 'notdup', label: 'فكّيت تكرار', chip: 'plain' },
+    { key: 'resolve', label: 'حلّيت مشكلة', chip: 'plain' }
+  ];
+  function pinTelegramMsg(pin) {
+    return 'الـ PIN الجديد بتاعك في Medscope QBank Reviewer هو ' + pin + ' — ادخل بيه من صفحة الدخول';
+  }
+  function copyText(txt, okMsg) {
+    function done() { toast(okMsg); }
+    function fallback() {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        document.execCommand('copy'); document.body.removeChild(ta);
+      } catch (e) {}
+      done();
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, fallback);
+    else fallback();
+  }
+  function questionPlace(qid) {
+    var q = state.questions.find(function (x) { return x.qid === qid; });
+    if (q) return { where: 'bank', q: q };
+    for (var i = 0; i < trash.length; i++) {
+      var e = trash[i];
+      if (e.kind === 'question' && e.question && e.question.qid === qid) return { where: 'trash', q: e.question };
+      if (Array.isArray(e.questions)) {
+        for (var j = 0; j < e.questions.length; j++) {
+          if (e.questions[j].qid === qid) return { where: 'trash', q: e.questions[j] };
+        }
+      }
+    }
+    return { where: 'gone', q: null };
+  }
+  function renderProfile() {
+    var box = $('profileBody');
+    if (!box) return;
+    var n = reviewer;
+    if (!n) {
+      box.innerHTML = '<div class="card"><h3>بروفايل المراجع</h3><p class="hint">سجّل اسمك الأول عشان يبقى ليك بروفايل، وكل نشاطك يتسجّل باسمك.</p><button class="btn primary" id="profLogin" type="button">تسجيل الاسم والـ PIN</button></div>';
+      $('profLogin').addEventListener('click', openNameGate);
+      return;
+    }
+    var mine = activity.filter(function (a) { return a.by === n; });
+    var perType = {}, otherQ = [], counts = {};
+    ACT_TYPES.forEach(function (t) { perType[t.key] = []; counts[t.key] = 0; });
+    mine.forEach(function (a) {
+      if (a.type && counts.hasOwnProperty(a.type)) counts[a.type]++;
+      if (!a.qid) return;
+      var arr = perType[a.type] || otherQ;
+      if (arr.indexOf(a.qid) === -1) arr.push(a.qid);
+    });
+    function qRow(qid) {
+      var p = questionPlace(qid);
+      if (p.where === 'bank') {
+        return '<button class="queue-item" data-popen="' + esc(qid) + '"><span class="sdot ' + statusOfQ(p.q) + '"></span><span class="mono" dir="ltr">' + esc(qid) + '</span><span class="grow ltr">' + esc(p.q.question) + '</span>' + (p.q.chapter ? '<span class="chip plain">' + esc(p.q.chapter) + '</span>' : '<span class="chip red">غير مصنّف</span>') + '</button>';
+      }
+      if (p.where === 'trash') {
+        return '<button class="queue-item" data-ptrash="' + esc(qid) + '"><span class="mono" dir="ltr">' + esc(qid) + '</span><span class="grow ltr">' + esc(p.q.question) + '</span><span class="chip red">في سلة المهملات</span></button>';
+      }
+      return '<div class="queue-item" style="cursor:default"><span class="mono" dir="ltr">' + esc(qid) + '</span><span class="grow">السؤال ده مش في البنك حاليًا</span><span class="chip plain">اتستبعد</span></div>';
+    }
+    var groupsHtml = ACT_TYPES.map(function (t) {
+      if (!perType[t.key].length) return '';
+      return '<div style="margin-top:14px"><div style="display:flex; align-items:center; gap:8px; margin-bottom:8px"><span class="chip ' + t.chip + '">' + t.label + '</span><span style="font-size:13px; color:var(--ink2)">' + perType[t.key].length + ' سؤال · ' + counts[t.key] + ' مرة</span></div>' + perType[t.key].map(qRow).join('') + '</div>';
+    }).join('');
+    if (otherQ.length) {
+      groupsHtml += '<div style="margin-top:14px"><div style="display:flex; align-items:center; gap:8px; margin-bottom:8px"><span class="chip plain">لمسات أخرى</span><span style="font-size:13px; color:var(--ink2)">' + otherQ.length + ' سؤال</span></div>' + otherQ.map(qRow).join('') + '</div>';
+    }
+    var touchedCount = ACT_TYPES.reduce(function (s, t) { return s + perType[t.key].length; }, 0) + otherQ.length;
+    /* Admin section — only on the admin's profile (TEAM[0]). All reset
+       UI strings say "الأدمن" only, never the admin's personal name. */
+    var adminHtml = '';
+    if (n === ADMIN_NAME) {
+      var known = PICKER_TEAM.slice();
+      if (adminResetPick && known.indexOf(adminResetPick) === -1) adminResetPick = '';
+      var pendingReqs = pinResetRequests.filter(function (r) { return !r.resolved; });
+      var pendingHtml = pendingReqs.length
+        ? '<div style="margin-bottom:16px"><div style="font-weight:700; margin-bottom:4px">طلبات إعادة تعيين معلّقة (' + pendingReqs.length + ')</div>' +
+          '<p class="hint" style="margin:0 0 6px">دول مراجعين داسوا «نسيت الـ PIN؟» وبعتوا طلب — عيّن لكل واحد PIN جديد ودوس «تعيين وإرسال»، والـ PIN الجديد هيتبعتله.</p>' +
+          pendingReqs.map(function (r) {
+            var idx = pinResetRequests.indexOf(r);
+            return '<div class="edit-row" style="display:flex; gap:10px; align-items:center; flex-wrap:wrap">' +
+              '<span class="me-av" style="background:' + avColor(r.name) + '">' + esc(r.name.trim().charAt(0)) + '</span>' +
+              '<span style="flex:1; min-width:150px"><b>' + esc(r.name) + '</b> <span style="color:var(--ink2); font-size:12.5px">طلب إعادة تعيين الـ PIN · ' + esc(r.time) + '</span></span>' +
+              '<input type="password" data-pending-pin="' + idx + '" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="••••" dir="ltr" aria-label="الـ PIN الجديد لـ ' + esc(r.name) + '" style="width:110px; text-align:center; letter-spacing:4px; font-size:16px; border:1px solid var(--line2); background:var(--surface2); color:var(--ink); border-radius:9px; padding:8px" />' +
+              '<button class="btn primary small" type="button" data-pending-go="' + idx + '" disabled>تعيين وإرسال للمراجع</button>' +
+            '</div>';
+          }).join('') + '</div>'
+        : '<div class="pin-hint" style="margin:0 0 16px">مفيش طلبات إعادة تعيين معلّقة دلوقتي — أي مراجع يدوس «نسيت الـ PIN؟» طلبه هيظهر هنا باسمه ووقته.</div>';
+      /* Reset-confirm block — admin only, after a reset: the new PIN
+         itself, a copy button, and a ready Telegram message with its own
+         copy button. The PIN is never stored in the log or the report —
+         it disappears from here as soon as the admin hides the block. */
+      var resetDoneHtml = '';
+      if (lastPinReset) {
+        var tgMsg = pinTelegramMsg(lastPinReset.pin);
+        resetDoneHtml =
+          '<div style="margin-top:16px; border:1px solid var(--green); background:var(--green-bg); border-radius:12px; padding:14px">' +
+            '<div style="font-weight:700; margin-bottom:4px">اتعيّن PIN جديد لـ ' + esc(lastPinReset.name) + ' — ابعتهوله من هنا</div>' +
+            '<p style="margin:0 0 10px; font-size:13px; color:var(--ink2)">الـ PIN بيظهر في البلوك ده بس، ومش بيتحفظ في سجل المراجعين ولا التقرير.</p>' +
+            '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px">' +
+              '<span class="mono" dir="ltr" style="font-size:22px; font-weight:700; letter-spacing:6px; background:var(--surface); border:1px solid var(--line2); border-radius:9px; padding:4px 14px">' + esc(lastPinReset.pin) + '</span>' +
+              '<button class="btn small" type="button" id="copyPinBtn">نسخ الـ PIN</button>' +
+              '<span style="flex:1"></span>' +
+              '<button class="btn small" type="button" id="hidePinBtn">إخفاء</button>' +
+            '</div>' +
+            '<div style="background:var(--surface); border:1px solid var(--line); border-radius:10px; padding:10px 12px; font-size:14px; margin-bottom:10px">' + esc(tgMsg) + '</div>' +
+            '<div style="display:flex; gap:8px; flex-wrap:wrap">' +
+              '<button class="btn small" type="button" id="copyPinMsgBtn">نسخ الرسالة</button>' +
+            '</div>' +
+          '</div>';
+      }
+      adminHtml =
+        '<div class="card" style="margin-top:14px; border-color:var(--gold)">' +
+          '<h3>قسم الأدمن — إعادة تعيين PIN المراجعين</h3>' +
+          '<p class="hint">القسم ده بيظهر في بروفايلك أنت بس لأنك الأدمن. لو أي مراجع نسي الـ PIN بتاعه، اختاره من هنا وحطّله PIN جديد — مش هيحتاج يدخل القديم، والـ PIN الجديد بيبقى هو الملزم بيه بعد كده. إعادة التعيين بتتسجّل في «سجل المراجعين» كإجراء من الأدمن. بعد إعادة التعيين هيظهرلك الـ PIN الجديد هنا مع زرار نسخ ورسالة تليجرام جاهزة تبعتها للمراجع.</p>' +
+          pendingHtml +
+          '<div class="field"><label>المراجع اللي هيتعاد تعيين الـ PIN بتاعه</label><div class="rev-picker" id="adminPicker" role="group" aria-label="اختيار المراجع">' +
+          known.map(function (m) { return '<button type="button" data-arev="' + esc(m) + '"' + (adminResetPick === m ? ' class="sel"' : '') + '><span class="me-av" style="background:' + avColor(m) + '">' + esc(m.charAt(0)) + '</span>' + esc(m) + '</button>'; }).join('') +
+          '</div></div>' +
+          '<div class="field"><label for="adminNameInput">أو اكتب اسم المراجع لو مش في القايمة</label><input id="adminNameInput" type="text" placeholder="اكتب اسم المراجع هنا…" autocomplete="name"></div>' +
+          '<div class="field"><label for="adminNewPin">الـ PIN الجديد للمراجع (4 أرقام)</label><input id="adminNewPin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="••••" dir="ltr" style="text-align:center; letter-spacing:6px; font-size:18px" /></div>' +
+          '<div class="pin-err" id="adminResetErr" role="alert"></div>' +
+          '<div class="modal-actions" style="margin-top:12px"><button class="btn primary" id="adminResetGo" type="button" disabled>إعادة تعيين الـ PIN</button></div>' +
+          resetDoneHtml +
+        '</div>';
+    }
+    box.innerHTML =
+      '<div class="card"><div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap">' +
+        '<span class="me-av" style="background:' + avColor(n) + '; width:52px; height:52px; font-size:22px">' + esc(n.trim().charAt(0)) + '</span>' +
+        '<div style="flex:1; min-width:180px"><h3 style="font-size:20px; margin:0">' + esc(n) + '</h3>' +
+        '<p class="hint" style="margin:2px 0 0">مراجع مسجّل · ' + mine.length + ' نشاط في الجلسة دي · لمس ' + touchedCount + ' سؤال</p></div>' +
+        '<button class="btn" id="profChange" type="button">تغيير الاسم / الـ PIN</button>' +
+        '<button class="btn" id="profReset" type="button">نسيت الـ PIN؟</button>' +
+      '</div>' +
+      '<p class="hint" style="margin:10px 0 0">لو عايز تغيّر الـ PIN بتاعك نفسه، دوس «نسيت الـ PIN؟» وابعت طلب للأدمن — مفيش تغيير ذاتي للـ PIN من هنا.</p>' +
+      '<div class="rev-summary" style="margin-top:14px">' + ACT_TYPES.map(function (t) { return '<span class="chip ' + t.chip + '">' + t.label + ': ' + counts[t.key] + '</span>'; }).join('') + '</div>' +
+      '</div>' +
+      adminHtml +
+      '<div class="grid2" style="margin-top:14px"><div>' +
+        '<div class="card"><h3>الأسئلة اللي لمستها</h3><p class="hint">متجمعة حسب نوع اللمسة — دوس على أي سؤال يفتحه في شاشة المراجعة.</p>' +
+        (groupsHtml || '<div class="empty">لسه ملمستش أي سؤال — اعتمد أو عدّل أو علّم سؤال وهيظهر هنا</div>') + '</div>' +
+      '</div><div>' +
+        '<div class="card"><h3>نشاطك</h3><p class="hint">مدخلاتك أنت بس من سجل المراجعين، بالأحدث أولًا.</p>' +
+        (mine.length ? mine.map(function (a) {
+          return '<div class="log-row"><span class="log-av" style="background:' + avColor(a.by) + '">' + esc(a.by.trim().charAt(0)) + '</span><span class="lg-main">' + esc(a.what) + (a.detail ? '<span class="lg-detail">' + esc(a.detail) + '</span>' : '') + '</span><span class="lg-time">' + esc(a.time) + '</span></div>';
+        }).join('') : '<div class="empty">لسه مفيش نشاط متسجّل باسمك</div>') + '</div>' +
+      '</div></div>';
+    $('profChange').addEventListener('click', openNameGate);
+    /* Wire the admin section (only in the DOM when the viewer is the admin). */
+    var adminGo = $('adminResetGo');
+    if (adminGo) {
+      var adminPinInp = $('adminNewPin'), adminErr = $('adminResetErr');
+      var adminNameInp = $('adminNameInput');
+      var validateAdminReset = function () {
+        var typed = adminNameInp ? adminNameInp.value.trim() : '';
+        adminGo.disabled = !((typed || adminResetPick) && adminPinInp.value.trim().length === 4);
+      };
+      var refreshAdminPickerSel = function () {
+        var typed = adminNameInp ? adminNameInp.value.trim() : '';
+        document.querySelectorAll('#adminPicker [data-arev]').forEach(function (b) {
+          b.classList.toggle('sel', b.getAttribute('data-arev') === adminResetPick && !typed);
+        });
+      };
+      document.querySelectorAll('#adminPicker [data-arev]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          adminResetPick = b.getAttribute('data-arev');
+          if (adminNameInp) adminNameInp.value = '';
+          refreshAdminPickerSel();
+          validateAdminReset();
+          var np = $('adminNewPin'); if (np) np.focus();
+        });
+      });
+      if (adminNameInp) adminNameInp.addEventListener('input', function () {
+        if (this.value.trim()) adminResetPick = '';
+        refreshAdminPickerSel();
+        validateAdminReset();
+      });
+      adminPinInp.addEventListener('input', function () {
+        this.value = this.value.replace(/[^0-9]/g, '').slice(0, 4);
+        adminErr.textContent = ''; adminErr.classList.remove('show');
+        validateAdminReset();
+      });
+      adminPinInp.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !adminGo.disabled) adminGo.click(); });
+      adminGo.addEventListener('click', function () {
+        var typed = adminNameInp ? adminNameInp.value.trim() : '';
+        var target = typed || adminResetPick, newPin = adminPinInp.value.trim();
+        if (!target || newPin.length !== 4) return;
+        hashPin(newPin).then(function (hash) {
+          setReviewerHash(target, hash);
+          lastPinReset = { name: target, pin: newPin };
+          adminResetPick = '';
+          logActivity('أعيد تعيين PIN ' + target + ' بواسطة الأدمن', 'المراجع نسى الـ PIN بتاعه، والأدمن عيّنله PIN جديد من قسم الأدمن في بروفايله');
+          toast('اتعاد تعيين الـ PIN بتاع ' + target + ' — يقدر يدخل دلوقتي بالـ PIN الجديد');
+        });
+      });
+      validateAdminReset();
+      /* Pending requests: the admin sets a new PIN per request and the
+         request resolves; the new PIN is confirmed (simulated) as sent
+         to the reviewer, and the reset is logged. */
+      document.querySelectorAll('#profileBody [data-pending-pin]').forEach(function (inp) {
+        var idx = inp.getAttribute('data-pending-pin');
+        var go = document.querySelector('#profileBody [data-pending-go="' + idx + '"]');
+        inp.addEventListener('input', function () {
+          this.value = this.value.replace(/[^0-9]/g, '').slice(0, 4);
+          if (go) go.disabled = this.value.trim().length !== 4;
+        });
+        inp.addEventListener('keydown', function (e) { if (e.key === 'Enter' && go && !go.disabled) go.click(); });
+      });
+      document.querySelectorAll('#profileBody [data-pending-go]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var idx = parseInt(b.getAttribute('data-pending-go'), 10);
+          var req = pinResetRequests[idx];
+          var inp = document.querySelector('#profileBody [data-pending-pin="' + idx + '"]');
+          if (!req || req.resolved || !inp || inp.value.trim().length !== 4) return;
+          var newPin = inp.value.trim();
+          hashPin(newPin).then(function (hash) {
+            setReviewerHash(req.name, hash);
+            lastPinReset = { name: req.name, pin: newPin };
+            resolvePinRequest(req.key);
+            logActivity('أعيد تعيين PIN ' + req.name + ' بواسطة الأدمن', 'بناءً على طلب إعادة التعيين اللي بعته المراجع — الأدمن عيّن PIN جديد واتبعت للمراجع');
+            toast('اتعيّن PIN جديد لـ ' + req.name + ' واتبعتله — يقدر يدخل بيه دلوقتي');
+          });
+        });
+      });
+      /* Reset-confirm block: copy the PIN, copy the ready Telegram
+         message, or hide the block. No Telegram share-link button. */
+      var cpPin = $('copyPinBtn'), cpMsg = $('copyPinMsgBtn'), hidePin = $('hidePinBtn');
+      if (cpPin) cpPin.addEventListener('click', function () {
+        if (lastPinReset) copyText(lastPinReset.pin, 'اتنسخ الـ PIN — الصقه وابعه للمراجع');
+      });
+      if (cpMsg) cpMsg.addEventListener('click', function () {
+        if (lastPinReset) copyText(pinTelegramMsg(lastPinReset.pin), 'اتنسخت الرسالة — الصقها في تليجرام وابعتها للمراجع');
+      });
+      if (hidePin) hidePin.addEventListener('click', function () {
+        lastPinReset = null;
+        renderProfile();
+      });
+    }
+    $('profReset').addEventListener('click', function () {
+      openForgot(n);
+    });
+    box.querySelectorAll('[data-popen]').forEach(function (b) {
+      b.addEventListener('click', function () { jumpToQid(b.getAttribute('data-popen')); });
+    });
+    box.querySelectorAll('[data-ptrash]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        showView('trash');
+        var tl = $('trashList'); if (tl) tl.hidden = false;
+        var tt = $('trashToggleBtn'); if (tt) tt.setAttribute('aria-expanded', 'true');
+      });
+    });
+  }
+
+  /* ---------- Firebase identity listeners ----------
+   * Subscribes (once) when window.MSK_SYNC exposes the identity APIs;
+   * merges remote entries into the local mirror (dedupe by id/key, or by
+   * name+timestamp for entries still waiting on their remote key). */
+  var identityTries = 0;
+  function subscribeIdentity() {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.onActivity === 'function' && typeof s.onPinRequests === 'function') {
+      try { s.onActivity(function (entries) { mergeActivity(entries); }); } catch (e) {}
+      try { s.onPinRequests(function (entries) { mergePinReqs(entries); }); } catch (e) {}
+      return;
+    }
+    identityTries++;
+    if (identityTries < 30) setTimeout(subscribeIdentity, 1000);
+  }
+  function mergeActivity(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.what) return;
+      var dup = activity.some(function (a) {
+        return a.id === e.id || (a.ts === e.ts && a.by === e.by && a.what === e.what && a.detail === (e.detail || ''));
+      });
+      if (dup) return;
+      activity.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), by: e.by || 'مراجع', what: e.what, detail: e.detail || '', time: e.time || '', ts: e.ts || 0, type: e.type || '', qid: e.qid || '' });
+      changed = true;
+    });
+    if (!changed) return;
+    activity.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+    if (activity.length > ACTIVITY_MAX) activity.length = ACTIVITY_MAX;
+    saveActivity();
+    renderActivity();
+  }
+  function mergePinReqs(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.name) return;
+      var match = null;
+      pinResetRequests.forEach(function (r) {
+        if (r.key === e.key || (r.ts === e.ts && r.name === e.name)) match = r;
+      });
+      if (match) {
+        if (e.resolved && !match.resolved) { match.resolved = true; changed = true; }
+        return;
+      }
+      pinResetRequests.push({ key: e.key || ('r' + Math.random().toString(36).slice(2, 10)), name: e.name, time: e.time || '', ts: e.ts || 0, resolved: !!e.resolved });
+      changed = true;
+    });
+    if (!changed) return;
+    pinResetRequests.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); });
+    savePinReqs();
+    renderActivity();
+    renderProfile();
   }
 
   /* ---------- automatic local backup snapshots ----------
@@ -755,11 +1447,11 @@
     if (re) {
       var all = [];
       editReportSections().forEach(function (s) {
-        s.items.forEach(function (it) { all.push({ title: s.title, qid: it.qid, note: it.note }); });
+        s.items.forEach(function (it) { all.push({ title: s.title, qid: it.qid, note: it.note, by: it.by }); });
       });
       re.innerHTML = all.length ? all.slice(0, 4).map(function (it) {
         return '<div class="edit-row"><div class="er-top"><span class="chip blue">' + esc(it.title) + '</span><span class="mono" dir="ltr">' + esc(it.qid) + '</span></div>' +
-          '<div class="er-reason">' + esc(it.note) + '</div></div>';
+          '<div class="er-reason">' + esc(it.note) + (it.by ? ' · ' + esc(it.by) : '') + '</div></div>';
       }).join('') : '<p class="empty">لسه مفيش تعديلات متتبَّعة.</p>';
     }
     // Export warning.
@@ -769,6 +1461,7 @@
         ? '<p class="excluded-note">لسه فيه ' + (c.total - c.ready) + ' سؤال مش جاهز — ملفات الوورد هتطلع من الجاهز بس (' + c.ready + ' سؤال).</p>'
         : '<p class="open-issues done">كل الأسئلة جاهزة للتصدير ✓</p>';
     }
+    renderActivity();
   }
   function questionShort(qid) {
     var q = state.questions.find(function (x) { return x.qid === qid; });
@@ -804,7 +1497,7 @@
     var si = $('searchInput');
     if (si && si.value !== searchTerm) si.value = searchTerm;
   }
-  var VIEW_TITLES = { dashboard: 'لوحة المتابعة', review: 'مراجعة الأسئلة', duplicates: 'مجموعات التكرار', report: 'تقرير التعديلات', import: 'استيراد PDF', trash: 'سلة المهملات', guide: 'ابدأ من هنا' };
+  var VIEW_TITLES = { dashboard: 'لوحة المتابعة', review: 'مراجعة الأسئلة', duplicates: 'مجموعات التكرار', report: 'تقرير التعديلات', import: 'استيراد PDF', trash: 'سلة المهملات', guide: 'ابدأ من هنا', profile: 'بروفايل المراجع' };
   function showView(view) {
     currentView = view;
     document.querySelectorAll('.view').forEach(function (s) { s.classList.toggle('active', s.id === 'view-' + view); });
@@ -815,6 +1508,7 @@
     if (view === 'review') renderCard();
     if (view === 'dashboard') renderDashboard();
     if (view === 'duplicates') renderDupView();
+    if (view === 'profile') renderProfile();
   }
   function jumpToQid(qid) {
     currentFilter = 'all'; currentChapter = 'all'; currentFile = null; currentSource = 'all'; hardOnly = false; searchTerm = '';
@@ -850,6 +1544,7 @@
     $('delOverlay').hidden = true;
     currentIndex = Math.max(0, Math.min(currentIndex, Math.max(0, filteredQuestions().length - 1)));
     saveState(); saveTrash(); renderAll();
+    logActivity('حذف ' + qid + ' ونقله لسلة المهملات', 'سبب الحذف: ' + reason, { type: 'delete', qid: qid });
     toast('اتنقل ' + qid + ' لسلة المهملات — الاسترجاع متاح من هناك');
   }
   function restoreQuestion(idx) {
@@ -862,6 +1557,7 @@
     trash.splice(idx, 1);
     currentIndex = 0;
     saveState(); saveTrash(); renderAll();
+    logActivity('استرجع ' + entry.question.qid + ' من سلة المهملات', entry.reason ? 'سبب الحذف كان: ' + entry.reason : '', { type: 'restore', qid: entry.question.qid });
     toast('تم استرجاع السؤال ' + entry.question.qid);
   }
   function toggleDetails() {
@@ -900,6 +1596,7 @@
     var wasApproving = !q.approved;
     q.approved = !q.approved;
     saveState(); renderAll();
+    logActivity((q.approved ? 'اعتمد ' : 'ألغى اعتماد ') + q.qid, q.approved ? 'السؤال بقى جاهز للتصدير' : '', { type: 'approve', qid: q.qid });
     toast(q.qid + (q.approved ? ' أصبحت معتمدة ✓' : ' تم إلغاء الاعتماد'));
     if (wasApproving) goTo(currentIndex + 1); // auto-advance to the next question
   }
@@ -910,6 +1607,7 @@
     pushUndo();
     q.hardForReview = !q.hardForReview;
     saveState(); renderAll();
+    logActivity(q.hardForReview ? 'علّم ' + q.qid + ' بعلامة مرور ★' : 'شال علامة المرور من ' + q.qid, q.hardForReview ? 'محفوظ لجلسة المرور مع دكتور عمر' : '', { type: 'hard', qid: q.qid });
     toast(q.qid + (q.hardForReview ? ' اتعلمت مرور ⭐' : ' اتشالت من المرور'));
   }
   /* Review list (left column): one row per question — status dot, code,
@@ -1101,19 +1799,21 @@
     var g = groupByDup(false).filter(function (x) { return x.gid === gid; })[0];
     if (!keepQid || !g) return;
     pushUndo();
-    g.members.forEach(function (m) { m.keepDecision = (m.qid === keepQid ? 'Keep' : 'Remove'); });
+    g.members.forEach(function (m) { m.keepDecision = (m.qid === keepQid ? 'Keep' : 'Remove'); m.dupDecidedBy = reviewer; });
     delete pendingDupKeep[gid];
     saveState(); renderAll();
     var removed = g.members.filter(function (m) { return m.qid !== keepQid; }).map(function (m) { return m.qid; }).join('، ');
+    logActivity('حسم مجموعة التكرار ' + gid, keepQid + ' فضل (Keep) و' + removed + ' اتستبعد (Remove)', { type: 'dup', qid: keepQid });
     toast('اتحسمت المجموعة: ' + keepQid + ' فضل، و' + removed + ' اتستبعد واتسجّل في التقرير');
   }
   function dissolveDupGroup(gid) {
     var g = groupByDup(true).filter(function (x) { return x.gid === gid; })[0];
     if (!g) return;
     pushUndo();
-    g.members.forEach(function (m) { m.dupDissolved = true; m.keepDecision = 'Undecided'; });
+    g.members.forEach(function (m) { m.dupDissolved = true; m.keepDecision = 'Undecided'; m.dupDecidedBy = reviewer; });
     delete pendingDupKeep[gid];
     saveState(); renderAll();
+    logActivity('فكّ مجموعة التكرار ' + gid + ' — دول مش تكرار', g.members.map(function (m) { return m.qid; }).join(' و') + ' بقوا سؤالين مستقلين، وكل واحد هيتراجع ويتعتمد لوحده', { type: 'notdup', qid: g.members[0] ? g.members[0].qid : '' });
     toast('اتفكّت مجموعة ' + gid + ' — ' + g.members.map(function (m) { return m.qid; }).join(' و') + ' بقوا سؤالين مستقلين');
   }
   function renderDupView() {
@@ -1300,13 +2000,13 @@
    * shows. Renders only while the panel is open. */
   function editReportSections() {
     function items(arr, noteFn) {
-      return arr.map(function (q) { return { qid: q.qid, note: noteFn(q) || 'بدون سبب مسجل' }; });
+      return arr.map(function (q) { return { qid: q.qid, note: noteFn(q) || 'بدون سبب مسجل', by: q.lastEditedBy || '' }; });
     }
     return [
       { title: 'صياغة معدّلة', items: items(state.questions.filter(function (q) { return q.wordingEdited; }), function (q) { return q.wordingEditNote; }) },
       { title: 'اختيار مكمَّل', items: items(state.questions.filter(function (q) { return q.optionCompleted; }), function (q) { return 'الاختيار المضاف: ' + (q.completedOption ? optLabel(q.completedOption) : '—'); }) },
       { title: 'مستبعدة (منهج قديم)', items: items(state.questions.filter(function (q) { return q.oldCurriculum; }), function (q) { return q.oldCurriculumReason; }) },
-      { title: 'قرارات مجموعات التكرار', items: dupDecisionRows().map(function (r) { return { qid: r.gid, note: r.decision + ' — نوع التكرار: ' + r.type }; }), rows: dupDecisionRows() }
+      { title: 'قرارات مجموعات التكرار', items: dupDecisionRows().map(function (r) { return { qid: r.gid, note: r.decision + ' — نوع التكرار: ' + r.type, by: r.by || '' }; }), rows: dupDecisionRows() }
     ];
   }
   function renderEditReport() {
@@ -1315,7 +2015,7 @@
     function list(items) {
       if (!items.length) return '<p class="muted">لا يوجد.</p>';
       return '<ul>' + items.map(function (it) {
-        return '<li><b>' + esc(it.qid) + '</b> — ' + esc(it.note) + '</li>';
+        return '<li><b>' + esc(it.qid) + '</b> — ' + esc(it.note) + (it.by ? ' — بواسطة ' + esc(it.by) : '') + '</li>';
       }).join('') + '</ul>';
     }
     box.innerHTML =
@@ -1324,9 +2024,9 @@
         if (s.rows) {
           var body = !s.rows.length
             ? '<p class="muted">مفيش قرارات تكرار لسه — أي مجموعة هتتحسم (Keep/Remove) أو تتفكّ («دول مش تكرار») هتظهر هنا بنوع تكرارها.</p>'
-            : '<table><thead><tr><th>المجموعة</th><th>الأسئلة</th><th>القرار</th><th>نوع التكرار</th></tr></thead><tbody>' +
+            : '<table><thead><tr><th>المجموعة</th><th>الأسئلة</th><th>القرار</th><th>نوع التكرار</th><th>بواسطة</th></tr></thead><tbody>' +
               s.rows.map(function (r) {
-                return '<tr><td class="mono" dir="ltr">' + esc(r.gid) + '</td><td class="mono" dir="ltr">' + esc(r.questions.join('، ')) + '</td><td>' + esc(r.decision) + '</td><td>' + esc(r.type) + '</td></tr>';
+                return '<tr><td class="mono" dir="ltr">' + esc(r.gid) + '</td><td class="mono" dir="ltr">' + esc(r.questions.join('، ')) + '</td><td>' + esc(r.decision) + '</td><td>' + esc(r.type) + '</td><td>' + esc(r.by || '—') + '</td></tr>';
               }).join('') + '</tbody></table>';
           return '<p><b>' + esc(s.title) + ':</b> ' + s.items.length + '</p>' + body;
         }
@@ -1348,9 +2048,9 @@
       html += '<h2>' + esc(s.title) + ': ' + s.items.length + '</h2>';
       if (s.rows) {
         if (!s.rows.length) html += '<p>لا يوجد.</p>';
-        else html += '<ul>' + s.rows.map(function (r) { return '<li><b>' + esc(r.gid) + '</b> — الأسئلة: ' + esc(r.questions.join(', ')) + ' — القرار: ' + esc(r.decision) + ' — نوع التكرار: ' + esc(r.type) + '</li>'; }).join('') + '</ul>';
+        else html += '<ul>' + s.rows.map(function (r) { return '<li><b>' + esc(r.gid) + '</b> — الأسئلة: ' + esc(r.questions.join(', ')) + ' — القرار: ' + esc(r.decision) + ' — نوع التكرار: ' + esc(r.type) + (r.by ? ' — بواسطة ' + esc(r.by) : '') + '</li>'; }).join('') + '</ul>';
       } else if (!s.items.length) html += '<p>لا يوجد.</p>';
-      else html += '<ul>' + s.items.map(function (it) { return '<li><b>' + esc(it.qid) + '</b> — ' + esc(it.note) + '</li>'; }).join('') + '</ul>';
+      else html += '<ul>' + s.items.map(function (it) { return '<li><b>' + esc(it.qid) + '</b> — ' + esc(it.note) + (it.by ? ' — بواسطة ' + esc(it.by) : '') + '</li>'; }).join('') + '</ul>';
     });
     html += '</body></html>';
     downloadBlob(new Blob(['\ufeff' + html], { type: 'application/msword' }), 'MSK_Edit_Report.doc');
@@ -1359,7 +2059,7 @@
     var lib = window.docx;
     var sections = editReportSections();
     var dateText = editReportDateText();
-    if (!lib) { downloadEditReportDoc(sections, dateText); return 'doc'; }
+    if (!lib) { downloadEditReportDoc(sections, dateText); logActivity('حمّل تقرير التعديلات (Word)', 'التقرير الجاهز لدكتور عمر'); return 'doc'; }
     try {
       var children = [];
       children.push(new lib.Paragraph({ text: 'تقرير التعديلات — بنك أسئلة MSK', heading: lib.HeadingLevel.HEADING_1 }));
@@ -1369,20 +2069,22 @@
         if (s.rows) {
           if (!s.rows.length) children.push(new lib.Paragraph({ text: 'لا يوجد.' }));
           s.rows.forEach(function (r) {
-            children.push(new lib.Paragraph({ text: r.gid + ' — الأسئلة: ' + r.questions.join(', ') + ' — القرار: ' + r.decision + ' — نوع التكرار: ' + r.type }));
+            children.push(new lib.Paragraph({ text: r.gid + ' — الأسئلة: ' + r.questions.join(', ') + ' — القرار: ' + r.decision + ' — نوع التكرار: ' + r.type + (r.by ? ' — بواسطة ' + r.by : '') }));
           });
         } else {
           if (!s.items.length) children.push(new lib.Paragraph({ text: 'لا يوجد.' }));
           s.items.forEach(function (it) {
-            children.push(new lib.Paragraph({ text: it.qid + ' — ' + it.note }));
+            children.push(new lib.Paragraph({ text: it.qid + ' — ' + it.note + (it.by ? ' — بواسطة ' + it.by : '') }));
           });
         }
       });
       var doc = new lib.Document({ sections: [{ children: children }] });
       lib.Packer.toBlob(doc).then(function (blob) { downloadBlob(blob, 'MSK_Edit_Report.docx'); });
+      logActivity('حمّل تقرير التعديلات (Word)', 'التقرير الجاهز لدكتور عمر');
       return 'docx';
     } catch (e) {
       downloadEditReportDoc(sections, dateText);
+      logActivity('حمّل تقرير التعديلات (Word)', 'التقرير الجاهز لدكتور عمر');
       return 'doc';
     }
   }
@@ -1487,6 +2189,7 @@
     trash.splice(idx, 1);
     currentIndex = 0;
     saveState(); saveTrash(); renderAll();
+    logActivity('استرجع ملف ' + entry.sourceFile + ' من سلة المهملات', qCount(entry.questions.length) + ' — بأسئلتها واعتمادها', { type: 'restore', qid: '' });
     toast('تم استرجاع الملف ' + entry.sourceFile + ' (' + qCount(entry.questions.length) + ') بأسئلته واعتماده.');
   }
 
@@ -1546,7 +2249,19 @@
       if (!$('confirmModal').hidden) { e.preventDefault(); closeConfirm(false); return; }
       if (!$('wordModal').hidden) { e.preventDefault(); $('wordModal').hidden = true; return; }
       if (!$('editModal').hidden) { e.preventDefault(); $('editModal').hidden = true; return; }
+      // Name gate: Escape must NOT dismiss it while nobody is logged in
+      // (it is the entry point, not a dialog); the forgot overlay goes
+      // back to the login dialog.
+      if (!$('nameOverlay').hidden) {
+        e.preventDefault();
+        if (!reviewer) return;
+        $('nameOverlay').hidden = true; return;
+      }
+      if (!$('forgotOverlay').hidden) { e.preventDefault(); closeForgotToLogin(); return; }
     }
+    // Name gate: nothing (not even Ctrl+Z) works before login — except
+    // in tests, where window.MSK_SKIP_LOGIN_GATE bypasses the gate.
+    if (!reviewer && !window.MSK_SKIP_LOGIN_GATE) return;
     if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')) {
       // Never undo while a confirm dialog is awaiting an answer.
       if (!$('confirmModal').hidden) return;
@@ -1554,7 +2269,7 @@
       return;
     }
     if (typing) return;
-    if (!$('editModal').hidden || !$('wordModal').hidden || !$('confirmModal').hidden || !$('delOverlay').hidden) return;
+    if (!$('editModal').hidden || !$('wordModal').hidden || !$('confirmModal').hidden || !$('delOverlay').hidden || !$('nameOverlay').hidden || !$('forgotOverlay').hidden) return;
     // e.code is the physical key position — layout-independent, so the
     // shortcuts keep working even when the keyboard is set to Arabic
     // (where e.key for the A key is "ش", not "a").
@@ -1707,6 +2422,7 @@
       return;
     }
     pushUndo();
+    var oldReviewStatus = q.reviewStatus;
     q.question = $('editStem').value.trim();
     ['A','B','C','D','E','F'].forEach(function (L) { q['option' + L] = opts[L]; });
     q.chapter = $('editChapter').value;
@@ -1727,9 +2443,18 @@
     q.completedOption = $('editCompletedOption').value;
     q.oldCurriculum = $('editOldCurriculum').checked;
     q.oldCurriculumReason = $('editOldCurrReason').value.trim();
+    q.lastEditedBy = reviewer;
     saveState();
     $('editModal').hidden = true;
     renderAll();
+    var trackBits = [];
+    if (q.wordingEdited) trackBits.push('تعديل صياغة' + (q.wordingEditNote ? ': ' + q.wordingEditNote : ''));
+    if (q.optionCompleted) trackBits.push('تكملة اختيار ناقص' + (q.completedOption ? ' (' + optLabel(q.completedOption) + ')' : ''));
+    if (q.oldCurriculum) trackBits.push('استبعاد — منهج قديم' + (q.oldCurriculumReason ? ': ' + q.oldCurriculumReason : ''));
+    logActivity('عدّل ' + q.qid, trackBits.length ? trackBits.join(' · ') : 'تعديل داخلي — من غير تسجيل في التقرير', { type: 'edit', qid: q.qid });
+    if ((oldReviewStatus === 'Needs Review' || oldReviewStatus === 'Disputed') && (q.reviewStatus === 'Verified' || q.reviewStatus === 'New')) {
+      logActivity('حلّ مشكلة في ' + q.qid, 'حالة المراجعة كانت «' + oldReviewStatus + '» وبقت «' + q.reviewStatus + '»', { type: 'resolve', qid: q.qid });
+    }
     toast('تم حفظ تعديلات ' + q.qid);
   });
 
@@ -1911,6 +2636,7 @@
       formats.push(downloadOneDocx(lqs, true, wordFileName(limb, true)));
       names.push(wordFileName(limb, false), wordFileName(limb, true));
     });
+    logActivity('صدّر ملفي Word (أسئلة + إجابات)', qCount(qs.length) + ' سؤال جاهز اتصدّروا');
     var allDocx = formats.every(function (f) { return f === 'docx'; });
     var fmt = allDocx
       ? 'تم تنزيل ملفات Word بصيغة .docx: ' + names.join('، ') + '.'
@@ -2184,6 +2910,9 @@
     q.completedOption = q.completedOption || '';
     q.oldCurriculum = !!q.oldCurriculum;
     q.oldCurriculumReason = q.oldCurriculumReason || '';
+    // Reviewer attribution for the Dr Omar report ("بواسطة").
+    q.lastEditedBy = q.lastEditedBy || '';
+    q.dupDecidedBy = q.dupDecidedBy || '';
     q.heldOut = !!q.heldOut;
     q.limb = (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL';
     q.approved = false; // imported questions always start unapproved (manual approval only)
@@ -2223,6 +2952,7 @@
     var imported = appendQuestions(parsed.map(function (raw) {
       return normalizeQuestion(raw, raw.source || '', raw.sourceFile || fileName);
     }), fileName);
+    logActivity('استورد ملف PDF جديد', imported.length + ' سؤال دخلوا كمسودات محتاجة مراجعة');
     toast('تم استيراد ' + qCount(imported.length) + ' كمسودات من ' + fileName + ' — كلها غير معتمدة ومحتاجة مراجعة.');
   }
   $('docFileInput').addEventListener('change', function () {
@@ -2341,6 +3071,27 @@
     markPending: markPending,
     downloadEditReport: downloadEditReport,
     isSyncSettled: function () { return syncSettled; },
+    hashPin: hashPin,
+    // Read-only snapshot of the identity state (for tests).
+    getReviewer: function () {
+      return { reviewer: reviewer, activity: clone(activity), pinResetRequests: clone(pinResetRequests) };
+    },
+    // Test hook: log out and clear the session (reviewer, activity,
+    // requests) WITHOUT wiping the stored PIN bindings — a real logout
+    // must not erase other reviewers' PINs. Then re-open the gate.
+    _testResetIdentity: function () {
+      reviewer = '';
+      activity = [];
+      pinResetRequests = [];
+      loginPick = ''; adminResetPick = ''; lastPinReset = null; forgotPick = ''; lastForgotName = '';
+      try {
+        localStorage.removeItem(REVIEWER_KEY);
+        localStorage.removeItem(ACTIVITY_KEY);
+        localStorage.removeItem(PINREQ_KEY);
+      } catch (e) {}
+      renderMe(); renderActivity();
+      openNameGate();
+    },
     // Test hook: re-arm the loading gate so tests can observe the
     // pending → settled transition deterministically.
     _testResetSyncGate: function () {
@@ -2350,6 +3101,17 @@
       if (veil) veil.hidden = false;
     }
   };
+  /* ---------- identity boot ----------
+   * The login gate opens on every entry (no auto-login) — unless the
+   * test hook window.MSK_SKIP_LOGIN_GATE is set, in which case sections
+   * 1–14 of the smoke test run without logging in. */
+  loadActivity();
+  loadPinReqs();
+  loadReviewersLocal();
+  renderMe();
+  renderActivity();
+  if (!window.MSK_SKIP_LOGIN_GATE) openNameGate();
+  subscribeIdentity();
   setTimeout(function () {
     if (!syncStatusReceived) {
       setSyncStatus({ mode: 'local-only', message: 'المزامنة غير متاحة حاليًا — تعمل محليًا فقط (التغييرات محفوظة في هذا المتصفح ولن تظهر في المتصفحات الأخرى).' });

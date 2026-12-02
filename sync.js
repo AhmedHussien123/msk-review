@@ -7,6 +7,11 @@
  *
  * Data model in RTDB, path /bank:
  *   { questions: [...], trash: [...], updatedAt: <ms>, updatedBy: <anon uid> }
+ * Reviewer identity lives in SIBLING nodes (never inside /bank, which
+ * pushBank whole-replaces):
+ *   /reviewers/{name}: { pinHash: <SHA-256 hex of the 4-digit PIN>, updatedAt }
+ *   /activity/{pushKey}: { by, what, detail, time, ts, type, qid }
+ *   /pinResetRequests/{pushKey}: { name, time, ts, resolved }
  * Rules (saved in the Firebase console, NOT in this repo):
  *   {".read": true, ".write": "auth != null && newData.exists()"}
  * — anyone can read; only signed-in (anonymous) users can write; a write
@@ -123,6 +128,51 @@
             setStatus({ mode: 'error', message: 'رفضت قاعدة البيانات الكتابة (PERMISSION_DENIED) — تحقق من قواعد Realtime Database وأن تسجيل الدخول المجهول مفعّل.' });
           }
         });
+      },
+      // --- reviewer identity (piece 3): sibling nodes, never /bank ---
+      // PINs are SHA-256 hashes (see app.js hashPin). Writes are per
+      // item (push/set), never whole-node replace, so one reviewer's
+      // login never overwrites another's. Resolving a request marks it
+      // resolved (never a delete — the rules forbid deletes).
+      getReviewerHash: function (name) {
+        return fbDb.get(fbDb.ref(db, 'reviewers/' + encodeURIComponent(name))).then(function (snap) {
+          var v = snap.val();
+          return v ? v.pinHash : null;
+        });
+      },
+      setReviewerHash: function (name, hash) {
+        return fbDb.set(fbDb.ref(db, 'reviewers/' + encodeURIComponent(name)), { pinHash: hash, updatedAt: fbDb.serverTimestamp() });
+      },
+      pushActivity: function (entry) {
+        var r = fbDb.push(fbDb.ref(db, 'activity'));
+        return r.set(entry).then(function () { return r.key; });
+      },
+      onActivity: function (cb) {
+        fbDb.onValue(fbDb.query(fbDb.ref(db, 'activity'), fbDb.limitToLast(200)), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) {
+            var e = val[k] || {};
+            e.id = k;
+            return e;
+          }));
+        });
+      },
+      pushPinRequest: function (req) {
+        var r = fbDb.push(fbDb.ref(db, 'pinResetRequests'));
+        return r.set(req).then(function () { return r.key; });
+      },
+      onPinRequests: function (cb) {
+        fbDb.onValue(fbDb.ref(db, 'pinResetRequests'), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) {
+            var e = val[k] || {};
+            e.key = k;
+            return e;
+          }));
+        });
+      },
+      resolvePinRequest: function (key) {
+        return fbDb.update(fbDb.ref(db, 'pinResetRequests/' + key), { resolved: true });
       }
     };
 

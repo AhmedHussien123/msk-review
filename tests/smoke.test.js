@@ -30,7 +30,7 @@ function serve() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function loadPage(port, seedStorage) {
+async function loadPage(port, seedStorage, opts) {
   const dom = await JSDOM.fromURL('http://127.0.0.1:' + port + '/', {
     runScripts: 'dangerously',
     resources: 'usable',
@@ -41,6 +41,11 @@ async function loadPage(port, seedStorage) {
       window.MSK_DISABLE_SYNC = true;
       // Make the local-only fallback banner appear fast in tests.
       window.MSK_SYNC_TIMEOUT_MS = 150;
+      // Identity gate: skipped by default so sections 1–14 run without
+      // logging in. Pass { skipGate: false } to load WITH the gate
+      // (section 15). Test-only hook — the page UI offers no way to
+      // skip the gate.
+      if (!opts || opts.skipGate !== false) window.MSK_SKIP_LOGIN_GATE = true;
       if (seedStorage) {
         Object.keys(seedStorage).forEach((k) => window.localStorage.setItem(k, seedStorage[k]));
       }
@@ -748,6 +753,158 @@ async function loadPage(port, seedStorage) {
     click2(d2.querySelector('[data-view="duplicates"]'));
     click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-jump-qid="ARM-001"]'));
     check('dup jump: opens the review view on ARM-001', $2('view-review').classList.contains('active') && $2('qidLabel').textContent === 'ARM-001', $2('qidLabel').textContent);
+
+    // --- 15. Reviewer identity + log (piece 3): PIN gate, profile,
+    //     admin section, forgot-PIN requests, reviewers log ---
+    // Fresh page WITH the login gate (no skip hook), empty localStorage.
+    const dom3 = await loadPage(port, null, { skipGate: false });
+    const w3 = dom3.window; const d3 = w3.document;
+    errors = errors.concat(dom3._errors);
+    const $3 = (id) => d3.getElementById(id);
+    const click3 = (el) => el.dispatchEvent(new w3.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const key3 = (k, opts) => d3.dispatchEvent(new w3.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    const setInput3 = (el, v) => { el.value = v; el.dispatchEvent(new w3.Event('input', { bubbles: true })); };
+    const setSearch3 = (v) => setInput3($3('searchInput'), v);
+    const pick3 = async (name, pin) => {
+      click3(d3.querySelector('[data-rev="' + name + '"]'));
+      setInput3($3('pinInput'), pin);
+      click3($3('nameGo'));
+      await sleep(120);
+    };
+    // 1. Gate visible on load; Go disabled; Escape/backdrop can't close it.
+    check('gate: login dialog visible on load', !$3('nameOverlay').hidden);
+    check('gate: Go disabled with empty name/PIN', $3('nameGo').disabled === true);
+    key3('Escape');
+    check('gate: Escape does NOT close the login dialog', !$3('nameOverlay').hidden);
+    click3($3('nameOverlay')); // backdrop click
+    check('gate: backdrop click does NOT close the login dialog', !$3('nameOverlay').hidden);
+    // 2. No PIN hints anywhere.
+    check('gate: no PIN hints in the login dialog', ['1111', '2222', '3333', '4444'].every(function (p) { return $3('nameOverlay').textContent.indexOf(p) === -1; }), $3('nameOverlay').textContent.slice(0, 200));
+    check('gate: no 1111 anywhere on the page', d3.body.textContent.indexOf('1111') === -1);
+    // 3. Quick-pick is عبد الرحمن + أحمد only; a free name works.
+    check('gate: quick-pick shows عبد الرحمن + أحمد only', d3.querySelectorAll('[data-rev]').length === 2 && !!d3.querySelector('[data-rev="عبد الرحمن"]') && !!d3.querySelector('[data-rev="أحمد"]'), String(d3.querySelectorAll('[data-rev]').length));
+    setInput3($3('nameInput'), 'ملك');
+    setInput3($3('pinInput'), '2468');
+    check('gate: typing a free name + PIN enables Go', $3('nameGo').disabled === false);
+    setInput3($3('nameInput'), '');
+    setInput3($3('pinInput'), '');
+    check('gate: clearing name/PIN disables Go again', $3('nameGo').disabled === true);
+    // 4. New name sets its PIN (hashed, never plaintext).
+    await pick3('أحمد', '1234');
+    check('login: أحمد logs in with a new PIN', $3('meName').textContent === 'أحمد' && $3('nameOverlay').hidden === true, $3('meName').textContent);
+    const reviewersRaw = w3.localStorage.getItem('msk-review-reviewers-v1') || '';
+    const reviewersObj = JSON.parse(reviewersRaw);
+    const ahmedHash = reviewersObj['أحمد'] && reviewersObj['أحمد'].pinHash;
+    check('login: PIN stored as a hash, not plaintext', typeof ahmedHash === 'string' && /^[0-9a-f]+$/.test(ahmedHash) && ahmedHash.length >= 16 && reviewersRaw.indexOf('1234') === -1, reviewersRaw);
+    check('login: stored hash matches hashPin(1234)', ahmedHash === await w3.MSK_APP.hashPin('1234'));
+    check('login: first login is logged (أحمد · 1 نشاط)', $3('revSummary').textContent.indexOf('أحمد · 1 نشاط') !== -1, $3('revSummary').textContent);
+    // 5. Wrong PIN rejected; 6. correct PIN logs back in, hash unchanged.
+    w3.MSK_APP._testResetIdentity();
+    await sleep(50);
+    check('logout hook: gate re-opens after reset', !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك');
+    await pick3('أحمد', '9999');
+    check('login: wrong PIN rejected with a clear message', $3('pinErr').classList.contains('show') && $3('pinErr').textContent.indexOf('مش بتاع') !== -1 && !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك', $3('pinErr').textContent);
+    await pick3('أحمد', '1234');
+    check('login: correct PIN logs back in', $3('meName').textContent === 'أحمد' && $3('nameOverlay').hidden === true);
+    check('login: no new hash written on re-login', (JSON.parse(w3.localStorage.getItem('msk-review-reviewers-v1') || '{}')['أحمد'] || {}).pinHash === ahmedHash);
+    // 7. Approving logs the action; the count grows; the log survives reload.
+    setSearch3('MSK-IBW1-001');
+    click3($3('approveBtn'));
+    await sleep(50);
+    check('log: approving logs the action with reviewer + qid', $3('activityLog').textContent.indexOf('اعتمد') !== -1 && $3('activityLog').textContent.indexOf('MSK-IBW1-001') !== -1 && $3('activityLog').textContent.indexOf('أحمد') !== -1, $3('activityLog').textContent.slice(0, 200));
+    check('log: revSummary grows to أحمد · 2 نشاط', $3('revSummary').textContent.indexOf('أحمد · 2 نشاط') !== -1, $3('revSummary').textContent);
+    const seed3 = {};
+    for (let i = 0; i < w3.localStorage.length; i++) { const k = w3.localStorage.key(i); seed3[k] = w3.localStorage.getItem(k); }
+    const dom4 = await loadPage(port, seed3, { skipGate: false });
+    const w4 = dom4.window; const d4 = w4.document;
+    errors = errors.concat(dom4._errors);
+    const $4 = (id) => d4.getElementById(id);
+    check('log: entries survive a reload', $4('activityLog').textContent.indexOf('اعتمد') !== -1 && $4('activityLog').textContent.indexOf('MSK-IBW1-001') !== -1 && $4('activityLog').textContent.indexOf('أحمد') !== -1, $4('activityLog').textContent.slice(0, 200));
+    // 8. Profile: counts per action type; question row links back to review.
+    click3($3('meBtn'));
+    check('profile: opens the profile view', $3('view-profile').classList.contains('active'));
+    check('profile: shows the approve count + the touched question', $3('profileBody').textContent.indexOf('اعتمدت: 1') !== -1 && $3('profileBody').textContent.indexOf('MSK-IBW1-001') !== -1, $3('profileBody').textContent.slice(0, 300));
+    click3(d3.querySelector('[data-popen="MSK-IBW1-001"]'));
+    check('profile: question row jumps back to the review screen', $3('view-review').classList.contains('active') && $3('qidLabel').textContent === 'MSK-IBW1-001', $3('qidLabel').textContent);
+    // 9. Admin section hidden for أحمد; visible for عبد الرحمن, and its
+    //    reset labels/buttons never carry the admin's personal name.
+    click3($3('meBtn'));
+    check('profile: admin section hidden for أحمد', $3('profileBody').textContent.indexOf('قسم الأدمن') === -1);
+    click3($3('profChange'));
+    await pick3('عبد الرحمن', '4321');
+    check('login: عبد الرحمن logs in with a new PIN', $3('meName').textContent === 'عبد الرحمن' && $3('nameOverlay').hidden === true, $3('meName').textContent);
+    click3($3('meBtn'));
+    const adminCard = Array.from($3('profileBody').querySelectorAll('.card')).find(function (c) { return c.textContent.indexOf('قسم الأدمن') !== -1; });
+    check('profile: admin section visible for عبد الرحمن', !!adminCard);
+    check('profile: admin section says الأدمن, reset labels carry no personal name', !!adminCard && adminCard.textContent.indexOf('الأدمن') !== -1 && $3('adminResetGo').textContent.indexOf('عبد الرحمن') === -1 && d3.querySelector('label[for="adminNewPin"]').textContent.indexOf('عبد الرحمن') === -1 && d3.querySelector('label[for="adminNameInput"]').textContent.indexOf('عبد الرحمن') === -1, adminCard ? adminCard.textContent.slice(0, 200) : 'no admin card');
+    // 10. Forgot-PIN as أحمد: request sent, then a duplicate is blocked.
+    click3($3('profChange'));
+    click3($3('forgotPin'));
+    click3(d3.querySelector('[data-frev="أحمد"]'));
+    click3($3('forgotGo'));
+    await sleep(50);
+    check('forgot: request sent, confirmation shown', !$3('forgotDone').hidden && $3('forgotDone').textContent.indexOf('تم إرسال طلب إعادة تعيين الـ PIN للأدمن') !== -1, $3('forgotDone').textContent.slice(0, 200));
+    click3($3('forgotDoneBtn'));
+    click3($3('forgotPin'));
+    click3($3('forgotGo'));
+    await sleep(50);
+    check('forgot: duplicate pending request blocked', $3('forgotErr').classList.contains('show') && $3('forgotErr').textContent.indexOf('معلّق') !== -1, $3('forgotErr').textContent);
+    // 11. Admin resolves the request: new PIN shown with copy buttons,
+    //     no Telegram share link, reset logged, request no longer pending.
+    click3($3('forgotCancel'));
+    click3($3('nameCancel'));
+    click3($3('meBtn'));
+    check('admin: pending request shows name + time', $3('profileBody').textContent.indexOf('أحمد') !== -1 && !!d3.querySelector('[data-pending-pin]'), $3('profileBody').textContent.slice(0, 300));
+    setInput3(d3.querySelector('[data-pending-pin]'), '5678');
+    click3(d3.querySelector('[data-pending-go]'));
+    await sleep(120);
+    check('admin: reset-confirm block shows the new PIN + copy buttons', $3('profileBody').textContent.indexOf('5678') !== -1 && !!$3('copyPinBtn') && !!$3('copyPinMsgBtn'), $3('profileBody').textContent.slice(0, 300));
+    check('admin: no Telegram share-link button', $3('profileBody').textContent.indexOf('t.me') === -1);
+    check('admin: reset is logged as an admin action', $3('activityLog').textContent.indexOf('أعيد تعيين PIN أحمد بواسطة الأدمن') !== -1, $3('activityLog').textContent.slice(0, 300));
+    check('admin: request no longer pending after resolve', !d3.querySelector('[data-pending-go]'));
+    // 12. New PIN works, old PIN rejected, PIN never in the log.
+    click3($3('profChange'));
+    await pick3('أحمد', '5678');
+    check('login: new PIN 5678 works for أحمد', $3('meName').textContent === 'أحمد' && $3('nameOverlay').hidden === true);
+    click3($3('profChange'));
+    await pick3('أحمد', '1234');
+    check('login: old PIN 1234 is rejected after the reset', $3('pinErr').classList.contains('show') && $3('pinErr').textContent.indexOf('مش بتاع') !== -1 && !$3('nameOverlay').hidden);
+    check('login: the PIN value never appears in the reviewers log', $3('activityLog').textContent.indexOf('5678') === -1);
+    click3($3('nameCancel')); // close the gate (still logged in as أحمد)
+    // 13. Report "بواسطة": edit a wording as أحمد, download the report.
+    setSearch3('MSK-IBW1-001');
+    click3($3('editBtn'));
+    $3('editWordingEdited').checked = true;
+    $3('editWordingNote').value = 'تصحيح إملائي';
+    $3('editForm').dispatchEvent(new w3.Event('submit', { bubbles: true, cancelable: true }));
+    await sleep(50);
+    const reportTexts3 = [];
+    w3.docx = {
+      HeadingLevel: { HEADING_1: 'h1', HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) reportTexts3.push(c._text); });
+        if (opts.text) reportTexts3.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click3($3('downloadEditReportBtn'));
+    await sleep(50);
+    check('report: edited row carries بواسطة أحمد', reportTexts3.some(function (t) { return t.indexOf('MSK-IBW1-001') !== -1 && t.indexOf('بواسطة أحمد') !== -1; }), reportTexts3.join(' | '));
+    check('report: the PIN value never appears in the report', reportTexts3.join(' | ').indexOf('5678') === -1);
+    // 14. Duplicate decision attribution: decide a group as أحمد.
+    click3(d3.querySelector('[data-view="duplicates"]'));
+    check('dup: 6 groups listed for the attribution check', d3.querySelectorAll('#dupList .dup-group').length === 6, String(d3.querySelectorAll('#dupList .dup-group').length));
+    click3(d3.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-keep="ARM-001"]'));
+    click3(d3.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]'));
+    check('dup: BICEPS decided (5 groups left)', d3.querySelectorAll('#dupList .dup-group').length === 5, String(d3.querySelectorAll('#dupList .dup-group').length));
+    reportTexts3.length = 0;
+    click3($3('downloadEditReportBtn'));
+    await sleep(50);
+    check('report: dup decision row carries بواسطة أحمد', reportTexts3.some(function (t) { return t.indexOf('DG-BICEPS-ORIGIN') !== -1 && t.indexOf('بواسطة أحمد') !== -1; }), reportTexts3.join(' | '));
+    w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

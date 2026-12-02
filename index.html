@@ -59,6 +59,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       <div class="top-actions">
         <button class="btn small" id="undoBtn" type="button" title="تراجع (Ctrl+Z)">↩ تراجع</button>
         <button class="btn small" id="shareBtn" type="button">🔗 مشاركة</button>
+        <button class="btn small" id="meBtn" type="button" title="بروفايلك — نشاطك والأسئلة اللي لمستها، وتغيير الاسم / الـ PIN من هناك"><span class="me-av" id="meAv">؟</span><span id="meName">سجّل اسمك</span></button>
         <button class="btn small" id="themeBtn" type="button" title="الوضع الغامق حاليًا — اضغط للتبديل للفاتح">🌙 غامق</button>
         <button class="btn gold small" id="exportTopBtn" type="button" title="تصدير Word — اختصار: W">تصدير Word <kbd>W</kbd></button>
       </div>
@@ -110,6 +111,12 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
               <p class="hint">بتتجمّع تلقائيًا في تقرير التعديلات لدكتور عمر.</p>
               <div id="recentEdits"></div>
               <button class="btn small" type="button" data-goto="report" style="margin-top:10px">فتح التقرير الكامل</button>
+            </div>
+            <div class="card">
+              <h3>سجل المراجعين</h3>
+              <p class="hint">كل اللي عمله كل مراجع — بالأحدث أولًا.</p>
+              <div class="rev-summary" id="revSummary"></div>
+              <div id="activityLog"></div>
             </div>
             <div class="card">
               <h3>التصدير</h3>
@@ -316,6 +323,11 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           </div>
         </div>
       </section>
+
+      <!-- ===== Reviewer profile ===== -->
+      <section class="view" id="view-profile">
+        <div id="profileBody"></div>
+      </section>
     </main>
   </div>
 </div>
@@ -335,6 +347,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       <button class="btn" data-goto="import" type="button">استيراد PDF</button>
       <button class="btn" data-goto="trash" type="button">سلة المهملات</button>
       <button class="btn" data-goto="guide" type="button">ابدأ من هنا — شرح المصطلحات</button>
+      <button class="btn" data-goto="profile" type="button">بروفايلي</button>
       <button class="btn" id="closeMore" type="button">إغلاق</button>
     </div>
   </div>
@@ -491,6 +504,48 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
     <div class="modal-actions">
       <button type="button" id="confirmDel" class="btn danger" disabled>حذف ونقل للسلة</button>
       <button type="button" id="cancelDel" class="btn">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== Reviewer login — pick your name + personal PIN ===== -->
+<div class="overlay" id="nameOverlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="nameTitle" style="max-width:480px">
+    <h3 id="nameTitle">اختار اسمك وادخل بالـ PIN بتاعك</h3>
+    <p class="sub">اختار اسمك من قايمة الفريق — أو اكتب اسمك تحت لو مش في القايمة — وبعدين ادخل الـ PIN الخاص بيك. كده محدش يقدر يشتغل باسم غيره، وكل حاجة هتعملها (اعتماد، تعديل، حذف، استرجاع) هتتسجّل باسمك في «سجل المراجعين».</p>
+    <div class="field"><label>أنت مين؟ — اختار من الفريق</label><div class="rev-picker" id="revPicker" role="group" aria-label="اختيار المراجع"></div></div>
+    <div class="field"><label for="nameInput">أو اكتب اسمك لو مش في القايمة</label><input id="nameInput" type="text" placeholder="اكتب اسمك هنا…" autocomplete="name" /></div>
+    <div class="field"><label for="pinInput">الـ PIN الخاص بيك (4 أرقام)</label><input id="pinInput" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="••••" dir="ltr" style="text-align:center; letter-spacing:6px; font-size:18px" /></div>
+    <div class="pin-err" id="pinErr" role="alert"></div>
+    <div style="margin-top:8px"><button type="button" class="link-btn" id="forgotPin">نسيت الـ PIN؟</button> <span style="font-size:12.5px; color:var(--ink2)">— هيتبعت طلب للأدمن، وهو هيعيّنلك PIN جديد ويبعتهولك.</span></div>
+    <div class="pin-hint" id="pinHint"></div>
+    <div class="modal-actions">
+      <button class="btn primary" id="nameGo" type="button" disabled>دخول وبدء المراجعة</button>
+      <button class="btn" id="nameCancel" type="button" hidden>إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== Forgot PIN — طلب إعادة تعيين بيتبعت للأدمن، وهو يعيّن PIN جديد ويبعته للمراجع ===== -->
+<div class="overlay" id="forgotOverlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="forgotTitle" style="max-width:480px">
+    <h3 id="forgotTitle">نسيت الـ PIN؟</h3>
+    <div id="forgotForm">
+      <p class="sub">هيتبعت طلب إعادة تعيين للأدمن باسمك، والأدمن هيعيّنلك PIN جديد ويبعتهولك. أكّد اسمك وابعت الطلب — مش هتحتاج تدخل أي PIN هنا.</p>
+      <div class="field"><label>اسمك — اختار من الفريق</label><div class="rev-picker" id="forgotPicker" role="group" aria-label="اختيار المراجع"></div></div>
+      <div class="field"><label for="forgotNameInput">أو اكتب اسمك لو مش في القايمة</label><input id="forgotNameInput" type="text" placeholder="اكتب اسمك هنا…" autocomplete="name" /></div>
+      <div class="pin-err" id="forgotErr" role="alert"></div>
+      <div class="modal-actions">
+        <button class="btn primary" id="forgotGo" type="button" disabled>إرسال طلب إعادة التعيين للأدمن</button>
+        <button class="btn" id="forgotCancel" type="button">إلغاء</button>
+      </div>
+    </div>
+    <div id="forgotDone" hidden>
+      <div style="background:var(--green-bg); color:var(--green); border-radius:11px; padding:14px; font-weight:700; margin-bottom:12px">تم إرسال طلب إعادة تعيين الـ PIN للأدمن — هيبعتولك الـ PIN الجديد</div>
+      <p class="sub" id="forgotDoneDetail"></p>
+      <div class="modal-actions">
+        <button class="btn primary" id="forgotDoneBtn" type="button">تمام</button>
+      </div>
     </div>
   </div>
 </div>
