@@ -30,7 +30,7 @@ function serve() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function loadPage(port, seedStorage) {
+async function loadPage(port, seedStorage, opts) {
   const dom = await JSDOM.fromURL('http://127.0.0.1:' + port + '/', {
     runScripts: 'dangerously',
     resources: 'usable',
@@ -41,6 +41,11 @@ async function loadPage(port, seedStorage) {
       window.MSK_DISABLE_SYNC = true;
       // Make the local-only fallback banner appear fast in tests.
       window.MSK_SYNC_TIMEOUT_MS = 150;
+      // Identity gate: skipped by default so sections 1–14 run without
+      // logging in. Pass { skipGate: false } to load WITH the gate
+      // (section 15). Test-only hook — the page UI offers no way to
+      // skip the gate.
+      if (!opts || opts.skipGate !== false) window.MSK_SKIP_LOGIN_GATE = true;
       if (seedStorage) {
         Object.keys(seedStorage).forEach((k) => window.localStorage.setItem(k, seedStorage[k]));
       }
@@ -288,7 +293,7 @@ async function loadPage(port, seedStorage) {
     reportTexts.length = 0;
     click($('downloadEditReportBtn'));
     await sleep(50);
-    check('downloaded report shows 0/0/0 and لا يوجد when nothing is tracked', reportTexts.indexOf('صياغة معدّلة: 0') !== -1 && reportTexts.indexOf('اختيار مكمَّل: 0') !== -1 && reportTexts.indexOf('مستبعدة (منهج قديم): 0') !== -1 && reportTexts.filter(function (t) { return t === 'لا يوجد.'; }).length === 3, reportTexts.join(' | '));
+    check('downloaded report shows 0/0/0/0 and لا يوجد when nothing is tracked', reportTexts.indexOf('صياغة معدّلة: 0') !== -1 && reportTexts.indexOf('اختيار مكمَّل: 0') !== -1 && reportTexts.indexOf('مستبعدة (منهج قديم): 0') !== -1 && reportTexts.indexOf('قرارات مجموعات التكرار: 0') !== -1 && reportTexts.filter(function (t) { return t === 'لا يوجد.'; }).length === 4, reportTexts.join(' | '));
     // .doc fallback: no docx library -> a .doc download via an anchor click.
     // Patch the anchor click so jsdom never attempts a real navigation.
     window.docx = undefined;
@@ -446,7 +451,7 @@ async function loadPage(port, seedStorage) {
     // 85 questions, 15 approved, 11 ready, 4 approved-but-not-ready
     // (ARM-001/009 dup-undecided + ARM-003/011 Needs Review); ARM-003's
     // source answer was edited to B/Wrong in section 9.
-    const key2 = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    const keyNew = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
     const tiles2 = d2.querySelectorAll('#counts .count');
     check('headline is جاهز للتصدير 11/85, not a contradiction', $2('progressText').textContent.indexOf('جاهز للتصدير: 11 من 85') !== -1 && $2('progressText').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة: 4') !== -1, $2('progressText').textContent);
     check('dashboard has a جاهز للتصدير tile with 11', tiles2.length === 10 && tiles2[9].textContent.indexOf('جاهز للتصدير') !== -1 && tiles2[9].textContent.indexOf('11') !== -1, tiles2.length + ' tiles');
@@ -471,8 +476,8 @@ async function loadPage(port, seedStorage) {
     await sleep(50);
     click2($2('approveBtn'));
     check('approve works once blockers are resolved', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('16') !== -1);
-    key2('z', { ctrlKey: true }); await sleep(50); // undo approve
-    key2('z', { ctrlKey: true }); await sleep(50); // undo edit
+    keyNew('z', { ctrlKey: true }); await sleep(50); // undo approve
+    keyNew('z', { ctrlKey: true }); await sleep(50); // undo edit
     check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
     setSearch2('MSK-IBW1-034');
     check('undo restores Needs Review badge', $2('questionCard').textContent.indexOf('محتاجة مراجعة') !== -1);
@@ -483,7 +488,7 @@ async function loadPage(port, seedStorage) {
     click2($2('approveBtn'));
     check('approving auto-advances to MSK-IBW1-002', $2('qidLabel').textContent === 'MSK-IBW1-002', $2('qidLabel').textContent);
     check('approved count is 16 after approve', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('16') !== -1);
-    key2('z', { ctrlKey: true }); await sleep(50);
+    keyNew('z', { ctrlKey: true }); await sleep(50);
     check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
     // Empty search disables Edit (and Approve) too.
     setSearch2('zzz-no-such-question');
@@ -538,7 +543,7 @@ async function loadPage(port, seedStorage) {
     click2($2('approveBtn')); // approve IBW1-002 (no blockers)
     const snaps1 = JSON.parse(w2.localStorage.getItem('msk-review-autosnap-v1') || '[]');
     check('plain save inside the throttle window adds no snapshot', snaps1.length === snaps0.length, snaps0.length + ' -> ' + snaps1.length);
-    key2('z', { ctrlKey: true }); await sleep(50); // undo the approval
+    keyNew('z', { ctrlKey: true }); await sleep(50); // undo the approval
     check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
     // Backup import needs the typed word "استبدل" (FileReader path).
     const backupJson = JSON.stringify({ exportedAt: new Date().toISOString(), questions: w2.MSK_APP.getBank().questions, trash: [] });
@@ -587,6 +592,319 @@ async function loadPage(port, seedStorage) {
       return $2('questionCard').textContent.indexOf('Wrong') !== -1;
     })(), $2('questionCard').textContent.slice(0, 150));
     setSearch2('');
+
+    // --- 13. New UI (piece 1): shell, dashboard, review list, answer
+    //     reveal, question delete, keyboard shortcuts ---
+    // Reset the filters first (section 12 left them on wrongSource).
+    $2('filterSelect').value = 'all';
+    $2('filterSelect').dispatchEvent(new w2.Event('change', { bubbles: true }));
+    setSearch2('');
+    const tileNum = (i) => parseInt(d2.querySelectorAll('#counts .count')[i].querySelector('b').textContent, 10);
+    const key2 = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    // Dashboard hero numbers match the hidden compat tiles.
+    check('new UI: hero ready/total match the tiles', $2('readyNum').textContent === String(tileNum(9)) && $2('totalNum').textContent === String(tileNum(0)), $2('readyNum').textContent + '/' + $2('totalNum').textContent);
+    check('new UI: dashboard review count is total-ready', $2('reviewNum').textContent === String(tileNum(0) - tileNum(9)), $2('reviewNum').textContent);
+    check('new UI: chapter bars render', d2.querySelectorAll('#chapterBars .bar-row').length >= 5, String(d2.querySelectorAll('#chapterBars .bar-row').length));
+    check('new UI: decision queue lists open issues', d2.querySelectorAll('#queueList .queue-item').length > 0 && $2('queueList').textContent.indexOf('محتاجة مراجعة') !== -1, $2('queueList').textContent.slice(0, 120));
+    // Sidebar nav switches views.
+    click2(d2.querySelector('[data-view="review"]'));
+    check('new UI: nav switches to review view', $2('view-review').classList.contains('active') && $2('viewTitle').textContent.indexOf('مراجعة') !== -1, $2('viewTitle').textContent);
+    check('new UI: review list renders every question', d2.querySelectorAll('#qList .qitem').length === tileNum(0), String(d2.querySelectorAll('#qList .qitem').length));
+    check('new UI: list rows show chapter chips', !!d2.querySelector('#qList .qitem .qchap .chip') && d2.querySelector('#qList .qitem .qchap').textContent.trim().length > 0);
+    // Status seg counts match the tiles; clicking filters the list.
+    check('new UI: ready seg lists the ready questions', (function () {
+      click2(d2.querySelector('#statusSeg button[data-s="ready"]'));
+      return d2.querySelectorAll('#qList .qitem').length === tileNum(9);
+    })(), String(d2.querySelectorAll('#qList .qitem').length));
+    check('new UI: review seg lists the Needs Review questions', (function () {
+      click2(d2.querySelector('#statusSeg button[data-s="review"]'));
+      return d2.querySelectorAll('#qList .qitem').length === tileNum(3);
+    })(), String(d2.querySelectorAll('#qList .qitem').length));
+    click2(d2.querySelector('#statusSeg button[data-s="all"]'));
+    // Answer reveal: hidden until shown.
+    setSearch2('ARM-001');
+    check('new UI: correct option hidden before reveal', $2('questionCard').textContent.indexOf('إجابة صحيحة') === -1);
+    click2($2('answerBtn'));
+    check('new UI: answer reveal marks the correct option', $2('questionCard').textContent.indexOf('إجابة صحيحة') !== -1);
+    click2($2('answerBtn'));
+    check('new UI: answer hides again', $2('questionCard').textContent.indexOf('إجابة صحيحة') === -1);
+    // Keyboard: S reveals, arrows move, A toggles approval (undone after).
+    keyNew('s', { code: 'KeyS' });
+    check('new UI: S reveals the answer', $2('questionCard').textContent.indexOf('إجابة صحيحة') !== -1);
+    keyNew('s', { code: 'KeyS' });
+    setSearch2('');
+    const qidBefore = $2('qidLabel').textContent;
+    keyNew('ArrowLeft', {});
+    check('new UI: ArrowLeft moves to the next question', $2('qidLabel').textContent !== qidBefore, $2('qidLabel').textContent);
+    keyNew('ArrowRight', {});
+    check('new UI: ArrowRight moves back', $2('qidLabel').textContent === qidBefore, $2('qidLabel').textContent);
+    const approvedBefore = tileNum(1);
+    const firstQid = $2('qidLabel').textContent;
+    keyNew('a', { code: 'KeyA' });
+    check('new UI: A approves the first question and auto-advances', tileNum(1) === approvedBefore + 1 && $2('qidLabel').textContent !== firstQid, $2('qidLabel').textContent);
+    keyNew('z', { code: 'KeyZ', ctrlKey: true });
+    check('new UI: Ctrl+Z undoes the approve', tileNum(1) === approvedBefore && $2('qidLabel').textContent === firstQid && $2('questionCard').textContent.indexOf('غير معتمدة') !== -1);
+    // Question delete: overlay, mandatory reason, trash + restore.
+    const totalBefore = tileNum(0);
+    setSearch2('MSK-IBW1-070');
+    check('new UI: delete target is MSK-IBW1-070', $2('qidLabel').textContent === 'MSK-IBW1-070', $2('qidLabel').textContent);
+    click2($2('delBtn'));
+    check('new UI: delete opens the overlay, confirm disabled', !$2('delOverlay').hidden && $2('confirmDel').disabled === true);
+    $2('delReason').value = 'test reason';
+    $2('delReason').dispatchEvent(new w2.Event('input', { bubbles: true }));
+    check('new UI: typing a reason enables delete confirm', $2('confirmDel').disabled === false);
+    click2($2('confirmDel'));
+    check('new UI: deleted question leaves the bank', tileNum(0) === totalBefore - 1, String(tileNum(0)));
+    check('new UI: deleted question is in the trash with its reason', (w2.localStorage.getItem('msk-review-trash-v1') || '').indexOf('MSK-IBW1-070') !== -1 && (w2.localStorage.getItem('msk-review-trash-v1') || '').indexOf('test reason') !== -1);
+    setSearch2('');
+    click2(d2.querySelector('[data-view="trash"]'));
+    check('new UI: trash view shows the deleted question', $2('trashList').textContent.indexOf('MSK-IBW1-070') !== -1);
+    click2($2('trashToggleBtn'));
+    click2(d2.querySelector('[data-restore-q]'));
+    check('new UI: restoring the question brings it back', tileNum(0) === totalBefore, String(tileNum(0)));
+    // Shell: every nav view switches, and the more sheet opens/closes.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    check('new UI: duplicates view switches', $2('view-duplicates').classList.contains('active') && d2.querySelectorAll('#dupList .dup-group').length === 6, String(d2.querySelectorAll('#dupList .dup-group').length));
+    click2(d2.querySelector('[data-view="guide"]'));
+    check('new UI: guide view switches', $2('view-guide').classList.contains('active') && $2('viewTitle').textContent.indexOf('ابدأ') !== -1);
+    click2(d2.querySelector('[data-view="more"]'));
+    check('new UI: more sheet opens', !$2('moreSheet').hidden);
+    click2($2('closeMore'));
+    check('new UI: more sheet closes', $2('moreSheet').hidden);
+    click2(d2.querySelector('[data-view="dashboard"]'));
+    check('new UI: back to dashboard', $2('view-dashboard').classList.contains('active'));
+
+    // --- 14. Duplicates view (piece 2): generic over all 6 groups,
+    //     type picker, Keep/Remove confirm, dissolve, report rows ---
+    // Bank is back to seed (section 13's approve was undone, its deleted
+    // question restored). Reset the filters first.
+    $2('filterSelect').value = 'all';
+    $2('filterSelect').dispatchEvent(new w2.Event('change', { bubbles: true }));
+    setSearch2('');
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    check('dup view: lists all 6 active groups', d2.querySelectorAll('#dupList .dup-group').length === 6, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('dup view: BICEPS + AXILLARY groups present', $2('dupList').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1 && $2('dupList').textContent.indexOf('DG-IBW1-AXILLARY-ARTERY') !== -1);
+    check('dup view: nav badge shows 6', $2('navDup').textContent === '6', $2('navDup').textContent);
+    check('dup view: 3 type buttons per group (18 total)', d2.querySelectorAll('#dupList [data-dtype]').length === 18, String(d2.querySelectorAll('#dupList [data-dtype]').length));
+    check('dup view: no same-answer type button', $2('dupList').textContent.indexOf('نفس الإجابة') === -1);
+    check('dup view: BICEPS defaults to نفس الفكرة بزاوية مختلفة', !!d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="angle"].primary'));
+    // Type change flows to the review-screen chip, then back to angle.
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="stem"]'));
+    setSearch2('ARM-001');
+    check('dup type: review chip shows the new type', $2('questionCard').textContent.indexOf('نفس نص السؤال') !== -1, $2('questionCard').textContent.slice(0, 200));
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="angle"]'));
+    check('dup type: set back to angle', !!d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="angle"].primary'));
+    // Keep/Remove flow on DG-BICEPS-ORIGIN.
+    const readyBeforeDup = tileNum(9);
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-keep="ARM-001"]'));
+    check('dup decision: summary turns green after Keep', d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').classList.contains('green') && d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').textContent.indexOf('ARM-001 يفضل') !== -1, d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').textContent);
+    check('dup decision: confirm enabled after Keep', d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]').disabled === false);
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]'));
+    check('dup decision: BICEPS leaves the view (5 groups left)', d2.querySelectorAll('#dupList .dup-group').length === 5, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('dup decision: nav badge drops to 5', $2('navDup').textContent === '5', $2('navDup').textContent);
+    check('dup decision: ready count rises by 2 (both members unblocked)', tileNum(9) === readyBeforeDup + 2, String(tileNum(9)) + ' vs ' + readyBeforeDup);
+    // Report panel lists the decision.
+    click2(d2.querySelector('[data-view="report"]'));
+    click2($2('editReportBtn'));
+    check('dup report: panel lists the BICEPS decision row', $2('editReport').textContent.indexOf('قرارات مجموعات التكرار') !== -1 && $2('editReport').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1 && $2('editReport').textContent.indexOf('ARM-001') !== -1 && $2('editReport').textContent.indexOf('Keep') !== -1 && $2('editReport').textContent.indexOf('نفس الفكرة بزاوية مختلفة') !== -1, $2('editReport').textContent.slice(0, 300));
+    // Word export: kept question in, removed question out.
+    click2($2('previewWordBtn'));
+    check('dup decision: Word preview keeps ARM-001, excludes ARM-009', $2('wordPreview').innerHTML.indexOf('The long head of the biceps brachii muscle arises') !== -1 && $2('wordPreview').innerHTML.indexOf('The supraglenoid tubercle serves as an attachment') === -1);
+    click2($2('wordCloseBtn'));
+    // «دول مش تكرار» on DG-IBW1-AXILLARY-ARTERY.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    click2(d2.querySelector('#dup-group-DG-IBW1-AXILLARY-ARTERY [data-notdup-gid]'));
+    check('dissolve: AXILLARY group leaves the view (4 groups left)', d2.querySelectorAll('#dupList .dup-group').length === 4, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('dissolve: nav badge drops to 4', $2('navDup').textContent === '4', $2('navDup').textContent);
+    setSearch2('MSK-IBW1-034');
+    check('dissolve: member loses the dup chip in review', $2('questionCard').textContent.indexOf('مجموعة تكرار') === -1, $2('questionCard').textContent.slice(0, 200));
+    click2(d2.querySelector('[data-view="report"]'));
+    check('dissolve: report gains a دول مش تكرار row', $2('editReport').textContent.indexOf('DG-IBW1-AXILLARY-ARTERY') !== -1 && $2('editReport').textContent.indexOf('دول مش تكرار') !== -1, $2('editReport').textContent.slice(0, 300));
+    // Report download (.docx stub) includes both dup rows.
+    const dupReportTexts = [];
+    w2.docx = {
+      HeadingLevel: { HEADING_1: 'h1', HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) dupReportTexts.push(c._text); });
+        if (opts.text) dupReportTexts.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click2($2('downloadEditReportBtn'));
+    await sleep(50);
+    check('dup download: report has 2 dup decisions', dupReportTexts.indexOf('قرارات مجموعات التكرار: 2') !== -1, dupReportTexts.join(' | '));
+    check('dup download: BICEPS row has Keep + type', dupReportTexts.some(function (t) { return t.indexOf('DG-BICEPS-ORIGIN') !== -1 && t.indexOf('Keep') !== -1 && t.indexOf('نوع التكرار') !== -1; }), dupReportTexts.join(' | '));
+    check('dup download: AXILLARY row says دول مش تكرار', dupReportTexts.some(function (t) { return t.indexOf('DG-IBW1-AXILLARY-ARTERY') !== -1 && t.indexOf('دول مش تكرار') !== -1; }), dupReportTexts.join(' | '));
+    // Undo twice: dissolve, then the Keep/Remove decision.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    keyNew('z', { code: 'KeyZ', ctrlKey: true }); await sleep(50);
+    check('undo: dissolve undone (5 groups back)', d2.querySelectorAll('#dupList .dup-group').length === 5, String(d2.querySelectorAll('#dupList .dup-group').length));
+    keyNew('z', { code: 'KeyZ', ctrlKey: true }); await sleep(50);
+    check('undo: decision undone (all 6 groups back)', d2.querySelectorAll('#dupList .dup-group').length === 6, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('undo: report dup section back to 0', (function () {
+      click2(d2.querySelector('[data-view="report"]'));
+      return $2('editReport').textContent.indexOf('قرارات مجموعات التكرار: 0') !== -1;
+    })(), $2('editReport').textContent.slice(0, 200));
+    // Jump-to-question from the duplicates view.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-jump-qid="ARM-001"]'));
+    check('dup jump: opens the review view on ARM-001', $2('view-review').classList.contains('active') && $2('qidLabel').textContent === 'ARM-001', $2('qidLabel').textContent);
+
+    // --- 15. Reviewer identity + log (piece 3): PIN gate, profile,
+    //     admin section, forgot-PIN requests, reviewers log ---
+    // Fresh page WITH the login gate (no skip hook), empty localStorage.
+    const dom3 = await loadPage(port, null, { skipGate: false });
+    const w3 = dom3.window; const d3 = w3.document;
+    errors = errors.concat(dom3._errors);
+    const $3 = (id) => d3.getElementById(id);
+    const click3 = (el) => el.dispatchEvent(new w3.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const key3 = (k, opts) => d3.dispatchEvent(new w3.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    const setInput3 = (el, v) => { el.value = v; el.dispatchEvent(new w3.Event('input', { bubbles: true })); };
+    const setSearch3 = (v) => setInput3($3('searchInput'), v);
+    const pick3 = async (name, pin) => {
+      click3(d3.querySelector('[data-rev="' + name + '"]'));
+      setInput3($3('pinInput'), pin);
+      click3($3('nameGo'));
+      await sleep(120);
+    };
+    // 1. Gate visible on load; Go disabled; Escape/backdrop can't close it.
+    check('gate: login dialog visible on load', !$3('nameOverlay').hidden);
+    check('gate: Go disabled with empty name/PIN', $3('nameGo').disabled === true);
+    key3('Escape');
+    check('gate: Escape does NOT close the login dialog', !$3('nameOverlay').hidden);
+    click3($3('nameOverlay')); // backdrop click
+    check('gate: backdrop click does NOT close the login dialog', !$3('nameOverlay').hidden);
+    // 2. No PIN hints anywhere.
+    check('gate: no PIN hints in the login dialog', ['1111', '2222', '3333', '4444'].every(function (p) { return $3('nameOverlay').textContent.indexOf(p) === -1; }), $3('nameOverlay').textContent.slice(0, 200));
+    check('gate: no 1111 anywhere on the page', d3.body.textContent.indexOf('1111') === -1);
+    // 3. Quick-pick is عبد الرحمن + أحمد only; a free name works.
+    check('gate: quick-pick shows عبد الرحمن + أحمد only', d3.querySelectorAll('[data-rev]').length === 2 && !!d3.querySelector('[data-rev="عبد الرحمن"]') && !!d3.querySelector('[data-rev="أحمد"]'), String(d3.querySelectorAll('[data-rev]').length));
+    setInput3($3('nameInput'), 'ملك');
+    setInput3($3('pinInput'), '2468');
+    check('gate: typing a free name + PIN enables Go', $3('nameGo').disabled === false);
+    setInput3($3('nameInput'), '');
+    setInput3($3('pinInput'), '');
+    check('gate: clearing name/PIN disables Go again', $3('nameGo').disabled === true);
+    // 4. New name sets its PIN (hashed, never plaintext).
+    await pick3('أحمد', '1234');
+    check('login: أحمد logs in with a new PIN', $3('meName').textContent === 'أحمد' && $3('nameOverlay').hidden === true, $3('meName').textContent);
+    const reviewersRaw = w3.localStorage.getItem('msk-review-reviewers-v1') || '';
+    const reviewersObj = JSON.parse(reviewersRaw);
+    const ahmedHash = reviewersObj['أحمد'] && reviewersObj['أحمد'].pinHash;
+    check('login: PIN stored as a hash, not plaintext', typeof ahmedHash === 'string' && /^[0-9a-f]+$/.test(ahmedHash) && ahmedHash.length >= 16 && reviewersRaw.indexOf('1234') === -1, reviewersRaw);
+    check('login: stored hash matches hashPin(1234)', ahmedHash === await w3.MSK_APP.hashPin('1234'));
+    check('login: first login is logged (أحمد · 1 نشاط)', $3('revSummary').textContent.indexOf('أحمد · 1 نشاط') !== -1, $3('revSummary').textContent);
+    // 5. Wrong PIN rejected; 6. correct PIN logs back in, hash unchanged.
+    w3.MSK_APP._testResetIdentity();
+    await sleep(50);
+    check('logout hook: gate re-opens after reset', !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك');
+    await pick3('أحمد', '9999');
+    check('login: wrong PIN rejected with a clear message', $3('pinErr').classList.contains('show') && $3('pinErr').textContent.indexOf('مش بتاع') !== -1 && !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك', $3('pinErr').textContent);
+    await pick3('أحمد', '1234');
+    check('login: correct PIN logs back in', $3('meName').textContent === 'أحمد' && $3('nameOverlay').hidden === true);
+    check('login: no new hash written on re-login', (JSON.parse(w3.localStorage.getItem('msk-review-reviewers-v1') || '{}')['أحمد'] || {}).pinHash === ahmedHash);
+    // 7. Approving logs the action; the count grows; the log survives reload.
+    setSearch3('MSK-IBW1-001');
+    click3($3('approveBtn'));
+    await sleep(50);
+    check('log: approving logs the action with reviewer + qid', $3('activityLog').textContent.indexOf('اعتمد') !== -1 && $3('activityLog').textContent.indexOf('MSK-IBW1-001') !== -1 && $3('activityLog').textContent.indexOf('أحمد') !== -1, $3('activityLog').textContent.slice(0, 200));
+    check('log: revSummary grows to أحمد · 2 نشاط', $3('revSummary').textContent.indexOf('أحمد · 2 نشاط') !== -1, $3('revSummary').textContent);
+    const seed3 = {};
+    for (let i = 0; i < w3.localStorage.length; i++) { const k = w3.localStorage.key(i); seed3[k] = w3.localStorage.getItem(k); }
+    const dom4 = await loadPage(port, seed3, { skipGate: false });
+    const w4 = dom4.window; const d4 = w4.document;
+    errors = errors.concat(dom4._errors);
+    const $4 = (id) => d4.getElementById(id);
+    check('log: entries survive a reload', $4('activityLog').textContent.indexOf('اعتمد') !== -1 && $4('activityLog').textContent.indexOf('MSK-IBW1-001') !== -1 && $4('activityLog').textContent.indexOf('أحمد') !== -1, $4('activityLog').textContent.slice(0, 200));
+    // 8. Profile: counts per action type; question row links back to review.
+    click3($3('meBtn'));
+    check('profile: opens the profile view', $3('view-profile').classList.contains('active'));
+    check('profile: shows the approve count + the touched question', $3('profileBody').textContent.indexOf('اعتمدت: 1') !== -1 && $3('profileBody').textContent.indexOf('MSK-IBW1-001') !== -1, $3('profileBody').textContent.slice(0, 300));
+    click3(d3.querySelector('[data-popen="MSK-IBW1-001"]'));
+    check('profile: question row jumps back to the review screen', $3('view-review').classList.contains('active') && $3('qidLabel').textContent === 'MSK-IBW1-001', $3('qidLabel').textContent);
+    // 9. Admin section hidden for أحمد; visible for عبد الرحمن, and its
+    //    reset labels/buttons never carry the admin's personal name.
+    click3($3('meBtn'));
+    check('profile: admin section hidden for أحمد', $3('profileBody').textContent.indexOf('قسم الأدمن') === -1);
+    click3($3('profChange'));
+    await pick3('عبد الرحمن', '4321');
+    check('login: عبد الرحمن logs in with a new PIN', $3('meName').textContent === 'عبد الرحمن' && $3('nameOverlay').hidden === true, $3('meName').textContent);
+    click3($3('meBtn'));
+    const adminCard = Array.from($3('profileBody').querySelectorAll('.card')).find(function (c) { return c.textContent.indexOf('قسم الأدمن') !== -1; });
+    check('profile: admin section visible for عبد الرحمن', !!adminCard);
+    check('profile: admin section says الأدمن, reset labels carry no personal name', !!adminCard && adminCard.textContent.indexOf('الأدمن') !== -1 && $3('adminResetGo').textContent.indexOf('عبد الرحمن') === -1 && d3.querySelector('label[for="adminNewPin"]').textContent.indexOf('عبد الرحمن') === -1 && d3.querySelector('label[for="adminNameInput"]').textContent.indexOf('عبد الرحمن') === -1, adminCard ? adminCard.textContent.slice(0, 200) : 'no admin card');
+    // 10. Forgot-PIN as أحمد: request sent, then a duplicate is blocked.
+    click3($3('profChange'));
+    click3($3('forgotPin'));
+    click3(d3.querySelector('[data-frev="أحمد"]'));
+    click3($3('forgotGo'));
+    await sleep(50);
+    check('forgot: request sent, confirmation shown', !$3('forgotDone').hidden && $3('forgotDone').textContent.indexOf('تم إرسال طلب إعادة تعيين الـ PIN للأدمن') !== -1, $3('forgotDone').textContent.slice(0, 200));
+    click3($3('forgotDoneBtn'));
+    click3($3('forgotPin'));
+    click3($3('forgotGo'));
+    await sleep(50);
+    check('forgot: duplicate pending request blocked', $3('forgotErr').classList.contains('show') && $3('forgotErr').textContent.indexOf('معلّق') !== -1, $3('forgotErr').textContent);
+    // 11. Admin resolves the request: new PIN shown with copy buttons,
+    //     no Telegram share link, reset logged, request no longer pending.
+    click3($3('forgotCancel'));
+    click3($3('nameCancel'));
+    click3($3('meBtn'));
+    check('admin: pending request shows name + time', $3('profileBody').textContent.indexOf('أحمد') !== -1 && !!d3.querySelector('[data-pending-pin]'), $3('profileBody').textContent.slice(0, 300));
+    setInput3(d3.querySelector('[data-pending-pin]'), '5678');
+    click3(d3.querySelector('[data-pending-go]'));
+    await sleep(120);
+    check('admin: reset-confirm block shows the new PIN + copy buttons', $3('profileBody').textContent.indexOf('5678') !== -1 && !!$3('copyPinBtn') && !!$3('copyPinMsgBtn'), $3('profileBody').textContent.slice(0, 300));
+    check('admin: no Telegram share-link button', $3('profileBody').textContent.indexOf('t.me') === -1);
+    check('admin: reset is logged as an admin action', $3('activityLog').textContent.indexOf('أعيد تعيين PIN أحمد بواسطة الأدمن') !== -1, $3('activityLog').textContent.slice(0, 300));
+    check('admin: request no longer pending after resolve', !d3.querySelector('[data-pending-go]'));
+    // 12. New PIN works, old PIN rejected, PIN never in the log.
+    click3($3('profChange'));
+    await pick3('أحمد', '5678');
+    check('login: new PIN 5678 works for أحمد', $3('meName').textContent === 'أحمد' && $3('nameOverlay').hidden === true);
+    click3($3('profChange'));
+    await pick3('أحمد', '1234');
+    check('login: old PIN 1234 is rejected after the reset', $3('pinErr').classList.contains('show') && $3('pinErr').textContent.indexOf('مش بتاع') !== -1 && !$3('nameOverlay').hidden);
+    check('login: the PIN value never appears in the reviewers log', $3('activityLog').textContent.indexOf('5678') === -1);
+    click3($3('nameCancel')); // close the gate (still logged in as أحمد)
+    // 13. Report "بواسطة": edit a wording as أحمد, download the report.
+    setSearch3('MSK-IBW1-001');
+    click3($3('editBtn'));
+    $3('editWordingEdited').checked = true;
+    $3('editWordingNote').value = 'تصحيح إملائي';
+    $3('editForm').dispatchEvent(new w3.Event('submit', { bubbles: true, cancelable: true }));
+    await sleep(50);
+    const reportTexts3 = [];
+    w3.docx = {
+      HeadingLevel: { HEADING_1: 'h1', HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) reportTexts3.push(c._text); });
+        if (opts.text) reportTexts3.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click3($3('downloadEditReportBtn'));
+    await sleep(50);
+    check('report: edited row carries بواسطة أحمد', reportTexts3.some(function (t) { return t.indexOf('MSK-IBW1-001') !== -1 && t.indexOf('بواسطة أحمد') !== -1; }), reportTexts3.join(' | '));
+    check('report: the PIN value never appears in the report', reportTexts3.join(' | ').indexOf('5678') === -1);
+    // 14. Duplicate decision attribution: decide a group as أحمد.
+    click3(d3.querySelector('[data-view="duplicates"]'));
+    check('dup: 6 groups listed for the attribution check', d3.querySelectorAll('#dupList .dup-group').length === 6, String(d3.querySelectorAll('#dupList .dup-group').length));
+    click3(d3.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-keep="ARM-001"]'));
+    click3(d3.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]'));
+    check('dup: BICEPS decided (5 groups left)', d3.querySelectorAll('#dupList .dup-group').length === 5, String(d3.querySelectorAll('#dupList .dup-group').length));
+    reportTexts3.length = 0;
+    click3($3('downloadEditReportBtn'));
+    await sleep(50);
+    check('report: dup decision row carries بواسطة أحمد', reportTexts3.some(function (t) { return t.indexOf('DG-BICEPS-ORIGIN') !== -1 && t.indexOf('بواسطة أحمد') !== -1; }), reportTexts3.join(' | '));
+    w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

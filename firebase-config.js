@@ -4,7 +4,10 @@
  * rules saved in the Firebase console (not in this repo):
  *   {"rules": {".read": true, ".write": "auth != null && newData.exists()"}}
  * Anyone can read the bank; only signed-in users (anonymous auth) can
- * write; deletes are forbidden (delete = move to trash, restorable). */
+ * write; deletes are forbidden (delete = move to trash, restorable).
+ * Reviewer identity uses sibling nodes /reviewers, /activity and
+ * /pinResetRequests (see sync.js); PINs are stored as SHA-256 hashes,
+ * never plaintext. */
 window.MSK_FIREBASE_CONFIG = {
   apiKey: "AIzaSyB24T7Gaj8L0PZ3cAlNMGRdiSgdLoIq-F0",
   authDomain: "msk-review-52ea4.firebaseapp.com",

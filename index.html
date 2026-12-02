@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MSK Review — مراجعة أسئلة الـ MSK</title>
+<title>Medscope QBank Reviewer — مراجعة أسئلة الـ MSK</title>
 <!-- Apply the saved theme before first paint (dark is the default). -->
 <script>
 try { var _t = localStorage.getItem('msk-review-theme'); document.documentElement.setAttribute('data-theme', _t === 'light' ? 'light' : 'dark'); } catch (e) { document.documentElement.setAttribute('data-theme', 'dark'); }
@@ -23,52 +23,152 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
 <script type="module" src="sync.js"></script>
 </head>
 <body class="sync-pending">
-<header class="topbar">
-  <div class="topbar-inner">
-    <div>
-      <h1>MSK Review</h1>
-      <p class="subtitle">مراجعة أسئلة الـ Musculoskeletal — Upper Limb</p>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-row" dir="ltr">
+        <img class="eagle" src="logo.png" alt="" width="40" height="40" onerror="this.remove()">
+        <div class="mark">
+          <h1>Medscope QBank Reviewer</h1>
+          <div class="latin">QUESTION BANK REVIEWER</div>
+        </div>
+      </div>
     </div>
-    <div class="header-actions">
-      <button id="themeBtn" type="button" title="الوضع الغامق حاليًا — اضغط للتبديل للفاتح">🌙 غامق</button>
-      <button id="undoBtn" type="button" title="تراجع (Ctrl+Z)">↩ تراجع</button>
-      <button id="shareBtn" type="button">🔗 مشاركة</button>
-    </div>
-  </div>
-  <div class="progress-wrap" aria-label="نسبة الاعتماد">
-    <div id="progressBar" class="progress-bar" style="width:100%"></div>
-  </div>
-  <p id="progressText" class="progress-text"></p>
-</header>
+    <nav class="nav" id="sideNav" aria-label="التنقل">
+      <button data-view="dashboard" class="active" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>لوحة المتابعة</button>
+      <button data-view="review" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>مراجعة الأسئلة<span class="badge" id="navPending" hidden></span></button>
+      <button data-view="duplicates" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>مجموعات التكرار<span class="badge" id="navDup" hidden></span></button>
+      <button data-view="report" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>تقرير التعديلات</button>
+      <button data-view="import" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/></svg>استيراد PDF</button>
+      <button data-view="trash" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>سلة المهملات<span class="badge" id="navTrash" hidden></span></button>
+      <button data-view="guide" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>ابدأ من هنا</button>
+    </nav>
+    <div class="side-foot">بنك أسئلة MSK — كلية الطب، جامعة الإسكندرية.<br><b>Upper Limb</b> أولًا، ثم Lower Limb.</div>
+  </aside>
 
-<main>
-  <div class="notice" id="syncNotice">
-    <strong>المزامنة:</strong> <span id="syncStatusText">جارٍ الاتصال بالمزامنة…</span>
-    <span id="syncOnline"></span>
-  </div>
+  <div class="main">
+    <header class="topbar">
+      <div class="mobile-brand" dir="ltr">
+        <img class="eagle" src="logo.png" alt="" width="28" height="28" onerror="this.remove()">
+        <span>Medscope QBank Reviewer</span>
+      </div>
+      <h2 id="viewTitle">لوحة المتابعة</h2>
+      <div class="sync" id="syncNotice" title="حالة المزامنة">
+        <span class="dot"></span><span id="syncStatusText">جارٍ الاتصال بالمزامنة…</span><span id="syncOnline" hidden></span>
+      </div>
+      <div class="top-actions">
+        <button class="btn small" id="undoBtn" type="button" title="تراجع (Ctrl+Z)">↩ تراجع</button>
+        <button class="btn small" id="shareBtn" type="button">🔗 مشاركة</button>
+        <button class="btn small" id="meBtn" type="button" title="بروفايلك — نشاطك والأسئلة اللي لمستها، وتغيير الاسم / الـ PIN من هناك"><span class="me-av" id="meAv">؟</span><span id="meName">سجّل اسمك</span></button>
+        <button class="btn small" id="themeBtn" type="button" title="الوضع الغامق حاليًا — اضغط للتبديل للفاتح">🌙 غامق</button>
+        <button class="btn gold small" id="exportTopBtn" type="button" title="تصدير Word — اختصار: W">تصدير Word <kbd>W</kbd></button>
+      </div>
+    </header>
 
-  <!-- Loading gate: the working sections below stay hidden until the
-       first sync settles (live data arrived, or sync proved
-       unavailable), so nobody works on stale seed numbers. -->
-  <div id="loadingVeil" class="loading-veil" role="status">جارٍ تحميل البنك المشترك… الأرقام المعروضة قد تكون قديمة حتى تكتمل المزامنة.</div>
+    <main class="content">
+      <!-- Loading gate: the working sections below stay hidden until the
+           first sync settles (live data arrived, or sync proved
+           unavailable), so nobody works on stale seed numbers. -->
+      <div id="loadingVeil" class="loading-veil" role="status">جارٍ تحميل البنك المشترك… الأرقام المعروضة قد تكون قديمة حتى تكتمل المزامنة.</div>
 
-  <!-- Dashboard -->
-  <section class="card dashboard" aria-label="لوحة المتابعة">
-    <h2>لوحة المتابعة</h2>
-    <div class="counts" id="counts"></div>
-    <div id="openIssues"></div>
-    <button id="chapterCountsBtn" type="button" class="secondary">عرض العدّادات حسب الشابتر</button>
-    <div id="chapterCounts" class="chapter-counts" hidden></div>
-    <button id="editReportBtn" type="button" class="secondary">عرض تقرير التعديلات</button>
-    <button id="downloadEditReportBtn" type="button" class="secondary">تحميل تقرير التعديلات</button>
-    <div id="editReport" class="chapter-counts" hidden></div>
-  </section>
+      <!-- ===== Dashboard ===== -->
+      <section class="view active" id="view-dashboard">
+        <div class="stats">
+          <div class="stat hero">
+            <div class="lbl">جاهز للتصدير إلى Word</div>
+            <div class="num"><span id="readyNum">0</span> <span style="font-size:17px; color:#a9c2dd">من <span id="totalNum">0</span></span></div>
+            <div class="progress"><i id="progressBar" style="width:0%"></i></div>
+            <div class="sub" id="progressText" style="color:#c8d9ec"></div>
+          </div>
+          <div class="stat">
+            <div class="num" id="reviewNum" style="color:var(--amber)">0</div>
+            <div class="lbl">محتاجة مراجعة أو قرار</div>
+            <div class="sub">لسه متعتمدتش أو عندها مشكلة مفتوحة</div>
+          </div>
+          <div class="stat">
+            <div class="num" id="hardNum" style="color:var(--gold)">0</div>
+            <div class="lbl">عليها علامة مرور ★</div>
+            <div class="sub">أسئلة صعبة محفوظة لجلسة المرور</div>
+          </div>
+        </div>
 
-  <!-- Toolbar: filters + search -->
-  <section class="card toolbar" aria-label="فلاتر وبحث">
-    <div class="toolbar-row">
-      <label>الفلتر:
-        <select id="filterSelect">
+        <div class="grid2">
+          <div>
+            <div class="card">
+              <h3>محتاجة قرار منك</h3>
+              <p class="hint">الأسئلة دي واقفة على خطوة واحدة — دوس على أي سؤال يفتحه في شاشة المراجعة.</p>
+              <div id="queueList"></div>
+            </div>
+            <div class="card">
+              <h3>التوزيع على الشباتر</h3>
+              <p class="hint">عدد الأسئلة الجاهزة من إجمالي كل شابتر.</p>
+              <div id="chapterBars"></div>
+            </div>
+          </div>
+          <div>
+            <div class="card">
+              <h3>آخر التعديلات</h3>
+              <p class="hint">بتتجمّع تلقائيًا في تقرير التعديلات لدكتور عمر.</p>
+              <div id="recentEdits"></div>
+              <button class="btn small" type="button" data-goto="report" style="margin-top:10px">فتح التقرير الكامل</button>
+            </div>
+            <div class="card">
+              <h3>سجل المراجعين</h3>
+              <p class="hint">كل اللي عمله كل مراجع — بالأحدث أولًا.</p>
+              <div class="rev-summary" id="revSummary"></div>
+              <div id="activityLog"></div>
+            </div>
+            <div class="card">
+              <h3>التصدير</h3>
+              <p class="hint">ملفا Word (أسئلة + إجابات) من الأسئلة الجاهزة فقط، والترقيم يبدأ من 1 في كل شابتر.</p>
+              <div id="exportWarn"></div>
+              <p id="wordStatus" class="muted"></p>
+              <div style="display:flex; gap:8px; flex-wrap:wrap">
+                <button class="btn primary" type="button" id="previewWordBtn" title="تصدير Word — اختصار: W">معاينة وتصدير <kbd>W</kbd></button>
+                <button class="btn" type="button" id="downloadWordBtn">تنزيل مباشر</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- Hidden compat shims: the old ids the tests read. -->
+        <div class="counts" id="counts" style="display:none"></div>
+        <div id="openIssues" style="display:none"></div>
+        <div id="chapterCounts" class="chapter-counts" hidden></div>
+      </section>
+
+      <!-- ===== Review ===== -->
+      <section class="view" id="view-review">
+        <div class="filters">
+          <input type="search" id="searchInput" placeholder="ابحث في نص السؤال أو الكود…" aria-label="بحث">
+          <select id="chapterFilter" aria-label="الشابتر">
+            <option value="all">كل الشباتر</option>
+          </select>
+          <select id="sourceFilter" aria-label="المصدر">
+            <option value="all">كل المصادر</option>
+          </select>
+          <div class="seg" id="statusSeg" role="group" aria-label="الحالة">
+            <button data-s="all" class="active" type="button">الكل <span class="cnt" data-cnt="all">0</span></button>
+            <button data-s="ready" type="button">جاهز <span class="cnt" data-cnt="ready">0</span></button>
+            <button data-s="review" type="button">محتاج مراجعة <span class="cnt" data-cnt="review">0</span></button>
+            <button data-s="pending" type="button">غير معتمد <span class="cnt" data-cnt="pending">0</span></button>
+          </div>
+          <button class="toggle-chip" id="hardToggle" type="button">★ مرور فقط <span class="cnt" data-cnt="hard">0</span></button>
+          <button class="btn small" id="firstUnapprovedBtn" type="button">⏭ أول غير معتمد</button>
+        </div>
+        <div id="fileBanner" class="file-banner" hidden>
+          <span id="fileBannerText"></span>
+          <button id="clearFileFilterBtn" type="button" class="btn small">عرض كل الملفات</button>
+        </div>
+        <div class="review-grid">
+          <div class="qlist" id="qList" aria-label="قائمة الأسئلة"></div>
+          <div id="qDetail">
+            <div id="questionCard" class="qcard"></div>
+            <div id="detailsPanel" class="details" hidden></div>
+            <div id="dupPanel" class="dup-panel" hidden></div>
+          </div>
+        </div>
+        <!-- Hidden compat shims: the old filter controls the tests drive. -->
+        <select id="filterSelect" hidden>
           <option value="all">كل الأسئلة</option>
           <option value="needsDecision">محتاجة قرار</option>
           <option value="disputed">متنازع عليها</option>
@@ -81,246 +181,371 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           <option value="wrongSource">إجابة المصدر غلط</option>
           <option value="unclassified">غير مصنف</option>
         </select>
-      </label>
-      <label>الشابتر:
-        <select id="chapterFilter">
-          <option value="all">كل الشباتر</option>
-        </select>
-      </label>
-      <label>الملف:
-        <select id="fileFilter">
+        <select id="fileFilter" hidden>
           <option value="all">كل الملفات</option>
         </select>
-      </label>
-      <label class="search-label">بحث:
-        <input id="searchInput" type="search" placeholder="ابحث في السؤال أو الاختيارات…">
-      </label>
-    </div>
-    <div id="fileBanner" class="file-banner" hidden>
-      <span id="fileBannerText"></span>
-      <button id="clearFileFilterBtn" type="button" class="secondary">عرض كل الملفات</button>
-    </div>
-  </section>
+      </section>
 
-  <!-- Question review -->
-  <section class="card review" aria-label="مراجعة سؤال">
-    <div class="review-head">
-      <span id="positionLabel"></span>
-      <span id="qidLabel" class="qid"></span>
-    </div>
-    <div id="questionCard"></div>
-    <div class="nav-row">
-      <button id="prevBtn" type="button">→ السابق</button>
-      <button id="approveBtn" type="button" class="approve">✓ اعتماد</button>
-      <button id="nextBtn" type="button">التالي ←</button>
-    </div>
-    <div class="card-actions">
-      <button id="detailsBtn" type="button" class="secondary">عرض التفاصيل وسبب الإجابة</button>
-      <button id="editBtn" type="button" class="secondary">تعديل السؤال</button>
-      <button id="mururBtn" type="button" class="secondary">⭐ مرور</button>
-      <button id="firstUnapprovedBtn" type="button" class="secondary">⏭ أول غير معتمد</button>
-      <button id="dupBtn" type="button" class="secondary" hidden>عرض مجموعة التكرار</button>
-    </div>
-    <div id="detailsPanel" class="details" hidden></div>
-    <div id="dupPanel" class="dup-panel" hidden></div>
-  </section>
+      <!-- ===== Duplicates ===== -->
+      <section class="view" id="view-duplicates">
+        <div class="card">
+          <h3>مجموعات التكرار</h3>
+          <p class="hint">أسئلة بتسأل عن نفس المعلومة، بصياغة مختلفة أو زاوية مختلفة. اختار نوع التكرار الأول، وبعدين سؤال واحد يفضل (Keep) والباقي يُستبعد (Remove) — المستبعد بيخرج من الـ Word وبيتسجّل في التقرير. ولو السؤالان بيسألوا عن معلومتين مختلفتين أصلًا، دوس «دول مش تكرار».</p>
+          <div id="dupList"></div>
+        </div>
+      </section>
 
-  <!-- Files -->
-  <section class="card files" aria-label="الملفات">
-    <div class="files-head">
-      <h2>الملفات اللي في السبيس</h2>
-      <button id="filesToggleBtn" type="button" class="secondary" aria-expanded="false">عرض الملفات</button>
-    </div>
-    <div id="filesList" class="files-list" hidden></div>
-  </section>
+      <!-- ===== Report ===== -->
+      <section class="view" id="view-report">
+        <div class="card">
+          <h3>تقرير التعديلات</h3>
+          <p class="hint">كل سؤال اتعدّلت صياغته أو اتكمّل اختياره أو اتستبعد، مع السبب — جاهز يتبعت لدكتور عمر.</p>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:6px">
+            <button class="btn" id="editReportBtn" type="button">عرض تقرير التعديلات</button>
+            <button class="btn gold" id="downloadEditReportBtn" type="button">تحميل تقرير التعديلات</button>
+          </div>
+          <div id="editReport" class="chapter-counts" hidden></div>
+        </div>
+      </section>
 
-  <!-- Trash (deleted files, restorable after reload) -->
-  <section class="card trash" aria-label="سلة المحذوفات">
-    <div class="files-head">
-      <h2>ملفات محذوفة / سلة المحذوفات</h2>
-      <button id="trashToggleBtn" type="button" class="secondary" aria-expanded="false">عرض سلة المحذوفات (فاضية)</button>
-    </div>
-    <p class="muted">الملفات المحذوفة بتتحفظ هنا (بأسئلتها واعتمادها) حتى بعد إعادة تحميل الصفحة، وتقدر تسترجع أي ملف بزر "استرجاع".</p>
-    <div id="trashList" class="files-list" hidden></div>
-  </section>
+      <!-- ===== Import ===== -->
+      <section class="view" id="view-import">
+        <div class="card">
+          <h3>استيراد أسئلة من PDF</h3>
+          <p class="hint">ارفع ملف PDF وسيقوم المتصفح باستخراج النص منه وتقسيمه لأسئلة (رقم السؤال + اختيارات a/b/c/d)، مع اقتراح شابتر لكل سؤال من الكلمات المفتاحية. الأسئلة المستوردة تدخل كمسودات غير معتمدة (محتاجة مراجعة) — ولا يتم اختراع إجابات: السؤال الذي لا توجد إجابة مصرّح بها في الملف يبقى بلا إجابة.</p>
+          <div class="add-file-row">
+            <label>اسم المصدر:
+              <input id="pdfSourceInput" type="text" placeholder="مثال: Anatomy MSK Atlas">
+            </label>
+            <label>ملف PDF:
+              <input id="pdfFileInput" type="file" accept=".pdf,application/pdf">
+            </label>
+          </div>
+          <p id="pdfStatus" class="muted"></p>
+          <div id="pdfPreview" class="chapter-counts" hidden></div>
+          <div class="add-file-row">
+            <button id="pdfImportBtn" type="button" class="btn primary" disabled>استيراد الأسئلة كمسودات</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="files-head">
+            <h3>الملفات اللي في السبيس</h3>
+            <button id="filesToggleBtn" type="button" class="btn small" aria-expanded="false">عرض الملفات</button>
+          </div>
+          <div id="filesList" class="files-list" hidden></div>
+        </div>
+        <div class="card">
+          <h3>أضف ملف</h3>
+          <div class="add-file-row">
+            <label>اسم المصدر:
+              <input id="newSourceInput" type="text" placeholder="مثال: Anatomy MSK Atlas" value="Anatomy MSK Atlas">
+            </label>
+            <label>ملف JSON بنفس شكل data.js:
+              <input id="jsonFileInput" type="file" accept=".json,application/json">
+            </label>
+            <button id="importJsonBtn" type="button" class="btn" disabled>استيراد ملف JSON</button>
+          </div>
+          <div class="add-file-row">
+            <label>ملف PDF أو Word:
+              <input id="docFileInput" type="file" accept=".pdf,.docx,.doc">
+            </label>
+            <button id="templateBtn" type="button" class="btn">تنزيل قالب JSON للاستيراد</button>
+          </div>
+          <p id="docNote" class="doc-note" hidden></p>
+          <hr>
+          <h3>نسخ احتياطي</h3>
+          <div class="add-file-row">
+            <button id="exportBtn" type="button" class="btn">تصدير نسخة JSON احتياطية</button>
+            <label>استيراد نسخة احتياطية:
+              <input id="backupFileInput" type="file" accept=".json,application/json">
+            </label>
+            <button id="resetBtn" type="button" class="btn danger-outline">إعادة تعيين للبيانات الأصلية</button>
+          </div>
+          <hr>
+          <h3>نسخ احتياطية تلقائية</h3>
+          <p class="muted">قبل أي عملية خطيرة (إعادة تعيين أو استيراد نسخة) وبشكل دوري مع كل حفظ، تُحفظ نسخة من البنك هنا في هذا المتصفح (آخر 5 نسخ). لو حصل مسح بالغلط، استرجع أقرب نسخة من هنا — الاسترجاع نفسه بيحفظ نسخة من الحالة الحالية أولاً.</p>
+          <div id="autoSnapList" class="files-list"></div>
+          <p class="muted">رابط الريبو على GitHub: <a id="repoLink" href="https://github.com/AhmedHussien123/msk-review" target="_blank" rel="noopener">github.com/AhmedHussien123/msk-review</a></p>
+        </div>
+      </section>
 
-  <!-- Word files -->
-  <section class="card word-section" aria-label="ملفات الوورد">
-    <h2>ملفات الوورد</h2>
-    <p class="muted">تُنشأ من الأسئلة الجاهزة للتصدير فقط — معتمدة وبدون مشاكل مفتوحة (ليست محتاجة مراجعة ولا متنازع عليها ولا قرار تكرار معلق ولا مستبعدة). ويُستبعد منها أي سؤال قرار الاحتفاظ له Remove، حتى لو معتمد. ملف أسئلة وملف إجابات لكل طرف (UL / LL) فيه أسئلة جاهزة، مرتبة حسب الشابتر، والترقيم يبدأ من 1 في كل شابتر (كبير أو صغير).</p>
-    <div class="word-buttons">
-      <button id="previewWordBtn" type="button">معاينة ملفات الوورد</button>
-      <button id="downloadWordBtn" type="button">تنزيل ملفات الوورد</button>
-    </div>
-    <p id="wordStatus" class="muted"></p>
-  </section>
+      <!-- ===== Trash ===== -->
+      <section class="view" id="view-trash">
+        <div class="card">
+          <h3>ملفات وأسئلة محذوفة / سلة المهملات</h3>
+          <p class="hint">الملفات والأسئلة المحذوفة بتتحفظ هنا (بأسئلتها واعتمادها) حتى بعد إعادة تحميل الصفحة، وتقدر تسترجع أي عنصر بزر «استرجاع». وسبب الحذف اللي اتكتب وقت الحذف بيظهر تحت كل عنصر.</p>
+          <div class="files-head">
+            <span></span>
+            <button id="trashToggleBtn" type="button" class="btn small" aria-expanded="false">عرض سلة المهملات (فاضية)</button>
+          </div>
+          <div id="trashList" class="files-list" hidden></div>
+        </div>
+      </section>
 
-  <!-- PDF import (site-side, mechanical only, no AI) -->
-  <section class="card pdf-import" aria-label="استيراد أسئلة من PDF">
-    <h2>استيراد أسئلة من PDF</h2>
-    <p class="muted">ارفع ملف PDF وسيقوم المتصفح باستخراج النص منه وتقسيمه لأسئلة (رقم السؤال + اختيارات a/b/c/d)، مع اقتراح شابتر لكل سؤال من الكلمات المفتاحية. الأسئلة المستوردة تدخل كمسودات غير معتمدة (محتاجة مراجعة) — ولا يتم اختراع إجابات: السؤال الذي لا توجد إجابة مصرّح بها في الملف يبقى بلا إجابة.</p>
-    <div class="add-file-row">
-      <label>اسم المصدر:
-        <input id="pdfSourceInput" type="text" placeholder="مثال: Anatomy MSK Atlas">
-      </label>
-      <label>ملف PDF:
-        <input id="pdfFileInput" type="file" accept=".pdf,application/pdf">
-      </label>
-    </div>
-    <p id="pdfStatus" class="muted"></p>
-    <div id="pdfPreview" class="chapter-counts" hidden></div>
-    <div class="add-file-row">
-      <button id="pdfImportBtn" type="button" disabled>استيراد الأسئلة كمسودات</button>
-    </div>
-  </section>
+      <!-- ===== Guide ===== -->
+      <section class="view" id="view-guide">
+        <div class="card">
+          <h3>ابدأ من هنا — الشغل بيمشي إزاي؟</h3>
+          <p class="hint">خمس خطوات من رفع الملف لحد ملف الـ Word النهائي.</p>
+          <div class="steps" style="grid-template-columns:1fr; gap:10px">
+            <div class="step" style="box-shadow:none"><div class="n">1</div><h4>ارفع الملف وحدّد مصدره</h4><p>من «استيراد PDF» — الأسئلة بتدخل مسودات، والموقع بيقترح الشابتر وبيعلّم النواقص.</p></div>
+            <div class="step" style="box-shadow:none"><div class="n">2</div><h4>راجع وحلّ المشاكل</h4><p>في «مراجعة الأسئلة»: أي سؤال عنده مشكلة مفتوحة (إجابة ناقصة، اختيار ناقص، مصدر غلط) اعتمادُه مقفول لحد ما تتحل.</p></div>
+            <div class="step" style="box-shadow:none"><div class="n">3</div><h4>اعتمد — وهيتنقل للتالي لوحده</h4><p>«جاهز للتصدير» حالة واحدة واضحة: معتمد + مفيش مشاكل مفتوحة. مفيش أرقام متناقضة.</p></div>
+            <div class="step" style="box-shadow:none"><div class="n">4</div><h4>احسم التكرار</h4><p>السؤالان اللي بيقولوا نفس المعلومة بيتلخّصوا في واحد: Keep للّي يفضل وRemove للّي يُستبعد.</p></div>
+            <div class="step" style="box-shadow:none"><div class="n">5</div><h4>صدّر وابعت التقرير</h4><p>الـ Word بيطلع من الجاهز بس، وتقرير التعديلات بيتحمّل جاهز لدكتور عمر.</p></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>يعني إيه؟ — المصطلحات ببساطة</h3>
+          <p class="hint">نفس كلمات الموقع الحالي، بس مشروحة مكانها.</p>
+          <div class="glossary">
+            <div><b>جاهز للتصدير</b> — معتمد ومفيش عليه أي مشكلة مفتوحة؛ ده اللي بيطلع في الـ Word.</div>
+            <div><b>محتاج مراجعة</b> — عنده مشكلة لازم تتحل قبل الاعتماد (إجابة أو اختيار ناقص، مصدر مش متأكد منه).</div>
+            <div><b>مرور ★</b> — سؤال صعب محفوظ مخصوص لجلسة «المرور» مع دكتور عمر.</div>
+            <div><b>Keep / Remove</b> — في التكرار: Keep = السؤال يفضل، Remove = يُستبعد من الـ Word ويتسجّل سببه.</div>
+            <div><b>مجموعة تكرار</b> — أسئلة بتسأل عن نفس المعلومة، بصياغة مختلفة أو زاوية مختلفة.</div>
+            <div><b>غير مصنّف</b> — لسه متحدّدش شابتره؛ بيظهر في «محتاجة قرار» لحد ما حد يصنّفه من التعديل.</div>
+          </div>
+        </div>
+        <div class="card" id="shortcutsCard">
+          <h3>اختصارات الكيبورد</h3>
+          <p class="hint">اختصارات أزرار شاشة المراجعة والشريط العلوي — بتظهر كمان على كل زرار نفسه. مش بتشتغل وانت بتكتب في البحث أو أي حقل، ومش بتتعارض مع اختصارات المتصفح (أي اختصار مع Ctrl أو Alt أو زر ويندوز/كوماند بيعدّي للمتصفح).</p>
+          <div class="shortcut-list">
+            <div><kbd>A</kbd><span class="desc"><b>اعتماد</b> — اعتماد السؤال الحالي (لو مفيش مشاكل مفتوحة)</span></div>
+            <div><kbd>S</kbd><span class="desc"><b>إظهار / إخفاء الإجابة</b> — إظهار الإجابة الصحيحة والشرح أو إخفاؤهما</span></div>
+            <div><kbd>E</kbd><span class="desc"><b>تعديل</b> — فتح نافذة تعديل السؤال الحالي</span></div>
+            <div><kbd>Del</kbd><span class="desc"><b>حذف</b> — نقل السؤال الحالي لسلة المهملات (بيطلب تأكيد وسبب الحذف، والسبب بيظهر في السلة)</span></div>
+            <div><kbd>←</kbd><kbd>N</kbd><span class="desc"><b>التالي</b> — الانتقال للسؤال اللي بعده في القائمة</span></div>
+            <div><kbd>→</kbd><kbd>P</kbd><span class="desc"><b>السابق</b> — الرجوع للسؤال اللي قبله في القائمة</span></div>
+            <div><kbd>M</kbd><span class="desc"><b>علامة مرور ★</b> — حطّ أو شيل علامة المرور عن السؤال الحالي</span></div>
+            <div><kbd>W</kbd><span class="desc"><b>تصدير Word</b> — فتح معاينة تصدير ملفي الأسئلة والإجابات</span></div>
+            <div><kbd>T</kbd><span class="desc"><b>الوضع الليلي / الفاتح</b> — تبديل مظهر الموقع</span></div>
+          </div>
+        </div>
+      </section>
 
-  <!-- Add file / backup -->
-  <section class="card add-file" aria-label="إضافة ملف ونسخ احتياطي">
-    <h2>أضف ملف</h2>
-    <div class="add-file-row">
-      <label>اسم المصدر:
-        <input id="newSourceInput" type="text" placeholder="مثال: Anatomy MSK Atlas" value="Anatomy MSK Atlas">
-      </label>
-      <label>ملف JSON بنفس شكل data.js:
-        <input id="jsonFileInput" type="file" accept=".json,application/json">
-      </label>
-      <button id="importJsonBtn" type="button" disabled>استيراد ملف JSON</button>
+      <!-- ===== Reviewer profile ===== -->
+      <section class="view" id="view-profile">
+        <div id="profileBody"></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<nav class="mobile-nav" id="mobileNav" aria-label="التنقل">
+  <button data-view="dashboard" class="active" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>المتابعة</button>
+  <button data-view="review" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>المراجعة</button>
+  <button data-view="duplicates" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>التكرار</button>
+  <button data-view="report" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>التقرير</button>
+  <button data-view="more" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>المزيد</button>
+</nav>
+<div class="overlay" id="moreSheet" hidden>
+  <div class="modal" style="max-width:100%">
+    <h3>المزيد</h3>
+    <p class="sub">أقسام تانية من الموقع</p>
+    <div style="display:flex; flex-direction:column; gap:8px">
+      <button class="btn" data-goto="import" type="button">استيراد PDF</button>
+      <button class="btn" data-goto="trash" type="button">سلة المهملات</button>
+      <button class="btn" data-goto="guide" type="button">ابدأ من هنا — شرح المصطلحات</button>
+      <button class="btn" data-goto="profile" type="button">بروفايلي</button>
+      <button class="btn" id="closeMore" type="button">إغلاق</button>
     </div>
-    <div class="add-file-row">
-      <label>ملف PDF أو Word:
-        <input id="docFileInput" type="file" accept=".pdf,.docx,.doc">
-      </label>
-      <button id="templateBtn" type="button" class="secondary">تنزيل قالب JSON للاستيراد</button>
-    </div>
-    <p id="docNote" class="doc-note" hidden></p>
-    <hr>
-    <h2>نسخ احتياطي</h2>
-    <div class="add-file-row">
-      <button id="exportBtn" type="button" class="secondary">تصدير نسخة JSON احتياطية</button>
-      <label>استيراد نسخة احتياطية:
-        <input id="backupFileInput" type="file" accept=".json,application/json">
-      </label>
-      <button id="resetBtn" type="button" class="danger-outline">إعادة تعيين للبيانات الأصلية</button>
-    </div>
-    <hr>
-    <h2>نسخ احتياطية تلقائية</h2>
-    <p class="muted">قبل أي عملية خطيرة (إعادة تعيين أو استيراد نسخة) وبشكل دوري مع كل حفظ، تُحفظ نسخة من البنك هنا في هذا المتصفح (آخر 5 نسخ). لو حصل مسح بالغلط، استرجع أقرب نسخة من هنا — الاسترجاع نفسه بيحفظ نسخة من الحالة الحالية أولاً.</p>
-    <div id="autoSnapList" class="files-list"></div>
-    <p class="muted">رابط الريبو على GitHub: <a id="repoLink" href="https://github.com/AhmedHussien123/msk-review" target="_blank" rel="noopener">github.com/AhmedHussien123/msk-review</a></p>
-  </section>
-</main>
+  </div>
+</div>
 
 <!-- Edit modal -->
-<div id="editModal" class="modal" hidden>
-  <div class="modal-box">
+<div id="editModal" class="overlay" hidden>
+  <div class="modal">
     <button type="button" class="modal-close" id="editCloseBtn" aria-label="إغلاق">×</button>
-    <h2>تعديل السؤال <span id="editQid"></span></h2>
+    <h3>تعديل السؤال <span id="editQid" class="mono" dir="ltr"></span></h3>
+    <p class="sub">أي تعديل هنا بيتسجّل في تقرير التعديلات لدكتور عمر.</p>
     <form id="editForm">
-      <label>السؤال:
+      <div class="field">
+        <label for="editStem">السؤال:</label>
         <textarea id="editStem" rows="3" required></textarea>
-      </label>
+      </div>
       <div class="options-grid" id="editOptions"></div>
       <p id="editError" class="error" hidden></p>
-      <label>الشابتر:
+      <div class="field">
+        <label for="editChapter">الشابتر:</label>
         <select id="editChapter"></select>
-      </label>
-      <label>الشابتر الصغير (Sub-topic):
+      </div>
+      <div class="field">
+        <label for="editSubtopic">الشابتر الصغير (Sub-topic):</label>
         <input id="editSubtopic" type="text" placeholder="مثال: Serratus &amp; Arm Ms">
-      </label>
-      <label>الإجابة الصحيحة:
+      </div>
+      <div class="field">
+        <label for="editCorrect">الإجابة الصحيحة:</label>
         <select id="editCorrect">
           <option value="A">a)</option><option value="B">b)</option><option value="C">c)</option>
           <option value="D">d)</option><option value="E">e)</option><option value="F">f)</option>
         </select>
-      </label>
-      <label>إجابة المصدر:
+      </div>
+      <div class="field">
+        <label for="editSourceAnswer">إجابة المصدر:</label>
         <select id="editSourceAnswer"></select>
-      </label>
-      <label>حالة إجابة المصدر:
+      </div>
+      <div class="field">
+        <label for="editSourceStatus">حالة إجابة المصدر:</label>
         <select id="editSourceStatus"></select>
-      </label>
-      <label>حالة المراجعة:
+      </div>
+      <div class="field">
+        <label for="editReview">حالة المراجعة:</label>
         <select id="editReview">
           <option value="New">New</option>
           <option value="Verified">Verified</option>
           <option value="Needs Review">Needs Review</option>
           <option value="Disputed">Disputed</option>
         </select>
-      </label>
-      <label>قرار الاحتفاظ (للمكرر):
+      </div>
+      <div class="field">
+        <label for="editKeep">قرار الاحتفاظ (للمكرر):</label>
         <select id="editKeep">
           <option value="Undecided">Undecided</option>
           <option value="Keep">Keep</option>
           <option value="Remove">Remove</option>
         </select>
-      </label>
-      <label>سبب الإجابة (Answer_Reason):
+      </div>
+      <div class="field">
+        <label for="editReason">سبب الإجابة (Answer_Reason):</label>
         <textarea id="editReason" rows="2"></textarea>
-      </label>
-      <label>ملاحظات:
+      </div>
+      <div class="field">
+        <label for="editNotes">ملاحظات:</label>
         <textarea id="editNotes" rows="2"></textarea>
-      </label>
-      <label>المسؤول (Owner):
+      </div>
+      <div class="field">
+        <label for="editOwner">المسؤول (Owner):</label>
         <input id="editOwner" type="text">
-      </label>
-      <label>علامة للمراجعة (Flag):
+      </div>
+      <div class="field">
+        <label for="editFlag">علامة للمراجعة (Flag):</label>
         <input id="editFlag" type="text">
-      </label>
-      <label><input type="checkbox" id="editHard"> سؤال صعب — للمرور</label>
+      </div>
+      <div class="field">
+        <label><input type="checkbox" id="editHard"> سؤال صعب — للمرور</label>
+      </div>
       <p class="track-head"><b>تتبّع التعديلات (لتقرير د. عمر)</b></p>
-      <label><input type="checkbox" id="editWordingEdited"> تم تعديل صياغة السؤال</label>
-      <label>سبب/ملاحظة تعديل الصياغة:
+      <div class="field">
+        <label><input type="checkbox" id="editWordingEdited"> تم تعديل صياغة السؤال</label>
+      </div>
+      <div class="field">
+        <label for="editWordingNote">سبب/ملاحظة تعديل الصياغة:</label>
         <input id="editWordingNote" type="text" placeholder="مثال: تصحيح إملائي في السؤال">
-      </label>
-      <label><input type="checkbox" id="editOptionCompleted"> تم إكمال اختيار ناقص</label>
-      <label>الاختيار المضاف:
+      </div>
+      <div class="field">
+        <label><input type="checkbox" id="editOptionCompleted"> تم إكمال اختيار ناقص</label>
+      </div>
+      <div class="field">
+        <label for="editCompletedOption">الاختيار المضاف:</label>
         <select id="editCompletedOption">
           <option value="">—</option>
           <option value="A">a)</option><option value="B">b)</option><option value="C">c)</option>
           <option value="D">d)</option><option value="E">e)</option><option value="F">f)</option>
         </select>
-      </label>
-      <label><input type="checkbox" id="editOldCurriculum"> استبعاد: منهج قديم</label>
-      <label>سبب الاستبعاد (منهج قديم):
+      </div>
+      <div class="field">
+        <label><input type="checkbox" id="editOldCurriculum"> استبعاد: منهج قديم</label>
+      </div>
+      <div class="field">
+        <label for="editOldCurrReason">سبب الاستبعاد (منهج قديم):</label>
         <input id="editOldCurrReason" type="text" placeholder="مثال: السؤال من المنهج القديم، غير موجود في الكتاب الحالي">
-      </label>
+      </div>
       <div class="modal-actions">
-        <button type="submit">حفظ</button>
-        <button type="button" id="editCancelBtn" class="secondary">إلغاء</button>
+        <button type="submit" class="btn primary">حفظ</button>
+        <button type="button" id="editCancelBtn" class="btn">إلغاء</button>
       </div>
     </form>
   </div>
 </div>
 
 <!-- Word preview modal -->
-<div id="wordModal" class="modal" hidden>
-  <div class="modal-box wide">
+<div id="wordModal" class="overlay" hidden>
+  <div class="modal">
     <button type="button" class="modal-close" id="wordCloseXBtn" aria-label="إغلاق">×</button>
-    <h2>معاينة ملفات الوورد</h2>
-    <p class="muted" id="wordPreviewMeta"></p>
+    <h3>معاينة ملفات الوورد</h3>
+    <p class="sub" id="wordPreviewMeta"></p>
     <div class="tabs">
-      <button id="tabQuestions" type="button" class="tab active">نسخة الأسئلة</button>
-      <button id="tabAnswers" type="button" class="tab">نسخة الإجابات</button>
+      <button id="tabQuestions" type="button" class="active">نسخة الأسئلة</button>
+      <button id="tabAnswers" type="button">نسخة الإجابات</button>
     </div>
     <div id="wordPreview" class="word-preview"></div>
     <div class="modal-actions">
-      <button type="button" id="wordDownloadFromPreview">تنزيل ملفات الوورد</button>
-      <button type="button" id="wordCloseBtn" class="secondary">إغلاق</button>
+      <button type="button" id="wordDownloadFromPreview" class="btn primary">تنزيل ملفات الوورد</button>
+      <button type="button" id="wordCloseBtn" class="btn">إغلاق</button>
     </div>
   </div>
 </div>
 
 <!-- Confirm modal -->
-<div id="confirmModal" class="modal" hidden>
-  <div class="modal-box small">
+<div id="confirmModal" class="overlay" hidden>
+  <div class="modal" style="max-width:420px">
     <button type="button" class="modal-close" id="confirmCloseBtn" aria-label="إغلاق">×</button>
-    <h2 id="confirmTitle">تأكيد</h2>
+    <h3 id="confirmTitle">تأكيد</h3>
     <p id="confirmText"></p>
     <input id="confirmWordInput" type="text" hidden autocomplete="off" placeholder="اكتب كلمة التأكيد هنا">
     <p id="confirmWordHint" class="muted" hidden></p>
     <div class="modal-actions">
-      <button type="button" id="confirmYesBtn" class="danger">أيوه، احذف</button>
-      <button type="button" id="confirmNoBtn" class="secondary">إلغاء</button>
+      <button type="button" id="confirmYesBtn" class="btn danger">أيوه، احذف</button>
+      <button type="button" id="confirmNoBtn" class="btn">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- Delete-question overlay (new in piece 1): confirmation + mandatory reason. -->
+<div id="delOverlay" class="overlay" hidden>
+  <div class="modal" style="max-width:480px">
+    <h3>حذف السؤال؟</h3>
+    <p class="sub" id="delSub"></p>
+    <div class="field">
+      <label for="delReason">سبب الحذف (بيظهر في سلة المهملات)</label>
+      <textarea id="delReason" rows="2" placeholder="مثال: سؤال مكرر من منهج قديم"></textarea>
+    </div>
+    <div class="modal-actions">
+      <button type="button" id="confirmDel" class="btn danger" disabled>حذف ونقل للسلة</button>
+      <button type="button" id="cancelDel" class="btn">إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== Reviewer login — pick your name + personal PIN ===== -->
+<div class="overlay" id="nameOverlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="nameTitle" style="max-width:480px">
+    <h3 id="nameTitle">اختار اسمك وادخل بالـ PIN بتاعك</h3>
+    <p class="sub">اختار اسمك من قايمة الفريق — أو اكتب اسمك تحت لو مش في القايمة — وبعدين ادخل الـ PIN الخاص بيك. كده محدش يقدر يشتغل باسم غيره، وكل حاجة هتعملها (اعتماد، تعديل، حذف، استرجاع) هتتسجّل باسمك في «سجل المراجعين».</p>
+    <div class="field"><label>أنت مين؟ — اختار من الفريق</label><div class="rev-picker" id="revPicker" role="group" aria-label="اختيار المراجع"></div></div>
+    <div class="field"><label for="nameInput">أو اكتب اسمك لو مش في القايمة</label><input id="nameInput" type="text" placeholder="اكتب اسمك هنا…" autocomplete="name" /></div>
+    <div class="field"><label for="pinInput">الـ PIN الخاص بيك (4 أرقام)</label><input id="pinInput" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="••••" dir="ltr" style="text-align:center; letter-spacing:6px; font-size:18px" /></div>
+    <div class="pin-err" id="pinErr" role="alert"></div>
+    <div style="margin-top:8px"><button type="button" class="link-btn" id="forgotPin">نسيت الـ PIN؟</button> <span style="font-size:12.5px; color:var(--ink2)">— هيتبعت طلب للأدمن، وهو هيعيّنلك PIN جديد ويبعتهولك.</span></div>
+    <div class="pin-hint" id="pinHint"></div>
+    <div class="modal-actions">
+      <button class="btn primary" id="nameGo" type="button" disabled>دخول وبدء المراجعة</button>
+      <button class="btn" id="nameCancel" type="button" hidden>إلغاء</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== Forgot PIN — طلب إعادة تعيين بيتبعت للأدمن، وهو يعيّن PIN جديد ويبعته للمراجع ===== -->
+<div class="overlay" id="forgotOverlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="forgotTitle" style="max-width:480px">
+    <h3 id="forgotTitle">نسيت الـ PIN؟</h3>
+    <div id="forgotForm">
+      <p class="sub">هيتبعت طلب إعادة تعيين للأدمن باسمك، والأدمن هيعيّنلك PIN جديد ويبعتهولك. أكّد اسمك وابعت الطلب — مش هتحتاج تدخل أي PIN هنا.</p>
+      <div class="field"><label>اسمك — اختار من الفريق</label><div class="rev-picker" id="forgotPicker" role="group" aria-label="اختيار المراجع"></div></div>
+      <div class="field"><label for="forgotNameInput">أو اكتب اسمك لو مش في القايمة</label><input id="forgotNameInput" type="text" placeholder="اكتب اسمك هنا…" autocomplete="name" /></div>
+      <div class="pin-err" id="forgotErr" role="alert"></div>
+      <div class="modal-actions">
+        <button class="btn primary" id="forgotGo" type="button" disabled>إرسال طلب إعادة التعيين للأدمن</button>
+        <button class="btn" id="forgotCancel" type="button">إلغاء</button>
+      </div>
+    </div>
+    <div id="forgotDone" hidden>
+      <div style="background:var(--green-bg); color:var(--green); border-radius:11px; padding:14px; font-weight:700; margin-bottom:12px">تم إرسال طلب إعادة تعيين الـ PIN للأدمن — هيبعتولك الـ PIN الجديد</div>
+      <p class="sub" id="forgotDoneDetail"></p>
+      <div class="modal-actions">
+        <button class="btn primary" id="forgotDoneBtn" type="button">تمام</button>
+      </div>
     </div>
   </div>
 </div>
