@@ -441,7 +441,7 @@
         $('pinInput').focus();
       });
     });
-    $('pinHint').innerHTML = 'كل مراجع بيحدّد الـ PIN بتاعه أول مرة يدخل بيه، وبيبقى ملزم بيه بعد كده.';
+    $('pinHint').innerHTML = 'كل مراجع بيحدّد الـ PIN بتاعه أول مرة يدخل بيه، وبيبقى ملزم بيه بعد كده. الـ PIN حماية خفيفة بين أفراد التيم مش أمان كامل — ادخل من جهازك الخاص بس، ومتشاركش الـ PIN بتاعك مع حد.';
   }
   function hidePinErr() { var e = $('pinErr'); e.textContent = ''; e.classList.remove('show'); }
   function showPinErr(msg) { var e = $('pinErr'); e.textContent = msg; e.classList.add('show'); }
@@ -679,6 +679,18 @@
     }
     return { where: 'gone', q: null };
   }
+  /* Log out: drop the in-memory reviewer AND the remembered session, so
+   * a refresh does not log the same reviewer back in. The shared
+   * reviewers log and PIN bindings are untouched; the last reviewer name
+   * stays pre-filled in the gate for convenience. */
+  function logout() {
+    reviewer = '';
+    clearSession();
+    renderMe();
+    showView('dashboard');
+    openNameGate();
+    toast('سجّلت خروجك — ادخل تاني بالـ PIN لما ترجع.');
+  }
   function renderProfile() {
     var box = $('profileBody');
     if (!box) return;
@@ -780,6 +792,7 @@
         '<p class="hint" style="margin:2px 0 0">مراجع مسجّل · ' + mine.length + ' نشاط في الجلسة دي · لمس ' + touchedCount + ' سؤال</p></div>' +
         '<button class="btn" id="profChange" type="button">تغيير الاسم / الـ PIN</button>' +
         '<button class="btn" id="profReset" type="button">نسيت الـ PIN؟</button>' +
+        '<button class="btn" id="profLogout" type="button">تسجيل الخروج</button>' +
       '</div>' +
       '<p class="hint" style="margin:10px 0 0">لو عايز تغيّر الـ PIN بتاعك نفسه، دوس «نسيت الـ PIN؟» وابعت طلب للأدمن — مفيش تغيير ذاتي للـ PIN من هنا.</p>' +
       '<div class="rev-summary" style="margin-top:14px">' + ACT_TYPES.map(function (t) { return '<span class="chip ' + t.chip + '">' + t.label + ': ' + counts[t.key] + '</span>'; }).join('') + '</div>' +
@@ -795,6 +808,7 @@
         }).join('') : '<div class="empty">لسه مفيش نشاط متسجّل باسمك</div>') + '</div>' +
       '</div></div>';
     $('profChange').addEventListener('click', openNameGate);
+    $('profLogout').addEventListener('click', logout);
     /* Wire the admin section (only in the DOM when the viewer is the admin). */
     var adminGo = $('adminResetGo');
     if (adminGo) {
