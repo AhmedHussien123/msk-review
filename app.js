@@ -88,8 +88,66 @@
    * .doc fallback, .docx export) so the format can never drift. */
   function optLabel(letter) { return String(letter).toLowerCase() + ')'; }
   function isDupUndecided(q) {
-    return !!q.duplicateGroup && q.keepDecision !== 'Keep' && q.keepDecision !== 'Remove';
+    return isActiveDup(q) && q.keepDecision !== 'Keep' && q.keepDecision !== 'Remove';
   }
+  /* Duplicate types — exactly 3, chosen per group (no 'same answer' type).
+   * The seed stores English labels ("Same fact, different angle",
+   * "Same-fact"); they normalize to the 'angle' key, so DG-BICEPS-ORIGIN
+   * defaults to "نفس الفكرة بزاوية مختلفة". */
+  var DUP_TYPES = { stem: 'نفس نص السؤال', options: 'نفس الاختيارات', angle: 'نفس الفكرة بزاوية مختلفة' };
+  function dupTypeKey(v) {
+    v = v || '';
+    if (v === DUP_TYPES.stem || v === 'stem' || /نص السؤال/.test(v)) return 'stem';
+    if (v === DUP_TYPES.options || v === 'options' || /الاختيارات/.test(v)) return 'options';
+    return 'angle'; // covers 'Same fact, different angle', 'Same-fact', '', unknown
+  }
+  function dupTypeLabel(q) { return DUP_TYPES[dupTypeKey(q.duplicateType)]; }
+  /* A question belongs to a live duplicate group only while the group is
+   * not dissolved ("دول مش تكرار" sets q.dupDissolved on every member). */
+  function isActiveDup(q) { return !!q.duplicateGroup && !q.dupDissolved; }
+  /* Groups of questions sharing a duplicateGroup id. includeDissolved
+   * keeps dissolved groups in the list (the report needs them); the
+   * default (false) is only groups that still exist as groups. */
+  function groupByDup(includeDissolved) {
+    var map = {}, order = [];
+    state.questions.forEach(function (q) {
+      if (!q.duplicateGroup) return;
+      if (!includeDissolved && q.dupDissolved) return;
+      if (!map[q.duplicateGroup]) { map[q.duplicateGroup] = { gid: q.duplicateGroup, members: [], dissolved: false }; order.push(map[q.duplicateGroup]); }
+      map[q.duplicateGroup].members.push(q);
+      if (q.dupDissolved) map[q.duplicateGroup].dissolved = true;
+    });
+    return order;
+  }
+  /* A group still needs a decision while any member is undecided. */
+  function dupGroupNeedsDecision(g) {
+    return g.members.some(function (m) { return isDupUndecided(m); });
+  }
+  /* Report rows for duplicate decisions — DERIVED, not stored. A group
+   * counts as decided only when exactly one member is Keep and every
+   * other member is Remove (partial states from the review panel are
+   * not decisions yet); a dissolved group always counts. */
+  function dupDecisionRows() {
+    var rows = [];
+    groupByDup(true).forEach(function (g) {
+      var type = dupTypeLabel(g.members[0]);
+      var qids = g.members.map(function (m) { return m.qid; });
+      if (g.dissolved) {
+        rows.push({ gid: g.gid, questions: qids, decision: 'دول مش تكرار — اتفكّت المجموعة، والسؤالان بقوا مستقلين', type: type });
+        return;
+      }
+      var kept = g.members.filter(function (m) { return m.keepDecision === 'Keep'; });
+      var removed = g.members.filter(function (m) { return m.keepDecision === 'Remove'; });
+      if (g.members.length >= 2 && kept.length === 1 && removed.length === g.members.length - 1) {
+        rows.push({ gid: g.gid, questions: qids, decision: 'Keep ' + kept[0].qid + ' · Remove ' + removed.map(function (m) { return m.qid; }).join('، ') + ' (يُستبعد)', type: type });
+      }
+    });
+    return rows;
+  }
+  /* Pending Keep selection per group (gid → qid): session-only, not a
+   * decision until the reviewer confirms it. */
+  var pendingDupKeep = {};
+  var dupHighlightGid = null;
   function hasOpenIssue(q) {
     // A question is "done" only if it is approved AND has no open issue:
     // not Needs Review, not Disputed, no undecided duplicate decision,
@@ -459,7 +517,7 @@
         case 'needsReview': return q.reviewStatus === 'Needs Review';
         case 'ready': return isReady(q);
         case 'pending': return !q.approved;
-        case 'duplicates': return !!q.duplicateGroup;
+        case 'duplicates': return isActiveDup(q);
         case 'heldOut': return !!q.heldOut;
         case 'approved': return !!q.approved;
         case 'flagged': return !!(q.flagForClaude && q.flagForClaude.trim());
@@ -472,8 +530,12 @@
   }
   function counts() {
     var qs = state.questions;
-    var dupGroups = {};
-    qs.forEach(function (q) { if (q.duplicateGroup) dupGroups[q.duplicateGroup] = true; });
+    // "مجموعات مكررة" counts only groups that still need a decision
+    // (not dissolved, at least one member undecided) — decided and
+    // dissolved groups leave the badge/tile, like the dashboard queue.
+    var pendingGroups = groupByDup(false).filter(dupGroupNeedsDecision);
+    var pendingRows = 0;
+    pendingGroups.forEach(function (g) { pendingRows += g.members.length; });
     return {
       total: qs.length,
       approved: qs.filter(function (q) { return q.approved; }).length,
@@ -482,8 +544,8 @@
       needsDecision: qs.filter(needsDecision).length,
       needsReview: qs.filter(function (q) { return q.reviewStatus === 'Needs Review'; }).length,
       disputed: qs.filter(function (q) { return q.reviewStatus === 'Disputed'; }).length,
-      dupGroups: Object.keys(dupGroups).length,
-      dupRows: qs.filter(function (q) { return !!q.duplicateGroup; }).length,
+      dupGroups: pendingGroups.length,
+      dupRows: pendingRows,
       unclassified: qs.filter(isUnclassified).length,
       heldOut: qs.filter(function (q) { return !!q.heldOut; }).length,
       hardForReview: qs.filter(function (q) { return !!q.hardForReview; }).length
@@ -707,8 +769,6 @@
         ? '<p class="excluded-note">لسه فيه ' + (c.total - c.ready) + ' سؤال مش جاهز — ملفات الوورد هتطلع من الجاهز بس (' + c.ready + ' سؤال).</p>'
         : '<p class="open-issues done">كل الأسئلة جاهزة للتصدير ✓</p>';
     }
-    var dp = $('dupPlaceholder');
-    if (dp) dp.textContent = c.dupGroups ? ('فيه ' + c.dupGroups + ' مجموعة تكرار لسه متقررتش — افتح أي سؤال منها من شاشة المراجعة.') : 'مفيش مجموعات تكرار معلّقة حاليًا.';
   }
   function questionShort(qid) {
     var q = state.questions.find(function (x) { return x.qid === qid; });
@@ -754,6 +814,7 @@
     window.scrollTo(0, 0);
     if (view === 'review') renderCard();
     if (view === 'dashboard') renderDashboard();
+    if (view === 'duplicates') renderDupView();
   }
   function jumpToQid(qid) {
     currentFilter = 'all'; currentChapter = 'all'; currentFile = null; currentSource = 'all'; hardOnly = false; searchTerm = '';
@@ -921,13 +982,13 @@
         issuesHtml = '<div class="issues"><h4>مشاكل مفتوحة — الاعتماد مقفول لحد ما تتحل</h4>' +
           blockers.map(function (b) { return '<div class="issue-row"><span>⚠ ' + esc(b) + '</span></div>'; }).join('') +
           '<div class="issue-row"><button type="button" class="btn small" id="fixFromEdit">حلّ من التعديل</button>' +
-          (q.duplicateGroup ? ' <button type="button" class="btn small" id="fixFromDup">عرض مجموعة التكرار</button>' : '') + '</div></div>';
+          (isActiveDup(q) ? ' <button type="button" class="btn small" id="fixFromDup">عرض مجموعة التكرار</button>' : '') + '</div></div>';
       }
       body =
         '<div class="qcard-head">' + chips +
           '<span class="chip blue wrap">' + esc(displayChapter(q)) + (q.subtopic ? ' — ' + esc(q.subtopic) : '') + '</span>' +
           '<span class="chip plain">' + esc(q.source || '—') + '</span>' +
-          (q.duplicateGroup ? '<span class="chip blue">مجموعة تكرار: ' + esc(q.duplicateGroup) + '</span>' : '') +
+          (isActiveDup(q) ? '<span class="chip blue">مجموعة تكرار: ' + esc(q.duplicateGroup) + ' — ' + esc(dupTypeLabel(q)) + '</span>' : '') +
           '<span class="spacer"></span>' +
           '<span class="mono" id="qidLabel" dir="ltr">' + esc(q.qid) + '</span>' +
           '<button type="button" class="star-btn' + (q.hardForReview ? ' on' : '') + '" id="mururBtn" title="مرور (M)" aria-label="علامة مرور">' + (q.hardForReview ? '★' : '☆') + '</button>' +
@@ -948,7 +1009,7 @@
         '<button type="button" id="editBtn" class="btn"' + dis + '>تعديل <kbd>E</kbd></button>' +
         '<button type="button" id="delBtn" class="btn danger"' + dis + '>حذف <kbd>Del</kbd></button>' +
         '<button type="button" id="detailsBtn" class="btn"' + dis + '>' + (detailsOpen ? 'إخفاء التفاصيل' : 'عرض التفاصيل وسبب الإجابة') + '</button>' +
-        '<button type="button" id="dupBtn" class="btn"' + ((!q || !q.duplicateGroup) ? ' hidden' : '') + '>' + (dupOpen ? 'إخفاء مجموعة التكرار' : 'عرض مجموعة التكرار') + '</button>' +
+        '<button type="button" id="dupBtn" class="btn"' + ((!q || !isActiveDup(q)) ? ' hidden' : '') + '>' + (dupOpen ? 'إخفاء مجموعة التكرار' : 'عرض مجموعة التكرار') + '</button>' +
         '<span class="spacer"></span>' +
         '<span class="kbd-hint"><span id="positionLabel">' + (q ? 'سؤال ' + (currentIndex + 1) + ' من ' + list.length : '') + '</span> · <kbd>A</kbd> اعتماد · <kbd>S</kbd> إجابة · <kbd>E</kbd> تعديل · <kbd>Del</kbd> حذف</span>' +
         '<button type="button" id="prevBtn" class="btn"' + dis + '>→ السابق</button>' +
@@ -971,7 +1032,7 @@
       ['إجابة المصدر', q.sourceAnswer || '—'],
       ['حالة إجابة المصدر', q.sourceAnswerStatus || 'Missing'],
       ['ملاحظات', q.notes], ['ملاحظة التكرار (Variant Note)', q.variantNote],
-      ['نوع التكرار', q.duplicateType], ['ملاحظة قرار الاحتفاظ', q.decisionNote],
+      ['نوع التكرار', q.duplicateGroup ? dupTypeLabel(q) : ''], ['ملاحظة قرار الاحتفاظ', q.decisionNote],
       ['ملاحظة الاختيارات', q.optionsNote], ['المسؤول (Owner)', q.owner],
       ['علامة للمراجعة (Flag)', q.flagForClaude],
       ['سؤال صعب (مرور)', q.hardForReview ? 'نعم' : ''],
@@ -987,11 +1048,11 @@
 
   function renderDup(q) {
     var panel = $('dupPanel');
-    if (!dupOpen || !q.duplicateGroup) { panel.hidden = true; return; }
+    if (!dupOpen || !isActiveDup(q)) { panel.hidden = true; return; }
     panel.hidden = false;
-    var members = state.questions.filter(function (x) { return x.duplicateGroup === q.duplicateGroup; });
+    var members = state.questions.filter(function (x) { return x.duplicateGroup === q.duplicateGroup && isActiveDup(x); });
     panel.innerHTML = '<h3>مجموعة التكرار: ' + esc(q.duplicateGroup) + '</h3>' +
-      '<p class="muted">نوع التكرار: ' + esc(q.duplicateType || '—') + '</p>' +
+      '<p class="muted">نوع التكرار: ' + esc(dupTypeLabel(q)) + '</p>' +
       '<p class="muted">قرار Remove يستبعد السؤال من ملفات الوورد حتى لو معتمد — وبيظهر في المعاينة كسؤال مستبعد.</p>' +
       '<div class="dup-grid">' + members.map(function (m) {
         var opts = optionsOf(m).map(function (o) {
@@ -1024,6 +1085,132 @@
     q.keepDecision = val;
     saveState(); renderAll();
     toast(qid + ': قرار الاحتفاظ = ' + val + (val === 'Remove' ? ' — هيستبعد من ملفات الوورد' : ''));
+  }
+
+  /* ---------- duplicates view (piece 2) ---------- */
+  function setDupType(gid, key) {
+    var g = groupByDup(false).filter(function (x) { return x.gid === gid; })[0];
+    if (!g || !DUP_TYPES[key]) return;
+    pushUndo();
+    g.members.forEach(function (m) { m.duplicateType = DUP_TYPES[key]; });
+    saveState(); renderAll();
+    toast('اتحدّد نوع تكرار ' + gid + ': ' + DUP_TYPES[key]);
+  }
+  function confirmDupDecision(gid) {
+    var keepQid = pendingDupKeep[gid];
+    var g = groupByDup(false).filter(function (x) { return x.gid === gid; })[0];
+    if (!keepQid || !g) return;
+    pushUndo();
+    g.members.forEach(function (m) { m.keepDecision = (m.qid === keepQid ? 'Keep' : 'Remove'); });
+    delete pendingDupKeep[gid];
+    saveState(); renderAll();
+    var removed = g.members.filter(function (m) { return m.qid !== keepQid; }).map(function (m) { return m.qid; }).join('، ');
+    toast('اتحسمت المجموعة: ' + keepQid + ' فضل، و' + removed + ' اتستبعد واتسجّل في التقرير');
+  }
+  function dissolveDupGroup(gid) {
+    var g = groupByDup(true).filter(function (x) { return x.gid === gid; })[0];
+    if (!g) return;
+    pushUndo();
+    g.members.forEach(function (m) { m.dupDissolved = true; m.keepDecision = 'Undecided'; });
+    delete pendingDupKeep[gid];
+    saveState(); renderAll();
+    toast('اتفكّت مجموعة ' + gid + ' — ' + g.members.map(function (m) { return m.qid; }).join(' و') + ' بقوا سؤالين مستقلين');
+  }
+  function renderDupView() {
+    var box = $('dupList');
+    if (!box) return;
+    // Drop pending selections whose group no longer needs a decision
+    // (remote sync may have changed the bank mid-selection).
+    var groups = groupByDup(false).filter(dupGroupNeedsDecision);
+    var gids = {};
+    groups.forEach(function (g) { gids[g.gid] = true; });
+    Object.keys(pendingDupKeep).forEach(function (gid) { if (!gids[gid]) delete pendingDupKeep[gid]; });
+    if (!groups.length) {
+      box.innerHTML = '<p class="empty">مفيش مجموعات تكرار مستنية قرار — كل المجموعات اتحسمت أو اتفكّت (مش تكرار).</p>';
+      return;
+    }
+    groups.sort(function (a, b) { return a.gid < b.gid ? -1 : a.gid > b.gid ? 1 : 0; });
+    box.innerHTML = groups.map(function (g) {
+      var typeKey = dupTypeKey(g.members[0].duplicateType);
+      var keepQid = pendingDupKeep[g.gid] || null;
+      var note = g.members[0].variantNote || '';
+      var cards = g.members.map(function (m) {
+        var opts = optionsOf(m).map(function (o) {
+          return '<div class="wp-opt' + (o.letter === m.correctOption ? ' correct' : '') + '">' +
+            optLabel(o.letter) + ' ' + esc(o.text) + (o.letter === m.correctOption ? ' ✓' : '') + '</div>';
+        }).join('');
+        var isKept = keepQid === m.qid;
+        return '<div class="dup-card' + (keepQid && !isKept ? ' removed' : '') + '">' +
+          '<button type="button" class="qid-jump" data-jump-qid="' + esc(m.qid) + '" dir="ltr">' + esc(m.qid) + '</button> ' + statusBadge(m) +
+          '<p dir="ltr" class="q">' + esc(m.question) + '</p>' + opts +
+          '<p class="muted">المصدر: ' + esc(m.source || '—') + '</p>' +
+          '<p>قرار الاحتفاظ: <b>' + esc(m.keepDecision || 'Undecided') + '</b></p>' +
+          '<button type="button" class="btn small' + (isKept ? ' primary' : '') + '" data-keep="' + esc(m.qid) + '" data-gid="' + esc(g.gid) + '">احتفاظ (Keep)</button> ' +
+          '<button type="button" class="btn small" data-remove="' + esc(m.qid) + '" data-gid="' + esc(g.gid) + '">استبعاد (Remove)</button></div>';
+      }).join('');
+      var removedQids = g.members.filter(function (m) { return m.qid !== keepQid; }).map(function (m) { return m.qid; }).join('، ');
+      var summary = keepQid
+        ? '<span class="chip green dup-summary">القرار: ' + esc(keepQid) + ' يفضل، و' + esc(removedQids) + ' يُستبعد</span>'
+        : '<span class="chip amber dup-summary">لسه مخترتش — القرار مطلوب قبل التصدير الكامل</span>';
+      return '<div class="dup-group" id="dup-group-' + esc(g.gid) + '">' +
+        '<h4>مجموعة التكرار: <span class="mono" dir="ltr">' + esc(g.gid) + '</span></h4>' +
+        (note ? '<p class="dup-note">' + esc(note) + '</p>' : '') +
+        '<div class="dup-type-box"><div class="muted" style="margin-bottom:6px">إيه اللي متكرر بالظبط؟ — اختار نوع التكرار:</div>' +
+          Object.keys(DUP_TYPES).map(function (k) {
+            return '<button type="button" class="btn small' + (k === typeKey ? ' primary' : '') + '" data-dtype="' + k + '" data-gid="' + esc(g.gid) + '">' + DUP_TYPES[k] + '</button>';
+          }).join(' ') +
+        '</div>' +
+        '<div class="dup-grid">' + cards + '</div>' +
+        '<div class="dup-actions">' + summary +
+          '<button type="button" class="btn primary" data-confirm-gid="' + esc(g.gid) + '"' + (keepQid ? '' : ' disabled') + '>تأكيد القرار</button> ' +
+          '<button type="button" class="btn" data-notdup-gid="' + esc(g.gid) + '" title="السؤالان دول مش تكرار — بيسألوا عن معلومتين مختلفتين، فكّ المجموعة وخلي كل سؤال مستقل">دول مش تكرار</button>' +
+        '</div></div>';
+    }).join('');
+    box.querySelectorAll('[data-dtype]').forEach(function (b) {
+      b.addEventListener('click', function () { setDupType(b.getAttribute('data-gid'), b.getAttribute('data-dtype')); });
+    });
+    box.querySelectorAll('[data-keep]').forEach(function (b) {
+      b.addEventListener('click', function () { pendingDupKeep[b.getAttribute('data-gid')] = b.getAttribute('data-keep'); renderDupView(); });
+    });
+    box.querySelectorAll('[data-remove]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        // Remove on one member = keep the other one(s): in a 2-member
+        // group that fully determines the pending decision.
+        var gid = b.getAttribute('data-gid');
+        var g = groupByDup(false).filter(function (x) { return x.gid === gid; })[0];
+        if (!g) return;
+        var others = g.members.filter(function (m) { return m.qid !== b.getAttribute('data-remove'); });
+        if (others.length === 1) pendingDupKeep[gid] = others[0].qid;
+        renderDupView();
+      });
+    });
+    box.querySelectorAll('[data-confirm-gid]').forEach(function (b) {
+      b.addEventListener('click', function () { confirmDupDecision(b.getAttribute('data-confirm-gid')); });
+    });
+    box.querySelectorAll('[data-notdup-gid]').forEach(function (b) {
+      b.addEventListener('click', function () { dissolveDupGroup(b.getAttribute('data-notdup-gid')); });
+    });
+    box.querySelectorAll('[data-jump-qid]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var qid = b.getAttribute('data-jump-qid');
+        currentFilter = 'all'; currentChapter = 'all'; currentFile = null; currentSource = 'all'; hardOnly = false; searchTerm = qid;
+        showAnswer = false; detailsOpen = false; dupOpen = false;
+        var list = filteredQuestions();
+        var idx = -1;
+        list.forEach(function (q, i) { if (q.qid === qid) idx = i; });
+        currentIndex = idx >= 0 ? idx : 0;
+        showView('review');
+        renderAll();
+      });
+    });
+    if (dupHighlightGid) {
+      var el = document.getElementById('dup-group-' + dupHighlightGid);
+      if (el) {
+        el.style.outline = '2px solid var(--accent)';
+        try { el.scrollIntoView(); } catch (e) { /* jsdom: no-op */ }
+      }
+      dupHighlightGid = null;
+    }
   }
 
   function renderFiles() {
@@ -1118,7 +1305,8 @@
     return [
       { title: 'صياغة معدّلة', items: items(state.questions.filter(function (q) { return q.wordingEdited; }), function (q) { return q.wordingEditNote; }) },
       { title: 'اختيار مكمَّل', items: items(state.questions.filter(function (q) { return q.optionCompleted; }), function (q) { return 'الاختيار المضاف: ' + (q.completedOption ? optLabel(q.completedOption) : '—'); }) },
-      { title: 'مستبعدة (منهج قديم)', items: items(state.questions.filter(function (q) { return q.oldCurriculum; }), function (q) { return q.oldCurriculumReason; }) }
+      { title: 'مستبعدة (منهج قديم)', items: items(state.questions.filter(function (q) { return q.oldCurriculum; }), function (q) { return q.oldCurriculumReason; }) },
+      { title: 'قرارات مجموعات التكرار', items: dupDecisionRows().map(function (r) { return { qid: r.gid, note: r.decision + ' — نوع التكرار: ' + r.type }; }), rows: dupDecisionRows() }
     ];
   }
   function renderEditReport() {
@@ -1133,6 +1321,15 @@
     box.innerHTML =
       '<h3>تقرير التعديلات (لتقرير د. عمر النهائي)</h3>' +
       editReportSections().map(function (s) {
+        if (s.rows) {
+          var body = !s.rows.length
+            ? '<p class="muted">مفيش قرارات تكرار لسه — أي مجموعة هتتحسم (Keep/Remove) أو تتفكّ («دول مش تكرار») هتظهر هنا بنوع تكرارها.</p>'
+            : '<table><thead><tr><th>المجموعة</th><th>الأسئلة</th><th>القرار</th><th>نوع التكرار</th></tr></thead><tbody>' +
+              s.rows.map(function (r) {
+                return '<tr><td class="mono" dir="ltr">' + esc(r.gid) + '</td><td class="mono" dir="ltr">' + esc(r.questions.join('، ')) + '</td><td>' + esc(r.decision) + '</td><td>' + esc(r.type) + '</td></tr>';
+              }).join('') + '</tbody></table>';
+          return '<p><b>' + esc(s.title) + ':</b> ' + s.items.length + '</p>' + body;
+        }
         return '<p><b>' + esc(s.title) + ':</b> ' + s.items.length + '</p>' + list(s.items);
       }).join('');
   }
@@ -1149,7 +1346,10 @@
     html += '<h1>تقرير التعديلات — بنك أسئلة MSK</h1><p>التاريخ: ' + esc(dateText) + '</p>';
     sections.forEach(function (s) {
       html += '<h2>' + esc(s.title) + ': ' + s.items.length + '</h2>';
-      if (!s.items.length) html += '<p>لا يوجد.</p>';
+      if (s.rows) {
+        if (!s.rows.length) html += '<p>لا يوجد.</p>';
+        else html += '<ul>' + s.rows.map(function (r) { return '<li><b>' + esc(r.gid) + '</b> — الأسئلة: ' + esc(r.questions.join(', ')) + ' — القرار: ' + esc(r.decision) + ' — نوع التكرار: ' + esc(r.type) + '</li>'; }).join('') + '</ul>';
+      } else if (!s.items.length) html += '<p>لا يوجد.</p>';
       else html += '<ul>' + s.items.map(function (it) { return '<li><b>' + esc(it.qid) + '</b> — ' + esc(it.note) + '</li>'; }).join('') + '</ul>';
     });
     html += '</body></html>';
@@ -1166,10 +1366,17 @@
       children.push(new lib.Paragraph({ text: 'التاريخ: ' + dateText }));
       sections.forEach(function (s) {
         children.push(new lib.Paragraph({ text: s.title + ': ' + s.items.length, heading: lib.HeadingLevel.HEADING_2 }));
-        if (!s.items.length) children.push(new lib.Paragraph({ text: 'لا يوجد.' }));
-        s.items.forEach(function (it) {
-          children.push(new lib.Paragraph({ text: it.qid + ' — ' + it.note }));
-        });
+        if (s.rows) {
+          if (!s.rows.length) children.push(new lib.Paragraph({ text: 'لا يوجد.' }));
+          s.rows.forEach(function (r) {
+            children.push(new lib.Paragraph({ text: r.gid + ' — الأسئلة: ' + r.questions.join(', ') + ' — القرار: ' + r.decision + ' — نوع التكرار: ' + r.type }));
+          });
+        } else {
+          if (!s.items.length) children.push(new lib.Paragraph({ text: 'لا يوجد.' }));
+          s.items.forEach(function (it) {
+            children.push(new lib.Paragraph({ text: it.qid + ' — ' + it.note }));
+          });
+        }
       });
       var doc = new lib.Document({ sections: [{ children: children }] });
       lib.Packer.toBlob(doc).then(function (blob) { downloadBlob(blob, 'MSK_Edit_Report.docx'); });
@@ -1182,7 +1389,7 @@
   $('downloadEditReportBtn').addEventListener('click', downloadEditReport);
 
   function renderAll() {
-    renderCounts(); renderChapterCounts(); renderEditReport(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderAutoSnaps(); renderFileBanner(); renderDashboard(); syncFilterControls();
+    renderCounts(); renderChapterCounts(); renderEditReport(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderAutoSnaps(); renderFileBanner(); renderDashboard(); renderDupView(); syncFilterControls();
   }
 
   /* ---------- confirm modal ---------- */
@@ -1309,7 +1516,7 @@
       case 'prevBtn': goTo(currentIndex - 1); break;
       case 'nextBtn': goTo(currentIndex + 1); break;
       case 'fixFromEdit': openEdit(); break;
-      case 'fixFromDup': toggleDup(); break;
+      case 'fixFromDup': { var cq = filteredQuestions()[currentIndex]; if (cq && isActiveDup(cq)) { dupHighlightGid = cq.duplicateGroup; showView('duplicates'); renderAll(); } break; }
     }
   });
   $('firstUnapprovedBtn').addEventListener('click', function () {
@@ -1409,7 +1616,6 @@
   });
   $('hardToggle').addEventListener('click', function () { hardOnly = !hardOnly; currentIndex = 0; renderAll(); });
   $('exportTopBtn').addEventListener('click', openWordPreview);
-  $('dupGoReview').addEventListener('click', function () { currentFilter = 'duplicates'; currentIndex = 0; showView('review'); renderAll(); });
   $('delReason').addEventListener('input', function () { $('confirmDel').disabled = this.value.trim() === ''; });
   $('cancelDel').addEventListener('click', function () { $('delOverlay').hidden = true; delTarget = null; });
   $('confirmDel').addEventListener('click', confirmDeleteCurrent);
@@ -1962,6 +2168,7 @@
     q.topic = q.topic || '';
     q.duplicateGroup = q.duplicateGroup || '';
     q.duplicateType = q.duplicateType || '';
+    q.dupDissolved = !!q.dupDissolved;
     q.variantNote = q.variantNote || '';
     q.keepDecision = q.keepDecision || 'Undecided';
     q.decisionNote = q.decisionNote || '';
@@ -2039,7 +2246,7 @@
       chapter: 'Muscles', subtopic: 'Serratus & Arm Ms', correctOption: 'A',
       reviewStatus: 'New', sourceAnswer: '', sourceAnswerStatus: 'Missing',
       answerReason: '', notes: '', topic: '', duplicateGroup: '', duplicateType: '',
-      variantNote: '', keepDecision: 'Undecided', heldOut: false, limb: 'UL'
+      variantNote: '', keepDecision: 'Undecided', dupDissolved: false, heldOut: false, limb: 'UL'
     }];
     downloadBlob(new Blob([JSON.stringify(template, null, 2)], { type: 'application/json' }), 'msk-import-template.json');
     toast('تم تنزيل قالب JSON للاستيراد');

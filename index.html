@@ -179,13 +179,12 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
         </select>
       </section>
 
-      <!-- ===== Duplicates (placeholder — the real view lands in piece 2) ===== -->
+      <!-- ===== Duplicates ===== -->
       <section class="view" id="view-duplicates">
         <div class="card">
           <h3>مجموعات التكرار</h3>
-          <p class="hint">أسئلة بتسأل عن نفس المعلومة، بصياغة مختلفة أو زاوية مختلفة. القرار بيتاخد من شاشة المراجعة: افتح أي سؤال من المجموعة ودوس «عرض مجموعة التكرار».</p>
-          <p id="dupPlaceholder" class="muted"></p>
-          <button class="btn primary" type="button" id="dupGoReview">عرض الأسئلة المكررة</button>
+          <p class="hint">أسئلة بتسأل عن نفس المعلومة، بصياغة مختلفة أو زاوية مختلفة. اختار نوع التكرار الأول، وبعدين سؤال واحد يفضل (Keep) والباقي يُستبعد (Remove) — المستبعد بيخرج من الـ Word وبيتسجّل في التقرير. ولو السؤالان بيسألوا عن معلومتين مختلفتين أصلًا، دوس «دول مش تكرار».</p>
+          <div id="dupList"></div>
         </div>
       </section>
 

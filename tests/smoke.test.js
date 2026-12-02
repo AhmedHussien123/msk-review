@@ -288,7 +288,7 @@ async function loadPage(port, seedStorage) {
     reportTexts.length = 0;
     click($('downloadEditReportBtn'));
     await sleep(50);
-    check('downloaded report shows 0/0/0 and لا يوجد when nothing is tracked', reportTexts.indexOf('صياغة معدّلة: 0') !== -1 && reportTexts.indexOf('اختيار مكمَّل: 0') !== -1 && reportTexts.indexOf('مستبعدة (منهج قديم): 0') !== -1 && reportTexts.filter(function (t) { return t === 'لا يوجد.'; }).length === 3, reportTexts.join(' | '));
+    check('downloaded report shows 0/0/0/0 and لا يوجد when nothing is tracked', reportTexts.indexOf('صياغة معدّلة: 0') !== -1 && reportTexts.indexOf('اختيار مكمَّل: 0') !== -1 && reportTexts.indexOf('مستبعدة (منهج قديم): 0') !== -1 && reportTexts.indexOf('قرارات مجموعات التكرار: 0') !== -1 && reportTexts.filter(function (t) { return t === 'لا يوجد.'; }).length === 4, reportTexts.join(' | '));
     // .doc fallback: no docx library -> a .doc download via an anchor click.
     // Patch the anchor click so jsdom never attempts a real navigation.
     window.docx = undefined;
@@ -659,7 +659,7 @@ async function loadPage(port, seedStorage) {
     check('new UI: restoring the question brings it back', tileNum(0) === totalBefore, String(tileNum(0)));
     // Shell: every nav view switches, and the more sheet opens/closes.
     click2(d2.querySelector('[data-view="duplicates"]'));
-    check('new UI: duplicates view switches', $2('view-duplicates').classList.contains('active') && $2('dupPlaceholder').textContent.indexOf('مجموعة تكرار') !== -1, $2('dupPlaceholder').textContent.slice(0, 60));
+    check('new UI: duplicates view switches', $2('view-duplicates').classList.contains('active') && d2.querySelectorAll('#dupList .dup-group').length === 6, String(d2.querySelectorAll('#dupList .dup-group').length));
     click2(d2.querySelector('[data-view="guide"]'));
     check('new UI: guide view switches', $2('view-guide').classList.contains('active') && $2('viewTitle').textContent.indexOf('ابدأ') !== -1);
     click2(d2.querySelector('[data-view="more"]'));
@@ -668,6 +668,86 @@ async function loadPage(port, seedStorage) {
     check('new UI: more sheet closes', $2('moreSheet').hidden);
     click2(d2.querySelector('[data-view="dashboard"]'));
     check('new UI: back to dashboard', $2('view-dashboard').classList.contains('active'));
+
+    // --- 14. Duplicates view (piece 2): generic over all 6 groups,
+    //     type picker, Keep/Remove confirm, dissolve, report rows ---
+    // Bank is back to seed (section 13's approve was undone, its deleted
+    // question restored). Reset the filters first.
+    $2('filterSelect').value = 'all';
+    $2('filterSelect').dispatchEvent(new w2.Event('change', { bubbles: true }));
+    setSearch2('');
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    check('dup view: lists all 6 active groups', d2.querySelectorAll('#dupList .dup-group').length === 6, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('dup view: BICEPS + AXILLARY groups present', $2('dupList').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1 && $2('dupList').textContent.indexOf('DG-IBW1-AXILLARY-ARTERY') !== -1);
+    check('dup view: nav badge shows 6', $2('navDup').textContent === '6', $2('navDup').textContent);
+    check('dup view: 3 type buttons per group (18 total)', d2.querySelectorAll('#dupList [data-dtype]').length === 18, String(d2.querySelectorAll('#dupList [data-dtype]').length));
+    check('dup view: no same-answer type button', $2('dupList').textContent.indexOf('نفس الإجابة') === -1);
+    check('dup view: BICEPS defaults to نفس الفكرة بزاوية مختلفة', !!d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="angle"].primary'));
+    // Type change flows to the review-screen chip, then back to angle.
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="stem"]'));
+    setSearch2('ARM-001');
+    check('dup type: review chip shows the new type', $2('questionCard').textContent.indexOf('نفس نص السؤال') !== -1, $2('questionCard').textContent.slice(0, 200));
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="angle"]'));
+    check('dup type: set back to angle', !!d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="angle"].primary'));
+    // Keep/Remove flow on DG-BICEPS-ORIGIN.
+    const readyBeforeDup = tileNum(9);
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-keep="ARM-001"]'));
+    check('dup decision: summary turns green after Keep', d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').classList.contains('green') && d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').textContent.indexOf('ARM-001 يفضل') !== -1, d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').textContent);
+    check('dup decision: confirm enabled after Keep', d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]').disabled === false);
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]'));
+    check('dup decision: BICEPS leaves the view (5 groups left)', d2.querySelectorAll('#dupList .dup-group').length === 5, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('dup decision: nav badge drops to 5', $2('navDup').textContent === '5', $2('navDup').textContent);
+    check('dup decision: ready count rises by 2 (both members unblocked)', tileNum(9) === readyBeforeDup + 2, String(tileNum(9)) + ' vs ' + readyBeforeDup);
+    // Report panel lists the decision.
+    click2(d2.querySelector('[data-view="report"]'));
+    click2($2('editReportBtn'));
+    check('dup report: panel lists the BICEPS decision row', $2('editReport').textContent.indexOf('قرارات مجموعات التكرار') !== -1 && $2('editReport').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1 && $2('editReport').textContent.indexOf('ARM-001') !== -1 && $2('editReport').textContent.indexOf('Keep') !== -1 && $2('editReport').textContent.indexOf('نفس الفكرة بزاوية مختلفة') !== -1, $2('editReport').textContent.slice(0, 300));
+    // Word export: kept question in, removed question out.
+    click2($2('previewWordBtn'));
+    check('dup decision: Word preview keeps ARM-001, excludes ARM-009', $2('wordPreview').innerHTML.indexOf('The long head of the biceps brachii muscle arises') !== -1 && $2('wordPreview').innerHTML.indexOf('The supraglenoid tubercle serves as an attachment') === -1);
+    click2($2('wordCloseBtn'));
+    // «دول مش تكرار» on DG-IBW1-AXILLARY-ARTERY.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    click2(d2.querySelector('#dup-group-DG-IBW1-AXILLARY-ARTERY [data-notdup-gid]'));
+    check('dissolve: AXILLARY group leaves the view (4 groups left)', d2.querySelectorAll('#dupList .dup-group').length === 4, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('dissolve: nav badge drops to 4', $2('navDup').textContent === '4', $2('navDup').textContent);
+    setSearch2('MSK-IBW1-034');
+    check('dissolve: member loses the dup chip in review', $2('questionCard').textContent.indexOf('مجموعة تكرار') === -1, $2('questionCard').textContent.slice(0, 200));
+    click2(d2.querySelector('[data-view="report"]'));
+    check('dissolve: report gains a دول مش تكرار row', $2('editReport').textContent.indexOf('DG-IBW1-AXILLARY-ARTERY') !== -1 && $2('editReport').textContent.indexOf('دول مش تكرار') !== -1, $2('editReport').textContent.slice(0, 300));
+    // Report download (.docx stub) includes both dup rows.
+    const dupReportTexts = [];
+    w2.docx = {
+      HeadingLevel: { HEADING_1: 'h1', HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) dupReportTexts.push(c._text); });
+        if (opts.text) dupReportTexts.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click2($2('downloadEditReportBtn'));
+    await sleep(50);
+    check('dup download: report has 2 dup decisions', dupReportTexts.indexOf('قرارات مجموعات التكرار: 2') !== -1, dupReportTexts.join(' | '));
+    check('dup download: BICEPS row has Keep + type', dupReportTexts.some(function (t) { return t.indexOf('DG-BICEPS-ORIGIN') !== -1 && t.indexOf('Keep') !== -1 && t.indexOf('نوع التكرار') !== -1; }), dupReportTexts.join(' | '));
+    check('dup download: AXILLARY row says دول مش تكرار', dupReportTexts.some(function (t) { return t.indexOf('DG-IBW1-AXILLARY-ARTERY') !== -1 && t.indexOf('دول مش تكرار') !== -1; }), dupReportTexts.join(' | '));
+    // Undo twice: dissolve, then the Keep/Remove decision.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    keyNew('z', { code: 'KeyZ', ctrlKey: true }); await sleep(50);
+    check('undo: dissolve undone (5 groups back)', d2.querySelectorAll('#dupList .dup-group').length === 5, String(d2.querySelectorAll('#dupList .dup-group').length));
+    keyNew('z', { code: 'KeyZ', ctrlKey: true }); await sleep(50);
+    check('undo: decision undone (all 6 groups back)', d2.querySelectorAll('#dupList .dup-group').length === 6, String(d2.querySelectorAll('#dupList .dup-group').length));
+    check('undo: report dup section back to 0', (function () {
+      click2(d2.querySelector('[data-view="report"]'));
+      return $2('editReport').textContent.indexOf('قرارات مجموعات التكرار: 0') !== -1;
+    })(), $2('editReport').textContent.slice(0, 200));
+    // Jump-to-question from the duplicates view.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-jump-qid="ARM-001"]'));
+    check('dup jump: opens the review view on ARM-001', $2('view-review').classList.contains('active') && $2('qidLabel').textContent === 'ARM-001', $2('qidLabel').textContent);
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
