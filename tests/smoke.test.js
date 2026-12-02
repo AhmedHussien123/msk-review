@@ -1066,6 +1066,22 @@ async function loadPage(port, seedStorage, opts) {
       check('delete button background is transparent', delStyle.backgroundColor === 'rgba(0, 0, 0, 0)' || delStyle.backgroundColor === 'transparent', delStyle.backgroundColor);
       check('delete button shows the word حذف', delBtn.textContent.indexOf('حذف') !== -1, delBtn.textContent);
     }
+    // 22. Modular-SDK guard: in sync.js, writes must be fbDb.set(ref, …),
+    //     never ref.set(…). The v8-style r.set() threw "r.set is not a
+    //     function" on every push, so /activity stayed empty for weeks
+    //     while the bank (fbDb.set) kept working. jsdom cannot run the
+    //     real Firebase SDK, so this guards the source itself.
+    var syncSrc = fs.readFileSync(path.join(ROOT, 'sync.js'), 'utf8');
+    check('activity push uses the modular call', syncSrc.indexOf('fbDb.set(r, entry)') !== -1, 'missing fbDb.set(r, entry)');
+    check('PIN-request push uses the modular call', syncSrc.indexOf('fbDb.set(r, req)') !== -1, 'missing fbDb.set(r, req)');
+    var refMethodRe = /(\w+)\.(set|update|remove)\(/g, badRecv = null, m;
+    while ((m = refMethodRe.exec(syncSrc)) !== null) {
+      // fbDb.* is the modular namespace call (correct). onDisconnect's
+      // .remove() is on an OnDisconnect object, not a ref, and the regex
+      // does not match it (preceded by ")").
+      if (m[1] !== 'fbDb') { badRecv = m[0]; break; }
+    }
+    check('no ref object method .set/.update/.remove in sync.js', badRecv === null, 'found ' + badRecv);
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

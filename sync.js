@@ -145,7 +145,11 @@
       },
       pushActivity: function (entry) {
         var r = fbDb.push(fbDb.ref(db, 'activity'));
-        return r.set(entry).then(function () { return r.key; });
+        /* Modular SDK: a pushed ref has no .set() method (that is the v8
+         * API) — calling .set() on the ref throws "r.set is not a
+         * function" and the activity never reaches Firebase.
+         * Use fbDb.set(ref, value). */
+        return fbDb.set(r, entry).then(function () { return r.key; });
       },
       onActivity: function (cb) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'activity'), fbDb.limitToLast(200)), function (snap) {
@@ -159,7 +163,10 @@
       },
       pushPinRequest: function (req) {
         var r = fbDb.push(fbDb.ref(db, 'pinResetRequests'));
-        return r.set(req).then(function () { return r.key; });
+        /* Same modular-SDK rule as pushActivity: fbDb.set(ref, value),
+         * never .set() on the ref — the old form threw and PIN-reset
+         * requests never reached Firebase either. */
+        return fbDb.set(r, req).then(function () { return r.key; });
       },
       onPinRequests: function (cb) {
         fbDb.onValue(fbDb.ref(db, 'pinResetRequests'), function (snap) {
