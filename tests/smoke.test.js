@@ -453,7 +453,7 @@ async function loadPage(port, seedStorage, opts) {
     // source answer was edited to B/Wrong in section 9.
     const keyNew = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
     const tiles2 = d2.querySelectorAll('#counts .count');
-    check('headline is جاهز للتصدير 11/85, not a contradiction', $2('progressText').textContent.indexOf('جاهز للتصدير: 11 من 85') !== -1 && $2('progressText').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة: 4') !== -1, $2('progressText').textContent);
+    check('headline is جاهز للتصدير 11/85, not a contradiction', $2('progressText').textContent.indexOf('جاهز للتصدير: 11 من 85') !== -1 && $2('progressText').textContent.indexOf('(منها 11 جاهزة، و 4 فيها مشاكل مفتوحة)') !== -1, $2('progressText').textContent);
     check('dashboard has a جاهز للتصدير tile with 11', tiles2.length === 10 && tiles2[9].textContent.indexOf('جاهز للتصدير') !== -1 && tiles2[9].textContent.indexOf('11') !== -1, tiles2.length + ' tiles');
     check('open issues surface approved-but-not-ready', $2('openIssues').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة') !== -1 && $2('openIssues').textContent.indexOf('ARM-003') !== -1, $2('openIssues').textContent.slice(0, 200));
     // Card: not-ready badge + dir="ltr" on stem and options.
@@ -995,6 +995,23 @@ async function loadPage(port, seedStorage, opts) {
     const adopted = w7.MSK_APP.getReviewer().activity.find(function (a) { return a.what === 'نشاط قديم'; });
     check('act: remote copy links the local entry instead of duplicating', !!adopted && adopted.id === '-remote7' && w7.MSK_APP.getReviewer().activity.filter(function (a) { return a.what === 'نشاط قديم'; }).length === 1, adopted && adopted.id);
     check('act: linked entry is not pushed again by the backfill', pushed7.length === 0, String(pushed7.length));
+    // 19. Word-preview × button no longer overlaps the title; dashboard
+    //     headline states the approved split explicitly (ready +
+    //     with-issues = approved), so the tiles can't be mis-added.
+    const dom8 = await loadPage(port, {}, { skipGate: true });
+    const w8 = dom8.window; const d8 = w8.document;
+    errors = errors.concat(dom8._errors);
+    // The rule that matters is the computed one: an earlier `.modal h3`
+    // rule (margin/font-size) also exists, so matching by selector text
+    // alone finds the wrong rule.
+    var wordH3 = d8.querySelector('#wordModal h3');
+    check('modal titles clear the × button (56px inline-start padding)', !!wordH3 && w8.getComputedStyle(wordH3).getPropertyValue('padding-inline-start') === '56px', wordH3 && w8.getComputedStyle(wordH3).getPropertyValue('padding-inline-start'));
+    check('word modal title exists for the rule to protect', !!wordH3, wordH3 && wordH3.textContent);
+    var head8 = d8.getElementById('progressText').textContent;
+    check('headline states the approved split (11 ready + 4 with issues)', head8.indexOf('(منها 11 جاهزة، و 4 فيها مشاكل مفتوحة)') !== -1, head8);
+    var split8 = head8.match(/منها (\d+) جاهزة، و (\d+) فيها مشاكل مفتوحة/);
+    var appr8 = head8.match(/المعتمدة: (\d+) من/);
+    check('headline split adds up to the approved count', !!split8 && !!appr8 && (+split8[1] + +split8[2]) === +appr8[1], head8);
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

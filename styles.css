@@ -621,6 +621,9 @@ button:disabled{ opacity:.5; cursor:not-allowed; }
 
 /* Modal extras. */
 .modal-close{ position:absolute; top:8px; inset-inline-start:8px; background:none; color:var(--ink2); font-size:26px; line-height:1; padding:4px 12px; border-radius:8px; min-height:0; }
+/* The × sits at the inline-start corner (top-right in RTL), where every
+ * modal title begins — give modal titles room so they never sit under it. */
+.modal h3{ padding-inline-start:56px; }
 .modal-close:hover{ background:var(--surface2); color:var(--ink); }
 .modal{ position:relative; }
 .options-grid{ display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px; }
