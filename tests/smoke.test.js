@@ -926,6 +926,21 @@ async function loadPage(port, seedStorage, opts) {
     click3($3('downloadEditReportBtn'));
     await sleep(50);
     check('report: dup decision row carries بواسطة أحمد', reportTexts3.some(function (t) { return t.indexOf('DG-BICEPS-ORIGIN') !== -1 && t.indexOf('بواسطة أحمد') !== -1; }), reportTexts3.join(' | '));
+    // 15. Logout: the profile button drops the reviewer AND the session.
+    click3($3('meBtn'));
+    check('logout: profile shows a logout button', !!$3('profLogout'));
+    click3($3('profLogout'));
+    await sleep(50);
+    check('logout: gate re-opens and the reviewer is cleared', !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك' && w3.localStorage.getItem('msk-review-session-v1') === null, $3('meName').textContent);
+    check('login: PIN hint warns it is light protection, own device only', $3('pinHint').textContent.indexOf('حماية خفيفة') !== -1 && $3('pinHint').textContent.indexOf('جهازك الخاص') !== -1, $3('pinHint').textContent);
+    // A reload after logout must NOT restore the session.
+    const seedLogout = {};
+    for (let i = 0; i < w3.localStorage.length; i++) { const k = w3.localStorage.key(i); seedLogout[k] = w3.localStorage.getItem(k); }
+    const dom6 = await loadPage(port, seedLogout, { skipGate: false });
+    const w6 = dom6.window; const d6 = w6.document;
+    errors = errors.concat(dom6._errors);
+    const $6 = (id) => d6.getElementById(id);
+    check('logout: no session restore after a reload', !$6('nameOverlay').hidden && $6('meName').textContent === 'سجّل اسمك', $6('meName').textContent);
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
