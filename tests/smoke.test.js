@@ -446,7 +446,7 @@ async function loadPage(port, seedStorage) {
     // 85 questions, 15 approved, 11 ready, 4 approved-but-not-ready
     // (ARM-001/009 dup-undecided + ARM-003/011 Needs Review); ARM-003's
     // source answer was edited to B/Wrong in section 9.
-    const key2 = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    const keyNew = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
     const tiles2 = d2.querySelectorAll('#counts .count');
     check('headline is جاهز للتصدير 11/85, not a contradiction', $2('progressText').textContent.indexOf('جاهز للتصدير: 11 من 85') !== -1 && $2('progressText').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة: 4') !== -1, $2('progressText').textContent);
     check('dashboard has a جاهز للتصدير tile with 11', tiles2.length === 10 && tiles2[9].textContent.indexOf('جاهز للتصدير') !== -1 && tiles2[9].textContent.indexOf('11') !== -1, tiles2.length + ' tiles');
@@ -471,8 +471,8 @@ async function loadPage(port, seedStorage) {
     await sleep(50);
     click2($2('approveBtn'));
     check('approve works once blockers are resolved', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('16') !== -1);
-    key2('z', { ctrlKey: true }); await sleep(50); // undo approve
-    key2('z', { ctrlKey: true }); await sleep(50); // undo edit
+    keyNew('z', { ctrlKey: true }); await sleep(50); // undo approve
+    keyNew('z', { ctrlKey: true }); await sleep(50); // undo edit
     check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
     setSearch2('MSK-IBW1-034');
     check('undo restores Needs Review badge', $2('questionCard').textContent.indexOf('محتاجة مراجعة') !== -1);
@@ -483,7 +483,7 @@ async function loadPage(port, seedStorage) {
     click2($2('approveBtn'));
     check('approving auto-advances to MSK-IBW1-002', $2('qidLabel').textContent === 'MSK-IBW1-002', $2('qidLabel').textContent);
     check('approved count is 16 after approve', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('16') !== -1);
-    key2('z', { ctrlKey: true }); await sleep(50);
+    keyNew('z', { ctrlKey: true }); await sleep(50);
     check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
     // Empty search disables Edit (and Approve) too.
     setSearch2('zzz-no-such-question');
@@ -538,7 +538,7 @@ async function loadPage(port, seedStorage) {
     click2($2('approveBtn')); // approve IBW1-002 (no blockers)
     const snaps1 = JSON.parse(w2.localStorage.getItem('msk-review-autosnap-v1') || '[]');
     check('plain save inside the throttle window adds no snapshot', snaps1.length === snaps0.length, snaps0.length + ' -> ' + snaps1.length);
-    key2('z', { ctrlKey: true }); await sleep(50); // undo the approval
+    keyNew('z', { ctrlKey: true }); await sleep(50); // undo the approval
     check('undo restores approval (15 again)', d2.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1);
     // Backup import needs the typed word "استبدل" (FileReader path).
     const backupJson = JSON.stringify({ exportedAt: new Date().toISOString(), questions: w2.MSK_APP.getBank().questions, trash: [] });
@@ -587,6 +587,87 @@ async function loadPage(port, seedStorage) {
       return $2('questionCard').textContent.indexOf('Wrong') !== -1;
     })(), $2('questionCard').textContent.slice(0, 150));
     setSearch2('');
+
+    // --- 13. New UI (piece 1): shell, dashboard, review list, answer
+    //     reveal, question delete, keyboard shortcuts ---
+    // Reset the filters first (section 12 left them on wrongSource).
+    $2('filterSelect').value = 'all';
+    $2('filterSelect').dispatchEvent(new w2.Event('change', { bubbles: true }));
+    setSearch2('');
+    const tileNum = (i) => parseInt(d2.querySelectorAll('#counts .count')[i].querySelector('b').textContent, 10);
+    const key2 = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    // Dashboard hero numbers match the hidden compat tiles.
+    check('new UI: hero ready/total match the tiles', $2('readyNum').textContent === String(tileNum(9)) && $2('totalNum').textContent === String(tileNum(0)), $2('readyNum').textContent + '/' + $2('totalNum').textContent);
+    check('new UI: dashboard review count is total-ready', $2('reviewNum').textContent === String(tileNum(0) - tileNum(9)), $2('reviewNum').textContent);
+    check('new UI: chapter bars render', d2.querySelectorAll('#chapterBars .bar-row').length >= 5, String(d2.querySelectorAll('#chapterBars .bar-row').length));
+    check('new UI: decision queue lists open issues', d2.querySelectorAll('#queueList .queue-item').length > 0 && $2('queueList').textContent.indexOf('محتاجة مراجعة') !== -1, $2('queueList').textContent.slice(0, 120));
+    // Sidebar nav switches views.
+    click2(d2.querySelector('[data-view="review"]'));
+    check('new UI: nav switches to review view', $2('view-review').classList.contains('active') && $2('viewTitle').textContent.indexOf('مراجعة') !== -1, $2('viewTitle').textContent);
+    check('new UI: review list renders every question', d2.querySelectorAll('#qList .qitem').length === tileNum(0), String(d2.querySelectorAll('#qList .qitem').length));
+    check('new UI: list rows show chapter chips', !!d2.querySelector('#qList .qitem .qchap .chip') && d2.querySelector('#qList .qitem .qchap').textContent.trim().length > 0);
+    // Status seg counts match the tiles; clicking filters the list.
+    check('new UI: ready seg lists the ready questions', (function () {
+      click2(d2.querySelector('#statusSeg button[data-s="ready"]'));
+      return d2.querySelectorAll('#qList .qitem').length === tileNum(9);
+    })(), String(d2.querySelectorAll('#qList .qitem').length));
+    check('new UI: review seg lists the Needs Review questions', (function () {
+      click2(d2.querySelector('#statusSeg button[data-s="review"]'));
+      return d2.querySelectorAll('#qList .qitem').length === tileNum(3);
+    })(), String(d2.querySelectorAll('#qList .qitem').length));
+    click2(d2.querySelector('#statusSeg button[data-s="all"]'));
+    // Answer reveal: hidden until shown.
+    setSearch2('ARM-001');
+    check('new UI: correct option hidden before reveal', $2('questionCard').textContent.indexOf('إجابة صحيحة') === -1);
+    click2($2('answerBtn'));
+    check('new UI: answer reveal marks the correct option', $2('questionCard').textContent.indexOf('إجابة صحيحة') !== -1);
+    click2($2('answerBtn'));
+    check('new UI: answer hides again', $2('questionCard').textContent.indexOf('إجابة صحيحة') === -1);
+    // Keyboard: S reveals, arrows move, A toggles approval (undone after).
+    keyNew('s', { code: 'KeyS' });
+    check('new UI: S reveals the answer', $2('questionCard').textContent.indexOf('إجابة صحيحة') !== -1);
+    keyNew('s', { code: 'KeyS' });
+    setSearch2('');
+    const qidBefore = $2('qidLabel').textContent;
+    keyNew('ArrowLeft', {});
+    check('new UI: ArrowLeft moves to the next question', $2('qidLabel').textContent !== qidBefore, $2('qidLabel').textContent);
+    keyNew('ArrowRight', {});
+    check('new UI: ArrowRight moves back', $2('qidLabel').textContent === qidBefore, $2('qidLabel').textContent);
+    const approvedBefore = tileNum(1);
+    const firstQid = $2('qidLabel').textContent;
+    keyNew('a', { code: 'KeyA' });
+    check('new UI: A approves the first question and auto-advances', tileNum(1) === approvedBefore + 1 && $2('qidLabel').textContent !== firstQid, $2('qidLabel').textContent);
+    keyNew('z', { code: 'KeyZ', ctrlKey: true });
+    check('new UI: Ctrl+Z undoes the approve', tileNum(1) === approvedBefore && $2('qidLabel').textContent === firstQid && $2('questionCard').textContent.indexOf('غير معتمدة') !== -1);
+    // Question delete: overlay, mandatory reason, trash + restore.
+    const totalBefore = tileNum(0);
+    setSearch2('MSK-IBW1-070');
+    check('new UI: delete target is MSK-IBW1-070', $2('qidLabel').textContent === 'MSK-IBW1-070', $2('qidLabel').textContent);
+    click2($2('delBtn'));
+    check('new UI: delete opens the overlay, confirm disabled', !$2('delOverlay').hidden && $2('confirmDel').disabled === true);
+    $2('delReason').value = 'test reason';
+    $2('delReason').dispatchEvent(new w2.Event('input', { bubbles: true }));
+    check('new UI: typing a reason enables delete confirm', $2('confirmDel').disabled === false);
+    click2($2('confirmDel'));
+    check('new UI: deleted question leaves the bank', tileNum(0) === totalBefore - 1, String(tileNum(0)));
+    check('new UI: deleted question is in the trash with its reason', (w2.localStorage.getItem('msk-review-trash-v1') || '').indexOf('MSK-IBW1-070') !== -1 && (w2.localStorage.getItem('msk-review-trash-v1') || '').indexOf('test reason') !== -1);
+    setSearch2('');
+    click2(d2.querySelector('[data-view="trash"]'));
+    check('new UI: trash view shows the deleted question', $2('trashList').textContent.indexOf('MSK-IBW1-070') !== -1);
+    click2($2('trashToggleBtn'));
+    click2(d2.querySelector('[data-restore-q]'));
+    check('new UI: restoring the question brings it back', tileNum(0) === totalBefore, String(tileNum(0)));
+    // Shell: every nav view switches, and the more sheet opens/closes.
+    click2(d2.querySelector('[data-view="duplicates"]'));
+    check('new UI: duplicates view switches', $2('view-duplicates').classList.contains('active') && $2('dupPlaceholder').textContent.indexOf('مجموعة تكرار') !== -1, $2('dupPlaceholder').textContent.slice(0, 60));
+    click2(d2.querySelector('[data-view="guide"]'));
+    check('new UI: guide view switches', $2('view-guide').classList.contains('active') && $2('viewTitle').textContent.indexOf('ابدأ') !== -1);
+    click2(d2.querySelector('[data-view="more"]'));
+    check('new UI: more sheet opens', !$2('moreSheet').hidden);
+    click2($2('closeMore'));
+    check('new UI: more sheet closes', $2('moreSheet').hidden);
+    click2(d2.querySelector('[data-view="dashboard"]'));
+    check('new UI: back to dashboard', $2('view-dashboard').classList.contains('active'));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
