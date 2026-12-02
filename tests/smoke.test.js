@@ -802,6 +802,13 @@ async function loadPage(port, seedStorage, opts) {
     w3.MSK_APP._testResetIdentity();
     await sleep(50);
     check('logout hook: gate re-opens after reset', !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك');
+    // Regression: the gate's Cancel button is a .btn (display:inline-flex),
+    // which used to override the browser's built-in [hidden] rule, so it
+    // stayed visible while logged out and the gate could be dismissed
+    // without logging in. The generic [hidden] rule in styles.css must
+    // make its computed display none — checking the hidden property alone
+    // would NOT have caught this (it was already true).
+    check('gate: cancel button is really hidden while logged out', $3('nameCancel').hidden === true && w3.getComputedStyle($3('nameCancel')).display === 'none', w3.getComputedStyle($3('nameCancel')).display);
     await pick3('أحمد', '9999');
     check('login: wrong PIN rejected with a clear message', $3('pinErr').classList.contains('show') && $3('pinErr').textContent.indexOf('مش بتاع') !== -1 && !$3('nameOverlay').hidden && $3('meName').textContent === 'سجّل اسمك', $3('pinErr').textContent);
     await pick3('أحمد', '1234');

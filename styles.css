@@ -570,6 +570,11 @@
    mockup's .open class. */
 .overlay{ display:flex; }
 .overlay[hidden]{ display:none; }
+/* [hidden] must win over every display rule below — notably .btn's
+   display:inline-flex. Without this, a .btn carrying hidden (the login
+   gate's Cancel button while logged out) stays visible and the gate can
+   be dismissed without logging in. */
+[hidden]{ display:none !important; }
 #moreSheet{ align-items:flex-end; }
 
 /* Toast: the real site pins it to the TOP and it must never intercept
