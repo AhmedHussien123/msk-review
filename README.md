@@ -24,6 +24,20 @@ Chapter classification is the **Space's own** (Muscles 6, Blood Supply 2,
 Nerves & Dermatomes 3, Specials 4) — deliberately NOT reclassified to match
 the verified Excel classification (Muscles 5 / Nerves 4 / Surface 3 / Bones 1).
 
+## Curriculum reference
+
+The MSK curriculum files (the answer source for verification) live in Google
+Drive, folder **MSK Data** — 81 PDFs, ~870 MB, snapshot received 2026-12-03:
+UL + LL anatomy books, slides and handouts, plus mock exams, previous-years
+exams and answer files.
+
+- **Drive folder:** https://drive.google.com/drive/folders/1dtzu395Qj3RbFC8EnOv_0IFjdBONebQs
+- **Version note:** these files may change with batch 2031 (they were already
+  modified this term). Any verification done against them must record the
+  version/date used; re-run curriculum-dependent checks if a new version arrives.
+- The files are NOT stored in this repo: GitHub rejects files over 100 MB,
+  and 870 MB of PDFs does not belong in git.
+
 ## Features replicated from the Space
 
 - One-question-at-a-time vertical card, RTL Arabic UI, no left-right scrolling.
