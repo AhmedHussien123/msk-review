@@ -224,7 +224,9 @@ function resolveApiKey(body, request, env) {
  * anyone who knows the URL can POST /run/... with curl and burn the
  * team's Gemini key (verified live: a request with no key and no Origin
  * still reached Gemini through the env secret). So /run requires a
- * shared secret: env WORKER_TOKEN, sent as the x-worker-token header.
+ * shared secret: env WORKER_TOKEN (or WORKER_TOKEN_2 — either passes;
+ * the second is the agent's own token, for testing /run without
+ * sharing the team's token), sent as the x-worker-token header.
  * Fail closed — if the secret is not set, /run answers 503
  * WORKER_TOKEN_NOT_SET instead of running unauthenticated. On top of
  * the token, each IP gets 30 /run calls per minute (sliding window,
@@ -250,11 +252,14 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+// Either run token passes: the team's WORKER_TOKEN, or WORKER_TOKEN_2
+// (the agent's own token, so it can test /run without sharing the
+// team's token). The first token keeps working unchanged.
 function checkRunAuth(request, env) {
-  var expected = (env && env.WORKER_TOKEN) || '';
-  if (!expected) return { ok: false, status: 503, error: 'WORKER_TOKEN_NOT_SET', detail: 'No WORKER_TOKEN secret is set on this Worker — set it in Cloudflare (Workers > msk-review-agents > Settings > Variables and Secrets). /run stays closed until then.' };
+  var tokens = [env && env.WORKER_TOKEN, env && env.WORKER_TOKEN_2].filter(function (t) { return !!t; });
+  if (tokens.length === 0) return { ok: false, status: 503, error: 'WORKER_TOKEN_NOT_SET', detail: 'No WORKER_TOKEN secret is set on this Worker — set it in Cloudflare (Workers > msk-review-agents > Settings > Variables and Secrets). /run stays closed until then.' };
   var given = (request && request.headers) ? (request.headers.get(WORKER_TOKEN_HEADER) || '') : '';
-  if (!timingSafeEqual(given, expected)) return { ok: false, status: 401, error: 'UNAUTHORIZED', detail: 'Missing or wrong x-worker-token header. The run token is shared privately with the team, never committed to the repo.' };
+  if (!tokens.some(function (t) { return timingSafeEqual(given, t); })) return { ok: false, status: 401, error: 'UNAUTHORIZED', detail: 'Missing or wrong x-worker-token header. The run token is shared privately with the team, never committed to the repo.' };
   return { ok: true };
 }
 

@@ -165,6 +165,15 @@ check('no WORKER_TOKEN configured returns 503 WORKER_TOKEN_NOT_SET', r.status ==
 r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
 check('right worker token still runs the agent', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
 
+// Second token: WORKER_TOKEN_2 also passes, and the first token keeps
+// working alongside it. Either token alone opens /run.
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', WORKER_TOKEN_2: 'second-token' }, headers: { 'x-worker-token': 'second-token' }, body: { input: { question: 'Q?' } } });
+check('WORKER_TOKEN_2 also passes', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', WORKER_TOKEN_2: 'second-token' }, body: { input: { question: 'Q?' } } });
+check('first token still works when a second token is set', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', WORKER_TOKEN_2: 'only-second' }, noTokenEnv: true, headers: { 'x-worker-token': 'only-second' }, body: { input: { question: 'Q?' } } });
+check('WORKER_TOKEN_2 alone (no WORKER_TOKEN) still opens /run', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+
 // Rate limit: 30 calls per minute per IP, the 31st is 429.
 let burst = null;
 for (let i = 0; i < 31; i++) {

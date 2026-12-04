@@ -53,6 +53,11 @@ the env secret). So `/run` requires a shared secret:
 - Fail closed: if `WORKER_TOKEN` is not set, `/run` answers `503
   WORKER_TOKEN_NOT_SET`; a missing or wrong token answers `401
   UNAUTHORIZED`. `GET /` and `GET /agents` stay public (no key spend).
+- A second secret, `WORKER_TOKEN_2`, is accepted too — either token
+  passes, and the first one keeps working unchanged. It exists so the
+  agent (Muse) can test `/run` with its own token, without sharing the
+  team's token; rotate it without touching `WORKER_TOKEN`. Set it the
+  same way in Cloudflare.
 - Rate limit: 30 `/run` calls per minute per IP (sliding window,
   in-memory per isolate — best-effort, not a global cap). Over that,
   `429 RATE_LIMITED` with `Retry-After: 60`.

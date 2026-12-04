@@ -76,6 +76,7 @@ check('worker calls gemini-3.5-flash, never the retired gemini-2.0-flash', worke
 check('worker retries a 404 model with gemini-3.5-flash-lite', workerSrc.includes('gemini-3.5-flash-lite') && workerSrc.indexOf('HTTP 404') !== -1);
 check('worker MODEL_ERROR carries the full Gemini error body', workerSrc.includes('bodyText') && workerSrc.indexOf('Gemini request failed with HTTP') !== -1);
 check('worker requires the shared run token on /run (fail closed)', workerSrc.includes('WORKER_TOKEN') && workerSrc.includes('x-worker-token') && workerSrc.includes('WORKER_TOKEN_NOT_SET'));
+check('worker also accepts a second run token (WORKER_TOKEN_2)', workerSrc.includes('WORKER_TOKEN_2'));
 check('worker rate-limits /run per IP', workerSrc.includes('RATE_LIMITED') && workerSrc.includes('RATE_LIMIT_PER_MINUTE'));
 check('worker preflight allows the x-worker-token header', workerSrc.includes('x-worker-token') && workerSrc.indexOf('Access-Control-Allow-Headers') !== -1);
 const appSrc = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
