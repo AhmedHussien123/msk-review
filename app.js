@@ -1277,6 +1277,25 @@
   var currentSource = 'all';   // source filter (new in piece 1)
   var hardOnly = false;        // مرور-only toggle (new in piece 1)
   var showAnswer = false;      // answer reveal, per question (new in piece 1)
+  /* Smart review queue (brainstorm phase 1): when ON, the review list is
+   * ordered by what blocks the export — Disputed first, then Needs Review,
+   * then questions still needing a decision, then unapproved, then
+   * approved-but-not-ready, then ready. Default OFF so the first question
+   * stays the bank's first question (ARM-001) until the reviewer opts in;
+   * the choice is remembered per device. Word export never uses this
+   * order (wordQuestions() has its own chapter order). */
+  var SMART_QUEUE_KEY = 'msk-review-smartqueue-v1';
+  var smartQueue = false;
+  try { smartQueue = localStorage.getItem(SMART_QUEUE_KEY) === '1'; } catch (e) {}
+  function queuePriority(q) {
+    if (q.reviewStatus === 'Disputed') return 0;
+    if (q.reviewStatus === 'Needs Review') return 1;
+    if (needsDecision(q)) return 2;
+    if (isUnclassified(q)) return 3;
+    if (!q.approved) return 4;
+    if (hasOpenIssue(q)) return 5;
+    return 6;
+  }
   var currentView = 'dashboard';
   var delTarget = null;        // question awaiting delete confirmation
   var previewTab = 'questions';  // word preview tab
@@ -1309,7 +1328,7 @@
   }
   function filteredQuestions() {
     var term = searchTerm.trim().toLowerCase();
-    return state.questions.filter(function (q) {
+    var list = state.questions.filter(function (q) {
       if (currentFile && q.sourceFile !== currentFile) return false;
       if (currentSource !== 'all' && q.source !== currentSource) return false;
       if (hardOnly && !q.hardForReview) return false;
@@ -1339,6 +1358,16 @@
         default: return true;
       }
     });
+    if (smartQueue) {
+      // Stable sort by blocking priority; equal priority keeps bank order.
+      var withIdx = list.map(function (q, i) { return { q: q, i: i }; });
+      withIdx.sort(function (a, b) {
+        var d = queuePriority(a.q) - queuePriority(b.q);
+        return d !== 0 ? d : a.i - b.i;
+      });
+      return withIdx.map(function (x) { return x.q; });
+    }
+    return list;
   }
   function counts() {
     var qs = state.questions;
@@ -1544,6 +1573,22 @@
         });
       });
     }
+    // Dedicated مرور list (brainstorm phase 1): the hard questions in
+    // one place, with a jump button each — reviewed in a dedicated
+    // session with Dr Omar, not mixed into the daily queue.
+    var ml = $('mururList');
+    if (ml) {
+      var hardQs = state.questions.filter(function (q) { return !!q.hardForReview; });
+      ml.innerHTML = hardQs.length ? hardQs.map(function (q) {
+        return '<button type="button" class="queue-item" data-qid="' + esc(q.qid) + '">' +
+          '<span class="mono" dir="ltr">' + esc(q.qid) + '</span>' +
+          '<span class="grow">' + esc(questionShort(q.qid)) + '</span>' +
+          '<span class="chip amber">⭐ مرور</span></button>';
+      }).join('') : '<p class="empty">لسه مفيش أسئلة معلّمة مرور — علّم السؤال الصعب بـ ★ من شاشة المراجعة.</p>';
+      ml.querySelectorAll('.queue-item').forEach(function (b) {
+        b.addEventListener('click', function () { jumpToQid(b.getAttribute('data-qid')); });
+      });
+    }
     // Chapter bars: ready / total per chapter, in Dr Omar's chapter order.
     var groups = {};
     state.questions.forEach(function (q) {
@@ -1612,6 +1657,8 @@
         if (cnt[k] != null) el.textContent = cnt[k];
       });
     }
+    var sq = $('smartQueueBtn');
+    if (sq) { sq.classList.toggle('on', smartQueue); sq.textContent = smartQueue ? '🧠 الطابور الذكي: شغال' : '🧠 طابور ذكي'; }
     var ht = $('hardToggle');
     if (ht) {
       ht.classList.toggle('on', hardOnly);
@@ -2388,7 +2435,11 @@
     $('fileFilter').value = 'all';
     $('searchInput').value = '';
     detailsOpen = false; dupOpen = false;
-    currentIndex = idx;
+    var targetQid = state.questions[idx] ? state.questions[idx].qid : null;
+    var fl = filteredQuestions();
+    var fidx = -1;
+    fl.forEach(function (q, i) { if (q.qid === targetQid) fidx = i; });
+    currentIndex = fidx >= 0 ? fidx : idx;
     renderAll();
   });
   $('focusToggleBtn').addEventListener('click', function () {
@@ -2493,6 +2544,12 @@
     });
   });
   $('hardToggle').addEventListener('click', function () { hardOnly = !hardOnly; currentIndex = 0; renderAll(); });
+  $('smartQueueBtn').addEventListener('click', function () {
+    smartQueue = !smartQueue;
+    try { localStorage.setItem(SMART_QUEUE_KEY, smartQueue ? '1' : '0'); } catch (e) {}
+    currentIndex = 0; renderAll();
+    toast(smartQueue ? 'الطابور الذكي شغال — المشاكل المفتوحة الأول' : 'الطابور الذكي اتقفل — الترتيب العادي رجع');
+  });
   $('exportTopBtn').addEventListener('click', openWordPreview);
   $('delReason').addEventListener('input', function () { $('confirmDel').disabled = this.value.trim() === ''; });
   $('cancelDel').addEventListener('click', function () { $('delOverlay').hidden = true; delTarget = null; });
@@ -3239,6 +3296,8 @@
       return b;
     },
     optLabel: optLabel,
+    isSmartQueueOn: function () { return smartQueue; },
+    queuePriority: queuePriority,
     suggestChapter: suggestChapter,
     parseQuestionsFromText: parseQuestionsFromText,
     importPdfFile: importPdfFile,
