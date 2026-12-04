@@ -1759,6 +1759,12 @@
     renderAgents();
     var optText = ['A', 'B', 'C', 'D', 'E', 'F'].map(function (k) { return q['option' + k] ? k + ') ' + q['option' + k] : ''; }).filter(function (s) { return !!s; }).join('\n');
     var input = { qid: q.qid, question: q.qid + '\n' + (q.question || '') + (optText ? '\n' + optText : ''), text: (q.question || '') + (optText ? '\n' + optText : '') };
+    // Source metadata (decision 6): the site passes the original file +
+    // the source type with every question, so the agents can identify
+    // the source instead of guessing it. sourceType is not a bank field
+    // yet, so it reads 'unknown' until the upload form records it.
+    input.originalFile = q.sourceFile || 'unknown';
+    input.sourceType = q.sourceType || 'unknown';
     var disabled = AGENTS_UI.filter(function (x) { return !isAgentEnabled(x.id); }).map(function (x) { return x.id; });
     var ctrl = null;
     try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
@@ -1794,8 +1800,16 @@
       }
       var conf = data && typeof data.confidence === 'number' ? data.confidence : 0;
       var stage = PIPELINE_STAGES[a.stage - 1] ? PIPELINE_STAGES[a.stage - 1].id : null;
-      if (stage) setPipeline(q.qid, stage, agentId, conf);
-      setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
+      var piped = true;
+      if (stage) piped = setPipeline(q.qid, stage, agentId, conf);
+      // The reporter's per-question summary (decision 11) is stored on
+      // the question's own bank record and mirrored into the report.
+      if (agentId === 'reporter' && data && data.result) storePerQuestionSummary(q, data.result);
+      if (!piped) {
+        setWorkerStatus('error', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' بس السؤال ميوصلش لمرحلة «' + (PIPELINE_LABEL[stage] || stage) + '» من غير توصية المراجع العام + اعتماد بشري — راجع السؤال واعتمده الأول.');
+      } else {
+        setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
+      }
       recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', result: data && data.result, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, crosscheck: data && data.crosscheck });
       renderAgents();
       return true;
@@ -1986,6 +2000,94 @@
       agreementNote: typeof cc.agreementNote === 'string' ? cc.agreementNote : ''
     };
   }
+  /* Sanitized run details (new in this PR): the Worker now returns the
+   * approved prompts' new fields (status, verified, solutionVerified,
+   * changes, perQuestion, ...). The run-log row stores them sanitized —
+   * never the raw result object — so the expanded row can show the
+   * status, what was verified and whether the solution was confirmed.
+   * Accepts either a run response (outcome.result) or an already
+   * stored row (outcome.details), so merge/backfill stay idempotent. */
+  function sanitizeChanges(changes) {
+    if (!Array.isArray(changes)) return [];
+    return changes.slice(0, 20).map(function (c) {
+      if (typeof c === 'string') return { what: c.slice(0, 500), why: '' };
+      if (c && typeof c === 'object') return { what: typeof c.what === 'string' ? c.what.slice(0, 500) : '', why: typeof c.why === 'string' ? c.why.slice(0, 500) : '' };
+      return null;
+    }).filter(function (c) { return c && (c.what || c.why); });
+  }
+  function sanitizePerQuestionSummary(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    var s = {};
+    s.qid = typeof entry.qid === 'string' ? entry.qid.slice(0, 40) : '';
+    if (!s.qid) return null;
+    if (typeof entry.status === 'string') s.status = entry.status.slice(0, 40);
+    if (typeof entry.classification === 'string') s.classification = entry.classification.slice(0, 120);
+    if (typeof entry.source === 'string') s.source = entry.source.slice(0, 200);
+    if (entry.verified && typeof entry.verified === 'object') {
+      s.verified = {};
+      ['source', 'duplicate', 'curriculum', 'wording', 'options'].forEach(function (k) { if (typeof entry.verified[k] === 'boolean') s.verified[k] = entry.verified[k]; });
+    }
+    if (typeof entry.solutionConfirmed === 'boolean') s.solutionConfirmed = entry.solutionConfirmed;
+    if (Array.isArray(entry.changes)) { var ch = sanitizeChanges(entry.changes); if (ch.length) s.changes = ch; }
+    if (typeof entry.finalStatus === 'string') s.finalStatus = entry.finalStatus.slice(0, 40);
+    return s;
+  }
+  function sanitizeRunDetails(outcome) {
+    if (!outcome || typeof outcome !== 'object') return null;
+    var res = outcome.result || outcome.details || null;
+    if (!res || typeof res !== 'object') return null;
+    var d = {};
+    if (typeof res.status === 'string') d.status = res.status.slice(0, 40);
+    if (typeof res.limb === 'string') d.limb = res.limb.slice(0, 10);
+    if (typeof res.chapter === 'string') d.chapter = res.chapter.slice(0, 80);
+    if (typeof res.answer === 'string') d.answer = res.answer.slice(0, 10);
+    if (typeof res.curriculumRef === 'string') d.curriculumRef = res.curriculumRef.slice(0, 300);
+    if (typeof res.verified === 'boolean') d.verified = res.verified;
+    if (res.verified && typeof res.verified === 'object') {
+      d.verified = {};
+      ['source', 'duplicate', 'curriculum', 'wording', 'options'].forEach(function (k) { if (typeof res.verified[k] === 'boolean') d.verified[k] = res.verified[k]; });
+    }
+    if (typeof res.verification === 'string') d.verification = res.verification.slice(0, 40);
+    if (typeof res.solutionVerified === 'boolean') d.solutionVerified = res.solutionVerified;
+    if (typeof res.originalFile === 'string') d.originalFile = res.originalFile.slice(0, 200);
+    if (typeof res.sourceType === 'string') d.sourceType = res.sourceType.slice(0, 40);
+    if (typeof res.duplicateOf === 'string') d.duplicateOf = res.duplicateOf.slice(0, 40);
+    if (res.identified && typeof res.identified === 'object') {
+      var id = {};
+      if (typeof res.identified.topic === 'string') id.topic = res.identified.topic.slice(0, 300);
+      if (Array.isArray(res.identified.structures)) id.structures = res.identified.structures.filter(function (s) { return typeof s === 'string'; }).slice(0, 20).map(function (s) { return s.slice(0, 100); });
+      if (id.topic || (id.structures && id.structures.length)) d.identified = id;
+    }
+    if (Array.isArray(res.candidateChapters)) d.candidateChapters = res.candidateChapters.filter(function (s) { return typeof s === 'string'; }).slice(0, 5).map(function (s) { return s.slice(0, 60); });
+    if (Array.isArray(res.unverifiedNotes)) d.unverifiedNotes = res.unverifiedNotes.filter(function (s) { return typeof s === 'string'; }).slice(0, 10).map(function (s) { return s.slice(0, 300); });
+    if (Array.isArray(res.flags)) d.flags = res.flags.filter(function (s) { return typeof s === 'string'; }).slice(0, 10).map(function (s) { return s.slice(0, 40); });
+    if (Array.isArray(res.changes)) { var ch2 = sanitizeChanges(res.changes); if (ch2.length) d.changes = ch2; }
+    if (Array.isArray(res.breaks)) {
+      d.breaks = res.breaks.slice(0, 10).map(function (b) {
+        if (!b || typeof b !== 'object') return null;
+        return { type: typeof b.type === 'string' ? b.type.slice(0, 60) : '', proof: typeof b.proof === 'string' ? b.proof.slice(0, 1000) : '' };
+      }).filter(function (b) { return b && (b.type || b.proof); });
+    }
+    if (Array.isArray(res.perQuestion)) {
+      var pq = res.perQuestion.slice(0, 100).map(function (e) { return sanitizePerQuestionSummary(e); }).filter(function (e) { return !!e; });
+      if (pq.length) d.perQuestion = pq;
+    }
+    return Object.keys(d).length ? d : null;
+  }
+  /* Per-question summary (decision 11): the reporter's perQuestion
+   * entry for this question is stored on the question's own bank
+   * record and mirrored into the overall report (the reporter's
+   * run-log row carries the same summary in its details). */
+  function storePerQuestionSummary(q, result) {
+    if (!q || !result || !Array.isArray(result.perQuestion)) return false;
+    var entry = null;
+    result.perQuestion.forEach(function (e) { if (e && e.qid === q.qid) entry = e; });
+    var summary = sanitizePerQuestionSummary(entry);
+    if (!summary) return false;
+    q.perQuestion = summary;
+    saveState();
+    return true;
+  }
   function recordAgentRun(agentId, qid, outcome) {
     var a = AGENTS_UI.find(function (x) { return x.id === agentId; });
     if (!a || !qid) return false;
@@ -2013,7 +2115,11 @@
       serverMs: typeof (outcome && outcome.serverMs) === 'number' ? outcome.serverMs : null,
       costUsd: typeof (outcome && outcome.costUsd) === 'number' ? outcome.costUsd : 0,
       usage: usage,
-      crosscheck: crosscheck
+      crosscheck: crosscheck,
+      // Sanitized new fields from the approved prompts (status,
+      // verified, solutionVerified, changes, perQuestion, ...) — the
+      // raw result object is never stored.
+      details: sanitizeRunDetails(outcome)
     };
     agentRuns.unshift(row);
     if (agentRuns.length > AGENT_RUNS_MAX) agentRuns.length = AGENT_RUNS_MAX;
@@ -2033,7 +2139,7 @@
         if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
         return;
       }
-      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck) });
+      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck), details: sanitizeRunDetails(e) });
       changed = true;
     });
     if (changed) {
@@ -2049,7 +2155,7 @@
     if (!s || typeof s.pushAgentRun !== 'function') return;
     agentRuns.forEach(function (r) {
       if (r.id && r.id.charAt(0) === 'u') {
-        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage, crosscheck: r.crosscheck || null }); } catch (e) {}
+        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage, crosscheck: r.crosscheck || null, details: r.details || null }); } catch (e) {}
       }
     });
   }
@@ -2107,9 +2213,26 @@
     if (code === 'auth/too-many-requests') return 'محاولات كتير — استنى شوية وحاول تاني.';
     return 'تعذر تسجيل دخول الأدمن' + (code ? ' (' + code + ')' : '') + ' — تحقق من الاتصال وحاول تاني.';
   }
+  /* Review gate (decision 10): no question reaches 'reported' or
+   * 'done' without the general-reviewer's recommendation (pipeline
+   * stage 'review' — the brief was prepared for Muse) AND human
+   * approval (q.approved in the review screen). The Worker cannot
+   * enforce this (it never sets stages); the site is the only place
+   * stages are set, so setPipeline is the gate. Earlier stages are
+   * not gated: the agents' own verdicts (needsHuman / low confidence
+   * / verified false / a skeptic break) already route a question to
+   * a human. Returns false when the gate blocks the move. */
+  function reviewGateAllows(q, stage) {
+    if (stage !== 'reported' && stage !== 'done') return true;
+    if (!q.approved) return false;
+    var st = q.pipeline && q.pipeline.stage;
+    if (stage === 'reported') return st === 'review';
+    return st === 'reported';
+  }
   function setPipeline(qid, stage, agent, confidence) {
     var q = state.questions.find(function (x) { return x.qid === qid; });
     if (!q || !PIPELINE_LABEL[stage]) return false;
+    if (!reviewGateAllows(q, stage)) return false;
     q.pipeline = { stage: stage, agent: agent || '', confidence: typeof confidence === 'number' ? confidence : 0, ts: Date.now() };
     saveState();
     renderPipeline();
@@ -2131,6 +2254,11 @@
   }
   var AUDIT_DECISION_LABEL = { accept: 'قبل', reject: 'رفض', return: 'رجّع', human: 'للبشري' };
   var AGENT_RUN_DECISION_LABEL = { ok: 'نجح', error: 'فشل', human: 'للبشري' };
+  // Arabic labels for the approved prompts' status / verified fields
+  // (shared by the expanded run row and the per-question summary).
+  var RUN_STATUS_LABEL = { draft: 'مسودة', 'in-review': 'قيد المراجعة', verified: 'تم التحقق', unverified: 'غير موثّق', 'needs-human': 'محتاج بشري', approved: 'معتمد', removed: 'محذوف', 'extracted-raw': 'مستخرج خام' };
+  var VERIFIED_LABEL = { source: 'المصدر', duplicate: 'التكرار', curriculum: 'المنهج', wording: 'الصياغة', options: 'الاختيارات' };
+  var VERIFICATION_LABEL = { curriculum: 'من المنهج (الكتاب + الملاحظات)', 'source-key': 'من مفتاح إجابة المصدر', none: 'غير موثّق' };
   /* ---------- run-log filters (agents page) ----------
    * The log is filtered by re-rendering from agentRuns (not by hiding
    * rows): status (all/ok/fail), agent (card click), search text.
@@ -2208,6 +2336,37 @@
     return '<div style="margin-top:8px"><b>مقارنة بين مزودين:</b> ' + agreeBadge + legs +
       '<span class="lg-detail">' + esc(note) + '</span></div>';
   }
+  /* Expanded run row: the approved prompts' new fields — the status,
+   * what was verified, whether the solution was confirmed, the
+   * changes — rendered from the sanitized details, all escaped. */
+  function runDetailsHtml(d) {
+    if (!d || typeof d !== 'object') return '';
+    var lines = [];
+    if (d.status) lines.push('الحالة: ' + (RUN_STATUS_LABEL[d.status] || d.status));
+    if (d.limb || d.chapter) lines.push('التصنيف: ' + [d.limb, d.chapter].filter(Boolean).join(' / '));
+    if (d.identified && (d.identified.topic || (d.identified.structures && d.identified.structures.length))) {
+      lines.push('السؤال عن: ' + [d.identified.topic, (d.identified.structures || []).join('، ')].filter(Boolean).join(' — '));
+    }
+    if (d.candidateChapters && d.candidateChapters.length) lines.push('شابترات مرشحة: ' + d.candidateChapters.join('، '));
+    if (typeof d.verified === 'boolean') lines.push('موثّق: ' + (d.verified ? 'أيوه' : 'لأ — يروح لبشري'));
+    if (d.verified && typeof d.verified === 'object') {
+      var parts = Object.keys(d.verified).map(function (k) { return (VERIFIED_LABEL[k] || k) + ' ' + (d.verified[k] ? '✓' : '✗'); });
+      if (parts.length) lines.push('تم التحقق من: ' + parts.join(' · '));
+    }
+    if (d.verification) lines.push('طريقة التوثيق: ' + (VERIFICATION_LABEL[d.verification] || d.verification));
+    if (typeof d.solutionVerified === 'boolean') lines.push('الحل مؤكد: ' + (d.solutionVerified ? 'أيوه' : 'لأ — الحل غير مؤكد'));
+    if (d.answer) lines.push('الإجابة المقترحة: ' + d.answer);
+    if (d.curriculumRef) lines.push('المرجع: ' + d.curriculumRef);
+    if (d.originalFile && d.originalFile !== 'unknown') lines.push('الملف الأصلي: ' + d.originalFile);
+    if (d.sourceType && d.sourceType !== 'unknown') lines.push('نوع المصدر: ' + d.sourceType);
+    if (d.duplicateOf) lines.push('تكرار لـ: ' + d.duplicateOf);
+    if (d.unverifiedNotes && d.unverifiedNotes.length) lines.push('مش موثّق: ' + d.unverifiedNotes.join('؛ '));
+    if (d.flags && d.flags.length) lines.push('علامات: ' + d.flags.join('، '));
+    if (d.breaks && d.breaks.length) lines.push('كسر: ' + d.breaks.map(function (b) { return (b.type ? b.type + ': ' : '') + b.proof; }).join('؛ '));
+    if (d.changes && d.changes.length) lines.push('التعديلات: ' + d.changes.map(function (c) { return c.what + (c.why ? ' (' + c.why + ')' : ''); }).join('؛ '));
+    if (!lines.length) return '';
+    return lines.map(function (l) { return '<span class="lg-detail">' + esc(l) + '</span>'; }).join('');
+  }
   function agentRunsHtml() {
     var rows = filteredAgentRuns();
     if (!rows.length) return '';
@@ -2234,6 +2393,7 @@
         '<span class="mono">' + runCostText(r) + '</span>' +
         '</summary>' +
         '<div class="run-detail">' + esc(r.reason || 'من غير سبب مكتوب') +
+        runDetailsHtml(r.details) +
         '<span class="lg-detail">المزوّد: ' + esc(r.provider || '—') + ' · النموذج: ' + esc(r.model || '—') + ' · ' + tokens + '</span>' +
         crosscheckHtml(r.crosscheck) + '</div></details>';
     }).join('');
@@ -3562,6 +3722,24 @@
     updateFocusProgress();
     renderComments();
   }
+  /* Per-question summary (decision 11): the reporter's summary for
+   * this question, stored on the question's bank record. */
+  function perQuestionSummaryHtml(pq) {
+    if (!pq || typeof pq !== 'object') return '';
+    var lines = [];
+    if (pq.status) lines.push('الحالة: ' + (RUN_STATUS_LABEL[pq.status] || pq.status));
+    if (pq.classification) lines.push('التصنيف: ' + pq.classification);
+    if (pq.source) lines.push('المصدر: ' + pq.source);
+    if (pq.verified && typeof pq.verified === 'object') {
+      var parts = Object.keys(pq.verified).map(function (k) { return (VERIFIED_LABEL[k] || k) + ' ' + (pq.verified[k] ? '✓' : '✗'); });
+      if (parts.length) lines.push('تم التحقق من: ' + parts.join(' · '));
+    }
+    if (typeof pq.solutionConfirmed === 'boolean') lines.push('الحل مؤكد: ' + (pq.solutionConfirmed ? 'أيوه' : 'لأ — الحل غير مؤكد'));
+    if (pq.changes && pq.changes.length) lines.push('التعديلات: ' + pq.changes.map(function (c) { return c.what + (c.why ? ' (' + c.why + ')' : ''); }).join('؛ '));
+    if (pq.finalStatus) lines.push('الحالة النهائية: ' + (RUN_STATUS_LABEL[pq.finalStatus] || pq.finalStatus));
+    if (!lines.length) return '';
+    return '<h3>ملخص الوكلاء للسؤال</h3>' + lines.map(function (l) { return '<p class="muted">' + esc(l) + '</p>'; }).join('');
+  }
   function renderDetails(q) {
     var panel = $('detailsPanel');
     if (!detailsOpen) { panel.hidden = true; return; }
@@ -3582,7 +3760,7 @@
     ];
     panel.innerHTML = '<dl>' + rows.map(function (r) {
       return '<dt>' + esc(r[0]) + '</dt><dd>' + (r[1] ? esc(r[1]) : '—') + '</dd>';
-    }).join('') + '</dl>';
+    }).join('') + '</dl>' + perQuestionSummaryHtml(q.perQuestion);
   }
 
   function renderDup(q) {
@@ -4947,6 +5125,9 @@
     q.dupDecidedBy = q.dupDecidedBy || '';
     q.heldOut = !!q.heldOut;
     q.pipeline = q.pipeline || null;
+    // Per-question agent summary (decision 11): the reporter's summary
+    // for this question, stored on the question's own bank record.
+    q.perQuestion = q.perQuestion || null;
     q.module = q.module || currentModule;
     q.limb = (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL';
     q.approved = false; // imported questions always start unapproved (manual approval only)
@@ -5234,6 +5415,19 @@
     _testLogAudit: logAudit,
     _testLogAgentRun: recordAgentRun,
     _testRunReasonFromResponse: runReasonFromResponse,
+    // Test hook: store a reporter per-question summary on a question
+    // (same path runAgentOnCurrent uses) and re-render its details.
+    _testSetPerQuestion: function (qid, summary) {
+      var q = state.questions.find(function (x) { return x.qid === qid; });
+      if (!q) return false;
+      var s = sanitizePerQuestionSummary(summary);
+      if (!s) return false;
+      q.perQuestion = s;
+      saveState();
+      renderDetails(q);
+      return true;
+    },
+    _testJumpToQid: jumpToQid,
     _testAgentRuns: function () { return agentRuns.slice(); },
     _testSetAgentRunsUnavailable: function (v) { agentRunsUnavailable = !!v; renderAgents(); },
     _testIsAdminUser: isAdminUser,

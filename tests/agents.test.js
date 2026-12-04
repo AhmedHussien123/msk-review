@@ -179,9 +179,32 @@ check('guard buttons render disabled without admin or loaded status', grBody.len
 check('run reason helper prefers reason, then report, then break proofs', appSrc.includes('function runReasonFromResponse') && appSrc.includes('data.reason') && appSrc.includes('res.report') && appSrc.includes('res.breaks') && appSrc.includes('proofs.join'));
 check('run completion passes the Worker result through', appSrc.includes('result: data && data.result'));
 check('run log entry stores the derived reason', appSrc.includes('reason: runReasonFromResponse(outcome)'));
-check('run log entry stores no raw result object (schema unchanged)', recBody.indexOf('result:') === -1, String(recBody.length));
+check('run log entry stores no raw result object (sanitized details only)', recBody.indexOf('result:') === -1 && recBody.indexOf('details: sanitizeRunDetails(outcome)') !== -1, String(recBody.length));
 check('cross-check legs derive their reason the same way', appSrc.includes('clean.reason = runReasonFromResponse(leg)'));
 check('expanded row still escapes the reason and keeps the old note fallback', appSrc.includes("esc(r.reason || 'من غير سبب مكتوب')"));
+
+// Approved agent prompts (section 39): the draft prompts are wired
+// into the Worker verbatim with the shared block + decision memory,
+// the new output fields are stored and displayed, the review gate is
+// enforced in code, and per-question summaries live on the question.
+check('shared block opens every prompt (11 rules, advise-only)', workerSrc.includes('You ADVISE ONLY') && workerSrc.includes('never approve,') && workerSrc.includes('never invent a reference') && workerSrc.includes('Agreement between two models is agreement') && workerSrc.includes('consult the decision-memory rules') && (workerSrc.match(/buildPrompt\('/g) || []).length === 6);
+check('decision-memory rules are injected into the prompts (DM-001–DM-007)', workerSrc.includes('DECISION_MEMORY') && workerSrc.includes('DM-001') && workerSrc.includes('DM-007') && workerSrc.includes('dmRulesText') && workerSrc.includes('NOT trusted') && workerSrc.includes('Mechanical PDF extraction with regex is REJECTED'));
+check('extractor prompt is the approved draft (text + filename, extracted-raw)', workerSrc.includes('extracted-raw') && workerSrc.includes("input.originalFile || 'unknown'") && workerSrc.includes('missing-option') && workerSrc.includes('cut by the question text itself'));
+check('classifier prompt is the approved draft (identified, candidate chapters, UL chapters)', workerSrc.includes('candidateChapters') && workerSrc.includes('identified') && workerSrc.includes('Nerve injuries go in the last chapter') && workerSrc.includes('Embryology has NO separate chapter'));
+check('source-reviewer prompt is the approved draft (original file, unverified notes)', workerSrc.includes('unverifiedNotes') && workerSrc.includes('"originalFile"') && workerSrc.includes('never invent a file'));
+check('solver prompt is the approved draft (verification, untrusted key, changes)', workerSrc.includes('"verification"') && workerSrc.includes('curriculumRef') && workerSrc.includes('"source-key"') && workerSrc.includes('UNTRUSTED') && workerSrc.includes('Never guess'));
+check('skeptic prompt is the approved draft (breaks the solution, solutionVerified)', workerSrc.includes('unsupported-or-wrong-answer') && workerSrc.includes('unverified-solution') && workerSrc.includes('solutionVerified') && workerSrc.includes('re-solve it yourself'));
+check('reporter prompt is the approved draft (perQuestion + overall report)', workerSrc.includes('perQuestion') && workerSrc.includes('finalStatus') && workerSrc.includes('final report needs'));
+check('unverified or broken questions route to a human (decision 12)', workerSrc.includes('parsed.verified === false') && workerSrc.includes('parsed.solutionVerified === false') && workerSrc.includes("parsed.verdict === 'break'"));
+check('general-reviewer brief carries the decision-memory rules', workerSrc.includes('decisionMemoryRules: DECISION_MEMORY.map'));
+check('site passes original file + source type with every question (decision 6)', appSrc.includes('input.originalFile = q.sourceFile') && appSrc.includes('input.sourceType = q.sourceType'));
+check('run log stores the sanitized details and merges/backfills them', appSrc.includes('details: sanitizeRunDetails(outcome)') && appSrc.includes('details: sanitizeRunDetails(e)') && appSrc.includes('details: r.details || null'));
+check('expanded run row shows the status, what was verified and whether the solution was confirmed', appSrc.includes('runDetailsHtml(r.details)') && appSrc.includes('الحالة: ') && appSrc.includes('تم التحقق من: ') && appSrc.includes('الحل مؤكد: ') && appSrc.includes('التعديلات: '));
+check('review gate blocks reported/done without review + human approval (decision 10)', appSrc.includes('function reviewGateAllows') && appSrc.includes("stage !== 'reported' && stage !== 'done'") && appSrc.includes('if (!q.approved) return false') && appSrc.includes('if (!reviewGateAllows(q, stage)) return false'));
+check('reporter per-question summary is stored on the question record (decision 11)', appSrc.includes('function storePerQuestionSummary') && appSrc.includes('q.perQuestion = summary') && appSrc.includes('storePerQuestionSummary(q, data.result)') && appSrc.includes('q.perQuestion = q.perQuestion || null'));
+check('review screen shows the per-question summary in the details panel', appSrc.includes('perQuestionSummaryHtml(q.perQuestion)') && appSrc.includes('ملخص الوكلاء للسؤال'));
+const regExt = (agents.agents || []).find((a) => a.id === 'extractor');
+check('registry extractor input is text + original filename (decision 9)', !!regExt && regExt.input.indexOf('Text + original filename') !== -1);
 
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);
