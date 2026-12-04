@@ -6,7 +6,7 @@
   "name": "msk-review-static-site",
   "private": true,
   "scripts": {
-    "test": "node tests/smoke.test.js && node tests/agents.test.js"
+    "test": "node tests/smoke.test.js && node tests/agents.test.js && node tests/worker.test.mjs"
   },
   "version": "1.0.0"
 }

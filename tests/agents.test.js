@@ -70,6 +70,8 @@ check('worker handles all 7 agents', ['extractor', 'classifier', 'source-reviewe
 check('worker has no NOT_IMPLEMENTED_YET gate left', !workerSrc.includes('NOT_IMPLEMENTED_YET'));
 check('worker routes the general-reviewer brief to Muse (no model call)', workerSrc.includes('General Reviewer is Muse') && workerSrc.includes('general-reviewer'));
 check('worker enforces the confidence rule', workerSrc.includes('applyConfidenceRule') && workerSrc.includes('confidenceThreshold'));
+check('worker reads the GEMINI_API_KEY secret from env (fetch takes env)', workerSrc.includes('async fetch(request, env)') && workerSrc.includes('env.GEMINI_API_KEY'));
+check('worker supports the x-gemini-key header', workerSrc.includes("x-gemini-key"));
 check('worker enforces the emergency stop', workerSrc.includes('agentStopped') && workerSrc.includes('disabledAgents'));
 check('worker validates audit entries (reason required)', workerSrc.includes('validateAuditEntry') && workerSrc.includes('reason is required'));
 check('worker contains no API key literal', !/sk-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{10,}/.test(workerSrc));
