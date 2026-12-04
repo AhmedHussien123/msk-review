@@ -172,5 +172,16 @@ const grEnd = appSrc.indexOf('\n  function ', grStart + 10);
 const grBody = grStart !== -1 ? appSrc.slice(grStart, grEnd === -1 ? grStart + 3000 : grEnd) : '';
 check('guard buttons render disabled without admin or loaded status', grBody.length > 500 && grBody.indexOf('canAct') !== -1 && grBody.indexOf('disabled') !== -1, String(grBody.length));
 
+// Run-log reason (section 38): the expanded row shows the agent's
+// decision text — top-level reason, else the Reporter's report,
+// else the Skeptic's break proofs. Runs with no reason text (the
+// Extractor, and runs recorded before this change) keep the note.
+check('run reason helper prefers reason, then report, then break proofs', appSrc.includes('function runReasonFromResponse') && appSrc.includes('data.reason') && appSrc.includes('res.report') && appSrc.includes('res.breaks') && appSrc.includes('proofs.join'));
+check('run completion passes the Worker result through', appSrc.includes('result: data && data.result'));
+check('run log entry stores the derived reason', appSrc.includes('reason: runReasonFromResponse(outcome)'));
+check('run log entry stores no raw result object (schema unchanged)', recBody.indexOf('result:') === -1, String(recBody.length));
+check('cross-check legs derive their reason the same way', appSrc.includes('clean.reason = runReasonFromResponse(leg)'));
+check('expanded row still escapes the reason and keeps the old note fallback', appSrc.includes("esc(r.reason || 'من غير سبب مكتوب')"));
+
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);
