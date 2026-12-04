@@ -103,8 +103,9 @@ async function loadPage(port, seedStorage, opts) {
     check('light theme header is light (not dark)', themeVar(':root', '--topbar-bg') === '#dbe9f3', themeVar(':root', '--topbar-bg'));
     check('dark theme header is dark', themeVar('[data-theme="dark"]', '--topbar-bg') === '#0b1a26');
 
-    // --- 2. Dashboard: no contradiction (11/85 done = 13%, open issues listed) ---
-    check('progress is 13% (11/85 done), not 100%', $('progressText').textContent.indexOf('13') !== -1 && $('progressText').textContent.indexOf('11 من 85') !== -1, $('progressText').textContent);
+    // --- 2. Dashboard: no contradiction (0/85 source-backed = 0%; the
+    //     11 form-ready questions are all Missing a source answer) ---
+    check('progress is 0% (0/85 source-backed), not 100%', $('progressText').textContent.indexOf('0 من 85') !== -1 && $('progressText').textContent.indexOf('جاهز للتصدير (بمصدر)') !== -1, $('progressText').textContent);
     check('open issues list ARM-003 and ARM-011', $('openIssues').textContent.indexOf('ARM-003') !== -1 && $('openIssues').textContent.indexOf('ARM-011') !== -1, $('openIssues').textContent.trim().slice(0, 120));
     check('open issues list DG-BICEPS-ORIGIN undecided', $('openIssues').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1);
     check('needs-decision count is 4 (2 review + 2 undecided dup)', document.querySelectorAll('#counts .count')[2].textContent.indexOf('4') !== -1, document.querySelectorAll('#counts .count')[2].textContent);
@@ -159,9 +160,9 @@ async function loadPage(port, seedStorage, opts) {
     const previewHtml = $('wordPreview').innerHTML;
     check('Word preview excludes Removed ARM-001 stem', previewHtml.indexOf('The long head of the biceps brachii muscle arises') === -1);
     check('Word preview lists excluded ARM-001', previewHtml.indexOf('ARM-001') !== -1 && previewHtml.indexOf('استبعاد') !== -1, previewHtml.slice(0, 200));
-    check('Word preview names UL Questions file', previewHtml.indexOf('MSK_UL_Questions.docx') !== -1);
+    check('Word preview says nothing is source-backed yet', previewHtml.indexOf('لا توجد أسئلة جاهزة للتصدير بمصدر بعد') !== -1, previewHtml.slice(0, 200));
     click($('tabAnswers'));
-    check('Word preview names UL Answers file on Answers tab', $('wordPreview').innerHTML.indexOf('MSK_UL_Answers.docx') !== -1);
+    check('Answers preview also lists excluded ARM-001', $('wordPreview').innerHTML.indexOf('ARM-001') !== -1);
     check('Answers preview still excludes Removed ARM-001', $('wordPreview').innerHTML.indexOf('The long head of the biceps brachii muscle arises') === -1);
     click($('tabQuestions'));
     click($('wordCloseBtn'));
@@ -177,7 +178,7 @@ async function loadPage(port, seedStorage, opts) {
     check('question card shows lowercase options', $('questionCard').innerHTML.indexOf('opt-letter">a)</span>') !== -1, $('questionCard').innerHTML.slice(0, 200));
     click($('previewWordBtn'));
     const previewHtml2 = $('wordPreview').innerHTML;
-    check('Word preview uses lowercase options', previewHtml2.indexOf('>a) ') !== -1 && previewHtml2.indexOf('>A) ') === -1, previewHtml2.slice(0, 200));
+    check('Word preview has no questions to render lowercase options in yet', previewHtml2.indexOf('لا توجد أسئلة جاهزة للتصدير بمصدر بعد') !== -1, previewHtml2.slice(0, 200));
     click($('wordCloseBtn'));
     // Fake the docx library: capture every Paragraph/TextRun text that
     // would go into the .docx, without ever triggering a download.
@@ -195,7 +196,7 @@ async function loadPage(port, seedStorage, opts) {
     };
     click($('downloadWordBtn'));
     await sleep(50);
-    check('.docx content uses lowercase options', docxTexts.some(function (t) { return t.indexOf('a) ') === 0; }) && !docxTexts.some(function (t) { return /^[A-F]\) /.test(t); }), docxTexts.slice(0, 6).join(' | '));
+    check('.docx export is empty while nothing is source-backed', docxTexts.length === 0 && $('wordStatus').textContent.indexOf('جاهزة بمصدر') !== -1, $('wordStatus').textContent.slice(0, 120));
     window.docx = undefined;
 
     // --- 7c. مرور flag: toggle, badge, filter, dashboard count, edit checkbox ---
@@ -448,13 +449,14 @@ async function loadPage(port, seedStorage, opts) {
     //     Word export excludes not-ready, empty-search Edit, RTL,
     //     theme label, loading gate, typed confirm + auto snapshots ---
     // Note: sections 9+ run on the RELOADED page (dom2/w2). State here:
-    // 85 questions, 15 approved, 11 ready, 4 approved-but-not-ready
+    // 85 questions, 15 approved, 0 source-backed ready, 11 form-ready
+    // (all Missing a source answer), 4 approved-but-not-ready
     // (ARM-001/009 dup-undecided + ARM-003/011 Needs Review); ARM-003's
     // source answer was edited to B/Wrong in section 9.
     const keyNew = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
     const tiles2 = d2.querySelectorAll('#counts .count');
-    check('headline is جاهز للتصدير 11/85, not a contradiction', $2('progressText').textContent.indexOf('جاهز للتصدير: 11 من 85') !== -1 && $2('progressText').textContent.indexOf('(منها 11 جاهزة، و 4 فيها مشاكل مفتوحة)') !== -1, $2('progressText').textContent);
-    check('dashboard has a جاهز للتصدير tile with 11', tiles2.length === 10 && tiles2[9].textContent.indexOf('جاهز للتصدير') !== -1 && tiles2[9].textContent.indexOf('11') !== -1, tiles2.length + ' tiles');
+    check('headline is جاهز للتصدير (بمصدر) 0/85, with the form-ready split', $2('progressText').textContent.indexOf('جاهز للتصدير (بمصدر): 0 من 85') !== -1 && $2('progressText').textContent.indexOf('(منها 0 جاهزة بمصدر، و 11 جاهزة شكلاً لكن ناقصها مصدر إجابة، و 4 فيها مشاكل مفتوحة)') !== -1, $2('progressText').textContent);
+    check('dashboard has a جاهز للتصدير tile with 0 and a form-ready tile with 11', tiles2.length === 11 && tiles2[9].textContent.indexOf('جاهز للتصدير') !== -1 && tiles2[10].textContent.indexOf('جاهز شكلاً') !== -1 && tiles2[10].textContent.indexOf('11') !== -1, tiles2.length + ' tiles');
     check('open issues surface approved-but-not-ready', $2('openIssues').textContent.indexOf('معتمدة لكن فيها مشاكل مفتوحة') !== -1 && $2('openIssues').textContent.indexOf('ARM-003') !== -1, $2('openIssues').textContent.slice(0, 200));
     // Card: not-ready badge + dir="ltr" on stem and options.
     setSearch2('ARM-003');
@@ -499,6 +501,7 @@ async function loadPage(port, seedStorage, opts) {
     click2($2('previewWordBtn'));
     check('Word preview meta says ready-only', $2('wordPreviewMeta').textContent.indexOf('جاهزة للتصدير') !== -1, $2('wordPreviewMeta').textContent.slice(0, 120));
     check('Word preview warns about not-ready approved questions', $2('wordPreview').innerHTML.indexOf('معتمدة لكن فيها مشاكل مفتوحة') !== -1 && $2('wordPreview').innerHTML.indexOf('ARM-003') !== -1);
+    check('Word preview warns the form-ready group is excluded for missing source', $2('wordPreview').innerHTML.indexOf('ناقصها مصدر إجابة') !== -1, $2('wordPreview').innerHTML.slice(0, 200));
     check('Word preview excludes the ARM-003 stem', $2('wordPreview').innerHTML.indexOf('Which of the following regarding cubital fossa is INCORRECT') === -1);
     click2($2('wordCloseBtn'));
     // Same at the .docx generation level (fake docx library).
@@ -517,7 +520,7 @@ async function loadPage(port, seedStorage, opts) {
     click2($2('downloadWordBtn'));
     await sleep(50);
     check('.docx export excludes not-ready ARM-003 stem', !docxTexts2.some(function (t) { return t.indexOf('cubital fossa is INCORRECT') !== -1; }), docxTexts2.slice(0, 4).join(' | '));
-    check('.docx export still includes a ready question', docxTexts2.some(function (t) { return t.indexOf('One of the following is correct regarding the brachial artery:') !== -1; }));
+    check('.docx export includes NO question while every source answer is Missing', !docxTexts2.some(function (t) { return t.indexOf('One of the following is correct regarding the brachial artery:') !== -1; }), docxTexts2.slice(0, 4).join(' | '));
     w2.docx = undefined;
     // Theme button names the CURRENT mode.
     check('theme button names the current mode (dark)', $2('themeBtn').textContent.indexOf('غامق') !== -1, $2('themeBtn').textContent);
@@ -603,7 +606,7 @@ async function loadPage(port, seedStorage, opts) {
     const key2 = (k, opts) => d2.dispatchEvent(new w2.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
     // Dashboard hero numbers match the hidden compat tiles.
     check('new UI: hero ready/total match the tiles', $2('readyNum').textContent === String(tileNum(9)) && $2('totalNum').textContent === String(tileNum(0)), $2('readyNum').textContent + '/' + $2('totalNum').textContent);
-    check('new UI: dashboard review count is total-ready', $2('reviewNum').textContent === String(tileNum(0) - tileNum(9)), $2('reviewNum').textContent);
+    check('new UI: dashboard review count is needsDecision (74), not total-ready (85)', $2('reviewNum').textContent === String(w2.MSK_APP._testCounts().needsDecision) && $2('reviewNum').textContent === '74', $2('reviewNum').textContent);
     check('new UI: chapter bars render', d2.querySelectorAll('#chapterBars .bar-row').length >= 5, String(d2.querySelectorAll('#chapterBars .bar-row').length));
     check('new UI: decision queue lists open issues', d2.querySelectorAll('#queueList .queue-item').length > 0 && $2('queueList').textContent.indexOf('محتاجة مراجعة') !== -1, $2('queueList').textContent.slice(0, 120));
     // Sidebar nav switches views.
@@ -612,9 +615,9 @@ async function loadPage(port, seedStorage, opts) {
     check('new UI: review list renders every question', d2.querySelectorAll('#qList .qitem').length === tileNum(0), String(d2.querySelectorAll('#qList .qitem').length));
     check('new UI: list rows show chapter chips', !!d2.querySelector('#qList .qitem .qchap .chip') && d2.querySelector('#qList .qitem .qchap').textContent.trim().length > 0);
     // Status seg counts match the tiles; clicking filters the list.
-    check('new UI: ready seg lists the ready questions', (function () {
+    check('new UI: ready seg lists the source-backed ready questions (0 here)', (function () {
       click2(d2.querySelector('#statusSeg button[data-s="ready"]'));
-      return d2.querySelectorAll('#qList .qitem').length === tileNum(9);
+      return d2.querySelectorAll('#qList .qitem').length === tileNum(9) && tileNum(9) === 0;
     })(), String(d2.querySelectorAll('#qList .qitem').length));
     check('new UI: review seg lists the Needs Review questions', (function () {
       click2(d2.querySelector('#statusSeg button[data-s="review"]'));
@@ -697,20 +700,21 @@ async function loadPage(port, seedStorage, opts) {
     check('dup type: set back to angle', !!d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-dtype="angle"].primary'));
     // Keep/Remove flow on DG-BICEPS-ORIGIN.
     const readyBeforeDup = tileNum(9);
+    const formReadyBeforeDup = tileNum(10);
     click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-keep="ARM-001"]'));
     check('dup decision: summary turns green after Keep', d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').classList.contains('green') && d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').textContent.indexOf('ARM-001 يفضل') !== -1, d2.querySelector('#dup-group-DG-BICEPS-ORIGIN .dup-summary').textContent);
     check('dup decision: confirm enabled after Keep', d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]').disabled === false);
     click2(d2.querySelector('#dup-group-DG-BICEPS-ORIGIN [data-confirm-gid]'));
     check('dup decision: BICEPS leaves the view (5 groups left)', d2.querySelectorAll('#dupList .dup-group').length === 5, String(d2.querySelectorAll('#dupList .dup-group').length));
     check('dup decision: nav badge drops to 5', $2('navDup').textContent === '5', $2('navDup').textContent);
-    check('dup decision: ready count rises by 2 (both members unblocked)', tileNum(9) === readyBeforeDup + 2, String(tileNum(9)) + ' vs ' + readyBeforeDup);
+    check('dup decision: form-ready count rises by 2 (both members unblocked), source-backed ready stays 0', tileNum(10) === formReadyBeforeDup + 2 && tileNum(9) === readyBeforeDup && tileNum(9) === 0, String(tileNum(10)) + ' vs ' + formReadyBeforeDup);
     // Report panel lists the decision.
     click2(d2.querySelector('[data-view="report"]'));
     click2($2('editReportBtn'));
     check('dup report: panel lists the BICEPS decision row', $2('editReport').textContent.indexOf('قرارات مجموعات التكرار') !== -1 && $2('editReport').textContent.indexOf('DG-BICEPS-ORIGIN') !== -1 && $2('editReport').textContent.indexOf('ARM-001') !== -1 && $2('editReport').textContent.indexOf('Keep') !== -1 && $2('editReport').textContent.indexOf('نفس الفكرة بزاوية مختلفة') !== -1, $2('editReport').textContent.slice(0, 300));
     // Word export: kept question in, removed question out.
     click2($2('previewWordBtn'));
-    check('dup decision: Word preview keeps ARM-001, excludes ARM-009', $2('wordPreview').innerHTML.indexOf('The long head of the biceps brachii muscle arises') !== -1 && $2('wordPreview').innerHTML.indexOf('The supraglenoid tubercle serves as an attachment') === -1);
+    check('dup decision: Word preview still excludes ARM-001 (form-ready but no source answer)', $2('wordPreview').innerHTML.indexOf('The long head of the biceps brachii muscle arises') === -1 && $2('wordPreview').innerHTML.indexOf('The supraglenoid tubercle serves as an attachment') === -1);
     click2($2('wordCloseBtn'));
     // «دول مش تكرار» on DG-IBW1-AXILLARY-ARTERY.
     click2(d2.querySelector('[data-view="duplicates"]'));
@@ -1008,10 +1012,10 @@ async function loadPage(port, seedStorage, opts) {
     check('modal titles clear the × button (56px inline-start padding)', !!wordH3 && w8.getComputedStyle(wordH3).getPropertyValue('padding-inline-start') === '56px', wordH3 && w8.getComputedStyle(wordH3).getPropertyValue('padding-inline-start'));
     check('word modal title exists for the rule to protect', !!wordH3, wordH3 && wordH3.textContent);
     var head8 = d8.getElementById('progressText').textContent;
-    check('headline states the approved split (11 ready + 4 with issues)', head8.indexOf('(منها 11 جاهزة، و 4 فيها مشاكل مفتوحة)') !== -1, head8);
-    var split8 = head8.match(/منها (\d+) جاهزة، و (\d+) فيها مشاكل مفتوحة/);
+    check('headline states the approved split (0 source-backed + 11 form-ready + 4 with issues)', head8.indexOf('(منها 0 جاهزة بمصدر، و 11 جاهزة شكلاً لكن ناقصها مصدر إجابة، و 4 فيها مشاكل مفتوحة)') !== -1, head8);
+    var split8 = head8.match(/منها (\d+) جاهزة بمصدر، و (\d+) جاهزة شكلاً لكن ناقصها مصدر إجابة، و (\d+) فيها مشاكل مفتوحة/);
     var appr8 = head8.match(/المعتمدة: (\d+) من/);
-    check('headline split adds up to the approved count', !!split8 && !!appr8 && (+split8[1] + +split8[2]) === +appr8[1], head8);
+    check('headline split adds up to the approved count', !!split8 && !!appr8 && (+split8[1] + +split8[2] + +split8[3]) === +appr8[1], head8);
     // 20. Focus mode (mobile review): toggle, filters sheet, progress,
     //     review-only scope, remembered preference.
     var cssText = fs.readFileSync(path.join(ROOT, 'styles.css'), 'utf8');
@@ -1256,6 +1260,78 @@ async function loadPage(port, seedStorage, opts) {
     $16('moduleFilter').value = 'MSK';
     $16('moduleFilter').dispatchEvent(new w16.Event('change', { bubbles: true }));
     check('switching back to MSK restores the 85 MSK questions', total16() === '85' && w16.MSK_APP._testCurrentModule() === 'MSK', total16());
+
+    // 29. Source-gated ready + distinct count labels (fixes 2026-12-04).
+    //     Live bank: 85 questions, all sourceAnswerStatus 'Missing', yet
+    //     84 approved / 63 form-ready. Seed bank here: 85, 15 approved,
+    //     11 form-ready, 0 source-backed.
+    const dom17 = await loadPage(port, {}, { skipGate: true });
+    const w17 = dom17.window; const d17 = w17.document;
+    errors = errors.concat(dom17._errors);
+    const $17 = (id) => d17.getElementById(id);
+    const click17 = (el) => el.dispatchEvent(new w17.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const setSearch17 = (v) => {
+      const inp = $17('searchInput'); inp.value = v;
+      inp.dispatchEvent(new w17.Event('input', { bubbles: true }));
+    };
+    const c17 = () => w17.MSK_APP._testCounts();
+    check('source gating: ready is 0, form-ready is 11, missing-source is 11', c17().ready === 0 && c17().formReady === 11 && c17().readyMissingSource === 11, JSON.stringify(c17()));
+    check('source gating: every seed question lacks a source answer', c17().sourceMissing === 85, String(c17().sourceMissing));
+    check('source gating: approval is separate from ready (15 approved, 0 ready)', c17().approved === 15 && c17().ready === 0, String(c17().approved) + '/' + String(c17().ready));
+    check('count labels: dashboard says محتاجة قرار, review seg says محتاج مراجعة', $17('reviewNum').closest('.stat').textContent.indexOf('محتاجة قرار') !== -1 && d17.querySelector('#statusSeg button[data-s="review"]').textContent.indexOf('محتاج مراجعة') !== -1, $17('reviewNum').closest('.stat').textContent.slice(0, 60));
+    check('count labels: dashboard number is needsDecision (74), review seg is Needs Review (8)', $17('reviewNum').textContent === '74' && c17().needsDecision === 74 && c17().needsReview === 8, $17('reviewNum').textContent + ' / ' + c17().needsReview);
+    check('count labels: dashboard breakdown adds up to needsDecision', (function () {
+      var b = w17.MSK_APP._testNeedsDecisionBreakdown();
+      return (b.unapproved + b.disputed + b.needsReview + b.dupOnly) === c17().needsDecision && $17('reviewSub').textContent.indexOf('محتاجة مراجعة') !== -1;
+    })(), $17('reviewSub').textContent);
+    check('card chip names the missing source, not ready', (function () {
+      setSearch17('ARM-002');
+      return $17('questionCard').textContent.indexOf('جاهز شكلاً') !== -1 && $17('questionCard').textContent.indexOf('ناقص مصدر الإجابة') !== -1;
+    })(), $17('questionCard').textContent.slice(0, 120));
+    // Recording a source answer makes that one question ready + exportable.
+    click17($17('editBtn'));
+    $17('editSourceAnswer').value = 'A';
+    $17('editSourceStatus').value = 'Correct';
+    $17('editForm').dispatchEvent(new w17.Event('submit', { bubbles: true, cancelable: true }));
+    await sleep(50);
+    check('recording a Correct source answer makes the question ready', c17().ready === 1 && c17().readyMissingSource === 10 && c17().formReady === 11, JSON.stringify(c17()));
+    click17($17('previewWordBtn'));
+    check('Word preview now includes the source-backed question', $17('wordPreview').innerHTML.indexOf('One of the following is correct regarding the brachial artery:') !== -1, $17('wordPreview').innerHTML.slice(0, 120));
+    check('Word preview meta counts the source-backed export', $17('wordPreviewMeta').textContent.indexOf('بمصدر') !== -1 && $17('wordPreviewMeta').textContent.indexOf('ناقصها مصدر إجابة') !== -1, $17('wordPreviewMeta').textContent.slice(0, 160));
+    check('Word preview names the UL Questions file for the source-backed export', $17('wordPreview').innerHTML.indexOf('MSK_UL_Questions.docx') !== -1, $17('wordPreview').innerHTML.slice(0, 120));
+    check('Word preview uses lowercase options', $17('wordPreview').innerHTML.indexOf('>a) ') !== -1 && $17('wordPreview').innerHTML.indexOf('>A) ') === -1, $17('wordPreview').innerHTML.slice(0, 200));
+    const docxTexts17 = [];
+    w17.docx = {
+      HeadingLevel: { HEADING_2: 'h2' },
+      Paragraph: function (opts) {
+        (opts.children || []).forEach(function (c) { if (c && c._text != null) docxTexts17.push(c._text); });
+        if (opts.text) docxTexts17.push(opts.text);
+        return {};
+      },
+      TextRun: function (opts) { this._text = opts.text; },
+      Document: function (opts) { this.sections = opts.sections; },
+      Packer: { toBlob: function () { return new Promise(function () {}); } }
+    };
+    click17($17('downloadWordBtn'));
+    await sleep(50);
+    check('.docx content uses lowercase options for the source-backed export', docxTexts17.some(function (t) { return t.indexOf('a) ') === 0; }) && !docxTexts17.some(function (t) { return /^[A-F]\) /.test(t); }), docxTexts17.slice(0, 6).join(' | '));
+    w17.docx = undefined;
+    click17($17('wordCloseBtn'));
+    // 'Wrong' is recorded but wrong: it must NOT make the question ready.
+    setSearch17('ARM-002');
+    click17($17('editBtn'));
+    $17('editSourceAnswer').value = 'A';
+    $17('editSourceStatus').value = 'Wrong';
+    $17('editForm').dispatchEvent(new w17.Event('submit', { bubbles: true, cancelable: true }));
+    await sleep(50);
+    check('a Wrong source answer does not make the question ready', c17().ready === 0 && c17().formReady === 11, JSON.stringify(c17()));
+    // 'Correct' with an empty source answer is still not a recorded source.
+    click17($17('editBtn'));
+    $17('editSourceAnswer').value = '';
+    $17('editSourceStatus').value = 'Correct';
+    $17('editForm').dispatchEvent(new w17.Event('submit', { bubbles: true, cancelable: true }));
+    await sleep(50);
+    check('Correct status with an empty source answer is still not ready', c17().ready === 0, JSON.stringify(c17()));
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

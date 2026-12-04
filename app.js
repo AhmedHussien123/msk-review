@@ -189,11 +189,53 @@
     if (q.heldOut) out.push('مستبعدة');
     return out;
   }
-  /* "جاهز للتصدير" = approved AND no open issue. This is the ONE
-   * number the dashboard leads with: "المعتمدة" alone used to count
-   * questions that still had open issues (85/85 approved with 8 still
-   * Needs Review), which made the counters contradict each other. */
-  function isReady(q) { return q.approved && !hasOpenIssue(q); }
+  /* Answer-source backing (fix 2026-12-04): a question is only
+   * source-backed when its source answer is RECORDED — status
+   * 'Correct' or 'Unverified' AND a non-empty sourceAnswer. 'Wrong'
+   * is recorded but wrong, so it never backs an export; 'Missing'
+   * (or an empty answer) is no source at all. All 85 seed questions
+   * are 'Missing', so nothing is source-backed until a reviewer
+   * records a source answer. */
+  function hasAnswerSource(q) {
+    var st = (q.sourceAnswerStatus || 'Missing').trim();
+    return (st === 'Correct' || st === 'Unverified') && !!(q.sourceAnswer && q.sourceAnswer.trim());
+  }
+  function hasSourceAndChapter(q) {
+    return !!(q.source && q.source.trim()) && displayChapter(q) !== 'غير مصنف';
+  }
+  /* "جاهز شكلاً" = the OLD ready definition: approved AND no open
+   * issue. It says nothing about the answer source — a question can
+   * be form-ready while its source answer is still 'Missing'. */
+  function isFormReady(q) { return q.approved && !hasOpenIssue(q); }
+  /* "جاهز للتصدير" = form-ready AND source-backed (recorded answer
+   * source + question source + a classified chapter). Approval is
+   * kept separate: approving a question never makes it ready, and
+   * losing source backing never un-approves it. This is the ONE
+   * number the dashboard leads with and the ONLY set Word export
+   * draws from. */
+  function isReady(q) { return isFormReady(q) && hasAnswerSource(q) && hasSourceAndChapter(q); }
+  /* Partition of needsDecision() into disjoint buckets (in this
+   * priority order: unapproved, then Disputed, then Needs Review,
+   * then duplicate-decision-only) so the dashboard breakdown adds
+   * up to the needsDecision total exactly, with no double-counting. */
+  function needsDecisionBreakdown() {
+    var b = { unapproved: 0, disputed: 0, needsReview: 0, dupOnly: 0 };
+    moduleQuestions().forEach(function (q) {
+      if (!needsDecision(q)) return;
+      if (!q.approved) b.unapproved++;
+      else if (q.reviewStatus === 'Disputed') b.disputed++;
+      else if (q.reviewStatus === 'Needs Review') b.needsReview++;
+      else b.dupOnly++;
+    });
+    return b;
+  }
+  /* Approved + form-ready but NOT source-backed: the group that used
+   * to be exported as "ready". Never exported as source-backed. */
+  function readyMissingSourceQuestions() {
+    return moduleQuestions().filter(function (q) {
+      return isFormReady(q) && !isReady(q) && q.keepDecision !== 'Remove';
+    });
+  }
 
   /* ---------- state ---------- */
   function seedState() {
@@ -1911,6 +1953,9 @@
       total: qs.length,
       approved: qs.filter(function (q) { return q.approved; }).length,
       ready: qs.filter(isReady).length,
+      formReady: qs.filter(isFormReady).length,
+      readyMissingSource: qs.filter(function (q) { return isFormReady(q) && !isReady(q); }).length,
+      sourceMissing: qs.filter(function (q) { return !hasAnswerSource(q); }).length,
       approvedNotReady: qs.filter(function (q) { return q.approved && hasOpenIssue(q); }).length,
       needsDecision: qs.filter(needsDecision).length,
       needsReview: qs.filter(function (q) { return q.reviewStatus === 'Needs Review'; }).length,
@@ -1945,7 +1990,8 @@
       ['محتاجة مراجعة', c.needsReview], ['متنازع عليها', c.disputed],
       ['مجموعات مكررة', c.dupGroups + ' (' + qCount(c.dupRows) + ')'],
       ['غير مصنف', c.unclassified], ['مستبعدة', c.heldOut], ['مرور', c.hardForReview],
-      ['جاهز للتصدير', c.ready]
+      ['جاهز للتصدير', c.ready],
+      ['جاهز شكلاً (ناقص مصدر إجابة)', c.readyMissingSource]
     ];
     $('counts').innerHTML = items.map(function (it) {
       return '<div class="count"><b>' + esc(it[1]) + '</b><span>' + esc(it[0]) + '</span></div>';
@@ -1960,9 +2006,9 @@
     // Name the two disjoint parts the approved total splits into, so the
     // tiles can't be mis-added (63 ready + 8 needs-review is NOT the
     // total — needs-review is one kind of open issue inside the 22).
-    $('progressText').textContent = 'جاهز للتصدير: ' + c.ready + ' من ' + c.total + ' (' + pct + '٪)' +
+    $('progressText').textContent = 'جاهز للتصدير (بمصدر): ' + c.ready + ' من ' + c.total + ' (' + pct + '٪)' +
       ' • المعتمدة: ' + c.approved + ' من ' + c.total +
-      ' (منها ' + c.ready + ' جاهزة، و ' + c.approvedNotReady + ' فيها مشاكل مفتوحة)';
+      ' (منها ' + c.ready + ' جاهزة بمصدر، و ' + c.readyMissingSource + ' جاهزة شكلاً لكن ناقصها مصدر إجابة، و ' + c.approvedNotReady + ' فيها مشاكل مفتوحة)';
     renderOpenIssues();
   }
   function renderOpenIssues() {
@@ -1978,6 +2024,11 @@
     // "ready" either, and they never reach the Word files.
     var notReady = state.questions.filter(function (q) { return q.approved && hasOpenIssue(q); }).map(function (q) { return q.qid; });
     if (notReady.length) parts.push('معتمدة لكن فيها مشاكل مفتوحة: ' + notReady.join('، '));
+    // Form-ready but missing a source answer: approved, no open issue,
+    // yet NOT ready for export. Count only (the list is long) — the
+    // Word preview names them individually.
+    var missingSrc = moduleQuestions().filter(function (q) { return isFormReady(q) && !isReady(q); }).length;
+    if (missingSrc) parts.push('جاهزة شكلاً لكن ناقصها مصدر إجابة: ' + missingSrc + ' (مش هتدخل الوورد لحد ما يتسجل مصدر الإجابة)');
     if (o.unapproved.length) parts.push(o.unapproved.join(' و ') + ' مش معتمدة');
     if (o.heldOut.length) parts.push(o.heldOut.join(' و ') + ' مستبعدة');
     if (!parts.length) {
@@ -2060,6 +2111,7 @@
   function statusOfQ(q) {
     if (isReady(q)) return 'ready';
     if (hasOpenIssue(q)) return 'review';
+    if (isFormReady(q)) return 'review'; // form-ready but no source answer: still needs work
     return 'pending';
   }
   function setBadge(id, n) {
@@ -2073,7 +2125,17 @@
     var c = counts();
     var rn = $('readyNum'); if (rn) rn.textContent = c.ready;
     var tn = $('totalNum'); if (tn) tn.textContent = c.total;
-    var rv = $('reviewNum'); if (rv) rv.textContent = c.total - c.ready;
+    // Dashboard "محتاجة قرار" = needsDecision (unapproved + Disputed +
+    // Needs Review + undecided duplicate decisions). It is NOT
+    // total-ready and NOT the Needs-Review status count — those are
+    // different numbers that used to share one label (fix 2026-12-04).
+    var rv = $('reviewNum'); if (rv) rv.textContent = c.needsDecision;
+    var rs = $('reviewSub');
+    if (rs) {
+      var bd = needsDecisionBreakdown();
+      rs.textContent = 'منها ' + bd.needsReview + ' محتاجة مراجعة · ' + bd.disputed + ' متنازع عليها · ' +
+        bd.unapproved + ' مش معتمدة · ' + bd.dupOnly + ' قرار تكرار';
+    }
     var hn = $('hardNum'); if (hn) hn.textContent = c.hardForReview;
     setBadge('navPending', c.total - c.ready);
     setBadge('navDup', c.dupGroups);
@@ -2159,9 +2221,13 @@
     // Export warning.
     var ew = $('exportWarn');
     if (ew) {
-      ew.innerHTML = c.ready < c.total
-        ? '<p class="excluded-note">لسه فيه ' + (c.total - c.ready) + ' سؤال مش جاهز — ملفات الوورد هتطلع من الجاهز بس (' + c.ready + ' سؤال).</p>'
-        : '<p class="open-issues done">كل الأسئلة جاهزة للتصدير ✓</p>';
+      if (c.readyMissingSource) {
+        ew.innerHTML = '<p class="excluded-note">⚠ ' + c.readyMissingSource + ' سؤال جاهز شكلاً لكن ناقصه مصدر إجابة — مش هيدخل ملفات الوورد لحد ما يتسجل مصدر الإجابة (حالة إجابة المصدر + إجابة المصدر + المصدر + الشابتر). الجاهز بمصدر: ' + c.ready + ' سؤال.</p>';
+      } else if (c.ready < c.total) {
+        ew.innerHTML = '<p class="excluded-note">لسه فيه ' + (c.total - c.ready) + ' سؤال مش جاهز — ملفات الوورد هتطلع من الجاهز بمصدر بس (' + c.ready + ' سؤال).</p>';
+      } else {
+        ew.innerHTML = '<p class="open-issues done">كل الأسئلة جاهزة للتصدير بمصدر ✓</p>';
+      }
     }
     renderActivity();
   }
@@ -2390,6 +2456,7 @@
       if (q.approved) chips += '<span class="chip green">معتمدة ✓</span>';
       else chips += '<span class="chip plain">غير معتمدة</span>';
       if (isReady(q)) chips += '<span class="chip green">جاهز للتصدير</span>';
+      else if (isFormReady(q)) chips += '<span class="chip amber">جاهز شكلاً — ناقص مصدر الإجابة</span>';
       else if (hasOpenIssue(q)) chips += '<span class="chip amber">محتاجة مراجعة</span>';
       if (q.approved && hasOpenIssue(q)) chips += '<span class="chip red">معتمدة لكن فيها مشاكل مفتوحة</span>';
       if (q.heldOut) chips += '<span class="chip red">مستبعدة</span>';
@@ -3333,12 +3400,24 @@
   }
   function wordHtml(qs, answersVersion) {
     var limbs = limbsIn(qs);
-    if (!limbs.length) return '<p class="empty">لا توجد أسئلة جاهزة للتصدير بعد.</p>';
     var html = '';
+    // Warnings come FIRST, before the empty check: with source gating
+    // the exportable set can be empty while excluded questions exist,
+    // and the reviewer must still see WHY nothing is exported.
+    if (!limbs.length) {
+      html += '<p class="empty">لا توجد أسئلة جاهزة للتصدير بمصدر بعد.</p>';
+    }
     var notReady = notReadyApproved();
     if (notReady.length) {
       html += '<p class="excluded-note">⚠ ' + qCount(notReady.length) + ' معتمدة لكن فيها مشاكل مفتوحة ولم تدخل ملفات الوورد: ' +
         esc(notReady.map(function (q) { return q.qid; }).join('، ')) + '. حلّ المشاكل وستدخل تلقائيًا في التصدير.</p>';
+    }
+    // Form-ready but missing a source answer: excluded from Word and
+    // named explicitly, so nobody mistakes them for source-backed.
+    var missingSrc = readyMissingSourceQuestions();
+    if (missingSrc.length) {
+      html += '<p class="excluded-note">⚠ ' + qCount(missingSrc.length) + ' جاهزة شكلاً لكن ناقصها مصدر إجابة ولم تدخل ملفات الوورد: ' +
+        esc(missingSrc.map(function (q) { return q.qid; }).join('، ')) + '. سجّل إجابة المصدر وحالتها (ومصدر السؤال وشابتره) وستدخل تلقائيًا في التصدير.</p>';
     }
     var excluded = excludedRemoved();
     if (excluded.length) {
@@ -3356,8 +3435,10 @@
     var limbs = limbsIn(qs);
     var files = limbs.map(function (l) { return wordFileName(l, false) + ' + ' + wordFileName(l, true); }).join('، ');
     var nr = notReadyApproved().length;
-    $('wordPreviewMeta').textContent = 'من الأسئلة الجاهزة للتصدير فقط (معتمدة وبدون مشاكل مفتوحة — ويُستبعد منها أي سؤال قراره Remove): ' + qCount(qs.length) +
+    var ms = readyMissingSourceQuestions().length;
+    $('wordPreviewMeta').textContent = 'من الأسئلة الجاهزة للتصدير بمصدر فقط (معتمدة وبدون مشاكل مفتوحة ومصدر إجابتها مسجَّل — ويُستبعد منها أي سؤال قراره Remove): ' + qCount(qs.length) +
       (nr ? ' • معتمدة لكن فيها مشاكل مفتوحة (مستبعدة من التصدير): ' + nr + '.' : '') +
+      (ms ? ' • جاهزة شكلاً لكن ناقصها مصدر إجابة (مستبعدة من التصدير): ' + ms + '.' : '') +
       ' الملفات: ' + (files || 'لا توجد ملفات بعد') + '. الترقيم يبدأ من 1 في كل شابتر. في نسخة الإجابات الإجابة الصحيحة باللون الأحمر فقط.';
     renderWordPreview();
     $('wordModal').hidden = false;
@@ -3424,10 +3505,13 @@
     }
   }
   function downloadWordFiles() {
-    var qs = wordQuestions();
+    var qs = wordQuestions(); // source-gated: isReady() requires a recorded answer source
     if (!qs.length) {
-      $('wordStatus').textContent = 'لا توجد أسئلة جاهزة للتصدير بعد — اعتمد أسئلة بدون مشاكل مفتوحة أولاً.';
-      toast('لا توجد أسئلة جاهزة للتصدير بعد');
+      var ms0 = readyMissingSourceQuestions().length;
+      $('wordStatus').textContent = ms0
+        ? 'لا توجد أسئلة جاهزة بمصدر بعد — فيه ' + ms0 + ' سؤال جاهز شكلاً لكن ناقصه مصدر إجابة؛ سجّل مصدر الإجابة أولاً قبل التصدير.'
+        : 'لا توجد أسئلة جاهزة للتصدير بعد — اعتمد أسئلة بدون مشاكل مفتوحة وسجّل مصدر إجابتها أولاً.';
+      toast('لا توجد أسئلة جاهزة بمصدر بعد');
       return;
     }
     var limbs = limbsIn(qs);
@@ -3448,6 +3532,8 @@
     if (excl.length) fmt += ' تم استبعاد ' + qCount(excl.length) + ' لأن قرارها Remove (' + excl.map(function (q) { return q.qid; }).join('، ') + ').';
     var nr = notReadyApproved();
     if (nr.length) fmt += ' تم استبعاد ' + qCount(nr.length) + ' معتمدة لكن فيها مشاكل مفتوحة (' + nr.map(function (q) { return q.qid; }).join('، ') + ').';
+    var ms2 = readyMissingSourceQuestions();
+    if (ms2.length) fmt += ' تم استبعاد ' + qCount(ms2.length) + ' جاهزة شكلاً لكن ناقصها مصدر إجابة (' + ms2.map(function (q) { return q.qid; }).join('، ') + ').';
     $('wordStatus').textContent = fmt + ' عدد الأسئلة: ' + qCount(qs.length) + ' (جاهزة للتصدير فقط).';
     toast(fmt);
   }
@@ -4005,6 +4091,11 @@
     _testSetAgentEnabled: setAgentEnabled,
     _testIsAgentEnabled: isAgentEnabled,
     _testAgentsList: function () { return AGENTS_UI; },
+    _testCounts: counts,
+    _testIsReady: isReady,
+    _testIsFormReady: isFormReady,
+    _testHasAnswerSource: hasAnswerSource,
+    _testNeedsDecisionBreakdown: needsDecisionBreakdown,
     _testSetModule: setModule,
     _testCurrentModule: function () { return currentModule; },
     _testAddComment: addComment,
