@@ -763,7 +763,7 @@ select option{ background:var(--surface2); color:var(--ink); }
  * mobile nav (all 11 destinations are in the menu). */
 .menu-toggle{ display:none; }
 @media (max-width:900px){
-  .sidebar{ position:static; height:auto; overflow:visible; border-inline-end:none; border-bottom:1px solid var(--line); padding:14px 16px; gap:12px; }
+  .sidebar{ display:flex; position:static; height:auto; overflow:visible; border-inline-end:none; border-bottom:1px solid var(--line); padding:14px 16px; gap:12px; }
   .sidebar .brand{ padding:0; border-bottom:0; margin-bottom:0; }
   .menu-toggle{
     display:inline-flex; align-items:center; justify-content:center; gap:8px;
