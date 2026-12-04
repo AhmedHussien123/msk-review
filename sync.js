@@ -151,6 +151,20 @@
          * Use fbDb.set(ref, value). */
         return fbDb.set(r, entry).then(function () { return r.key; });
       },
+      pushComment: function (entry) {
+        var r = fbDb.push(fbDb.ref(db, 'comments'));
+        return fbDb.set(r, entry).then(function () { return r.key; });
+      },
+      onComments: function (cb) {
+        fbDb.onValue(fbDb.query(fbDb.ref(db, 'comments'), fbDb.limitToLast(500)), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) {
+            var e = val[k] || {};
+            e.id = k;
+            return e;
+          }));
+        });
+      },
       onActivity: function (cb) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'activity'), fbDb.limitToLast(200)), function (snap) {
           var val = snap.val() || {};

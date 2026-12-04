@@ -1111,6 +1111,38 @@ async function loadPage(port, seedStorage, opts) {
     click11($11('mururBtn')); // unflag again
     check('murur list is empty again after unflagging', $11('mururList').textContent.indexOf('ARM-003') === -1, $11('mururList').textContent.slice(0, 60));
     setSearch11('');
+
+    // 24. In-question comments + per-reviewer progress (brainstorm phase 2).
+    const dom12 = await loadPage(port, {}, { skipGate: true });
+    const w12 = dom12.window; const d12 = w12.document;
+    errors = errors.concat(dom12._errors);
+    const $12 = (id) => d12.getElementById(id);
+    const click12 = (el) => el.dispatchEvent(new w12.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const setSearch12 = (v) => {
+      const inp = $12('searchInput'); inp.value = v;
+      inp.dispatchEvent(new w12.Event('input', { bubbles: true }));
+    };
+    check('comments panel exists on the review screen', !!$12('commentsList') && !!$12('commentInput') && !!$12('commentAddBtn'));
+    check('comments start empty on ARM-001', $12('commentsList').textContent.indexOf('لسه مفيش تعليقات') !== -1, $12('commentsList').textContent.slice(0, 60));
+    $12('commentInput').value = 'الصياغة دي ملتبسة — الخيار ب و ج شبه بعض.';
+    click12($12('commentAddBtn'));
+    check('added comment shows in the thread', $12('commentsList').textContent.indexOf('الصياغة دي ملتبسة') !== -1, $12('commentsList').textContent.slice(0, 80));
+    check('comment is persisted locally', (w12.localStorage.getItem('msk-review-comments-v1') || '').indexOf('الصياغة دي ملتبسة') !== -1);
+    $12('commentDecisionInput').value = 'نعدّل الصياغة قبل الاعتماد';
+    click12($12('commentResolveBtn'));
+    check('closing the thread shows the decision', !$12('commentClosedRow').hidden && $12('commentDecisionText').textContent.indexOf('نعدّل الصياغة') !== -1, $12('commentDecisionText').textContent);
+    check('comment form hides while the thread is closed', $12('commentForm').hidden === true);
+    click12($12('commentReopenBtn'));
+    check('reopening brings the form back', $12('commentForm').hidden === false && $12('commentClosedRow').hidden === true);
+    // Per-reviewer progress: empty at first, then one approval shows up.
+    click12(d12.querySelector('[data-view="dashboard"]'));
+    check('reviewer progress starts empty', $12('reviewerProgress').textContent.indexOf('لسه مفيش اعتمادات') !== -1, $12('reviewerProgress').textContent.slice(0, 60));
+    click12(d12.querySelector('[data-view="review"]'));
+    setSearch12('MSK-IBW1-001');
+    click12($12('approveBtn'));
+    check('approving logs an approve entry', $12('qidLabel').textContent === 'MSK-IBW1-001');
+    click12(d12.querySelector('[data-view="dashboard"]'));
+    check('reviewer progress shows the approver + count + chapter', $12('reviewerProgress').textContent.indexOf('1 اعتماد') !== -1 && $12('reviewerProgress').textContent.indexOf('مراجع') !== -1, $12('reviewerProgress').textContent.slice(0, 120));
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

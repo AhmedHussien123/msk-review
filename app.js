@@ -975,6 +975,7 @@
     if (s && typeof s.onActivity === 'function' && typeof s.onPinRequests === 'function') {
       try { s.onActivity(function (entries) { mergeActivity(entries); }); } catch (e) {}
       try { s.onPinRequests(function (entries) { mergePinReqs(entries); }); } catch (e) {}
+      try { if (typeof s.onComments === 'function') s.onComments(function (entries) { mergeComments(entries); }); } catch (e) {}
       return;
     }
     identityTries++;
@@ -1029,6 +1030,147 @@
     savePinReqs();
     renderActivity();
     renderProfile();
+  }
+
+  /* ---------- in-question comment threads (brainstorm phase 2) ----------
+   * A discussion lives on the question itself, not in Telegram: each
+   * question has a thread (list of comments + a closed flag + the final
+   * decision text). Closing a thread records the decision next to the
+   * comments, and logs it in the activity log. Storage mirrors the
+   * activity pattern: a localStorage key is primary; Firebase /comments
+   * is a sibling node (never inside /bank) via sync.js pushComment /
+   * onComments, so threads sync across the team. */
+  var COMMENTS_KEY = 'msk-review-comments-v1';
+  var comments = {}; // qid -> {list:[{id,by,text,time,ts,resolved,decision}], closed:bool, decision:''}
+  function loadComments() {
+    try { var raw = localStorage.getItem(COMMENTS_KEY); var c = raw ? JSON.parse(raw) : {}; comments = (c && typeof c === 'object') ? c : {}; }
+    catch (e) { comments = {}; }
+  }
+  function saveComments() {
+    try { localStorage.setItem(COMMENTS_KEY, JSON.stringify(comments)); } catch (e) { /* storage full/blocked */ }
+  }
+  function threadOf(qid) {
+    if (!comments[qid] || !Array.isArray(comments[qid].list)) comments[qid] = { list: [], closed: false, decision: '' };
+    return comments[qid];
+  }
+  function pushCommentRemote(row) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushComment === 'function') { try { s.pushComment(row); } catch (e) {} }
+  }
+  function addComment(qid, text) {
+    var t = threadOf(qid);
+    var row = { id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), qid: qid, by: reviewer || 'مراجع', text: text, time: nowTime(), ts: Date.now(), resolved: false, decision: '' };
+    t.list.push(row);
+    saveComments();
+    pushCommentRemote(row);
+    logActivity('كتب تعليق', qid, { type: 'comment', qid: qid });
+    renderComments();
+  }
+  function closeThread(qid, decision) {
+    var t = threadOf(qid);
+    t.closed = true; t.decision = decision || '';
+    var row = { id: 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), qid: qid, by: reviewer || 'مراجع', text: decision ? ('القرار: ' + decision) : 'النقاش اتقفل بدون قرار مكتوب', time: nowTime(), ts: Date.now(), resolved: true, decision: decision || '' };
+    t.list.push(row);
+    saveComments();
+    pushCommentRemote(row);
+    logActivity('قفل نقاش', decision ? decision : qid, { type: 'comment', qid: qid });
+    renderComments();
+  }
+  function reopenThread(qid) {
+    var t = threadOf(qid);
+    t.closed = false;
+    saveComments();
+    renderComments();
+  }
+  function mergeComments(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.qid || !e.text) return;
+      var t = threadOf(e.qid);
+      var dup = null;
+      t.list.forEach(function (c) { if (c.id === e.id || (c.ts === e.ts && c.by === e.by && c.text === e.text)) dup = c; });
+      if (dup) {
+        if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'c') { dup.id = e.id; changed = true; }
+        return;
+      }
+      t.list.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), by: e.by || 'مراجع', text: e.text, time: e.time || '', ts: e.ts || 0, resolved: !!e.resolved, decision: e.decision || '' });
+      if (e.decision) { t.closed = true; t.decision = e.decision; }
+      changed = true;
+    });
+    if (changed) {
+      Object.keys(comments).forEach(function (k) { comments[k].list.sort(function (a, b) { return (a.ts || 0) - (b.ts || 0); }); });
+      saveComments();
+      renderComments();
+    }
+    backfillComments();
+  }
+  function backfillComments() {
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.pushComment !== 'function') return;
+    Object.keys(comments).forEach(function (qid) {
+      comments[qid].list.forEach(function (c) {
+        if (c.id && c.id.charAt(0) === 'c') {
+          try { s.pushComment({ qid: qid, by: c.by, text: c.text, time: c.time, ts: c.ts, resolved: !!c.resolved, decision: c.decision || '' }); } catch (e) {}
+        }
+      });
+    });
+  }
+  function renderComments() {
+    var box = $('commentsList');
+    if (!box) return;
+    var list = filteredQuestions();
+    var q = list.length ? list[currentIndex] : null;
+    var form = $('commentForm'), res = $('commentResolveRow'), closed = $('commentClosedRow');
+    if (!q) {
+      box.innerHTML = '<div class="empty">لا يوجد سؤال معروض.</div>';
+      if (form) form.hidden = true;
+      if (res) res.hidden = true;
+      if (closed) closed.hidden = true;
+      return;
+    }
+    var t = threadOf(q.qid);
+    box.innerHTML = t.list.length ? t.list.map(function (c) {
+      return '<div class="log-row"><span class="log-av" style="background:' + avColor(c.by) + '">' + esc(c.by.trim().charAt(0)) + '</span>' +
+        '<span class="lg-main"><b>' + esc(c.by) + '</b> — ' + esc(c.text) + (c.decision ? '<span class="lg-detail">قرار موثّق</span>' : '') + '</span>' +
+        '<span class="lg-time">' + esc(c.time) + '</span></div>';
+    }).join('') : '<div class="empty">لسه مفيش تعليقات على السؤال ده — ابدأ النقاش.</div>';
+    if (form) form.hidden = t.closed;
+    if (res) res.hidden = t.closed;
+    if (closed) closed.hidden = !t.closed;
+    var dt = $('commentDecisionText');
+    if (dt) dt.textContent = t.decision ? ('القرار: ' + t.decision) : '';
+  }
+
+  /* ---------- per-reviewer progress per chapter (brainstorm phase 2) ----------
+   * Computed from the activity log (approve entries carry qid + type),
+   * because approvedBy is never set on approve. An un-approve removes
+   * the question from that reviewer's net count. */
+  function renderReviewerProgress() {
+    var box = $('reviewerProgress');
+    if (!box) return;
+    var sets = {}; // by -> {qid:true} net approvals
+    activity.slice().reverse().forEach(function (a) {
+      if (a.type !== 'approve' || !a.qid) return;
+      if (!sets[a.by]) sets[a.by] = {};
+      if (a.what && a.what.indexOf('ألغى اعتماد') === 0) delete sets[a.by][a.qid];
+      else if (a.what && a.what.indexOf('اعتمد') === 0) sets[a.by][a.qid] = true;
+    });
+    var names = Object.keys(sets).filter(function (n) { return Object.keys(sets[n]).length > 0; });
+    if (!names.length) { box.innerHTML = '<div class="empty">لسه مفيش اعتمادات متسجلة — تقدّم كل مراجع هيظهر هنا.</div>'; return; }
+    box.innerHTML = names.map(function (n) {
+      var byCh = {};
+      Object.keys(sets[n]).forEach(function (qid) {
+        var q = state.questions.find(function (x) { return x.qid === qid; });
+        var ch = q ? displayChapter(q) : 'غير مصنف';
+        byCh[ch] = (byCh[ch] || 0) + 1;
+      });
+      var chHtml = Object.keys(byCh).sort(function (a, b) { return byCh[b] - byCh[a]; }).map(function (ch) {
+        return '<span class="chip plain">' + esc(ch) + ' · ' + byCh[ch] + '</span>';
+      }).join(' ');
+      return '<div class="log-row"><span class="log-av" style="background:' + avColor(n) + '">' + esc(n.trim().charAt(0)) + '</span>' +
+        '<span class="lg-main"><b>' + esc(n) + '</b> — ' + Object.keys(sets[n]).length + ' اعتماد<span class="lg-detail">' + chHtml + '</span></span></div>';
+    }).join('');
   }
 
   /* ---------- automatic local backup snapshots ----------
@@ -1589,6 +1731,7 @@
         b.addEventListener('click', function () { jumpToQid(b.getAttribute('data-qid')); });
       });
     }
+    renderReviewerProgress();
     // Chapter bars: ready / total per chapter, in Dr Omar's chapter order.
     var groups = {};
     state.questions.forEach(function (q) {
@@ -1915,11 +2058,13 @@
       $('detailsPanel').hidden = true;
       $('dupPanel').hidden = true;
       updateFocusProgress();
+      renderComments();
       return;
     }
     renderDetails(q);
     renderDup(q);
     updateFocusProgress();
+    renderComments();
   }
   function renderDetails(q) {
     var panel = $('detailsPanel');
@@ -2549,6 +2694,27 @@
     try { localStorage.setItem(SMART_QUEUE_KEY, smartQueue ? '1' : '0'); } catch (e) {}
     currentIndex = 0; renderAll();
     toast(smartQueue ? 'الطابور الذكي شغال — المشاكل المفتوحة الأول' : 'الطابور الذكي اتقفل — الترتيب العادي رجع');
+  });
+  $('commentAddBtn').addEventListener('click', function () {
+    var inp = $('commentInput');
+    var list = filteredQuestions();
+    var q = list.length ? list[currentIndex] : null;
+    if (!q || !inp || !inp.value.trim()) return;
+    addComment(q.qid, inp.value.trim());
+    inp.value = '';
+  });
+  $('commentResolveBtn').addEventListener('click', function () {
+    var list = filteredQuestions();
+    var q = list.length ? list[currentIndex] : null;
+    if (!q) return;
+    var di = $('commentDecisionInput');
+    closeThread(q.qid, di ? di.value.trim() : '');
+    if (di) di.value = '';
+  });
+  $('commentReopenBtn').addEventListener('click', function () {
+    var list = filteredQuestions();
+    var q = list.length ? list[currentIndex] : null;
+    if (q) reopenThread(q.qid);
   });
   $('exportTopBtn').addEventListener('click', openWordPreview);
   $('delReason').addEventListener('input', function () { $('confirmDel').disabled = this.value.trim() === ''; });
@@ -3318,6 +3484,8 @@
     // snapshot, as if Firebase had delivered it.
     _testBackfillActivity: backfillActivity,
     _testMergeActivity: mergeActivity,
+    _testMergeComments: mergeComments,
+    _testAddComment: addComment,
     // Test hook: log out and clear the session (reviewer, activity,
     // requests) WITHOUT wiping the stored PIN bindings — a real logout
     // must not erase other reviewers' PINs. Then re-open the gate.
@@ -3351,6 +3519,7 @@
    * 1–14 of the smoke test run without logging in. With no valid
    * session the login gate opens on every entry. */
   loadActivity();
+  loadComments();
   loadPinReqs();
   loadReviewersLocal();
   renderMe();
