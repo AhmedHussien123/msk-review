@@ -3357,6 +3357,94 @@
     logActivity('استورد ملف PDF جديد', imported.length + ' سؤال دخلوا كمسودات محتاجة مراجعة');
     toast('تم استيراد ' + qCount(imported.length) + ' كمسودات من ' + fileName + ' — كلها غير معتمدة ومحتاجة مراجعة.');
   }
+
+  /* ---------- manual add-question form + duplicate check on add (brainstorm phase 3) ----------
+   * Mechanical PDF extraction is explicitly NOT the path here (the plan
+   * rejects it: files are non-uniform, regex breaks/merges questions).
+   * The manual form is the primary add path: it blocks incomplete
+   * questions (stem + >=4 options + correct option + source + chapter),
+   * and checks duplicates at add time — literal (normalised text) and
+   * high-similarity (>=0.8 Jaccard on words). A literal duplicate is
+   * blocked outright; a near-duplicate needs the human to tick "دي مش
+   * تكرار" before it is added. "Same idea, different wording" stays a
+   * human/agent judgement, not an automatic block. */
+  function normDupText(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9\u0600-\u06FF]+/g, ' ').replace(/\s+/g, ' ').trim(); }
+  function dupWordSet(t) { var set = {}; normDupText(t).split(' ').forEach(function (w) { if (w) set[w] = true; }); return set; }
+  function findDup(text) {
+    var n = normDupText(text);
+    if (!n) return null;
+    var target = dupWordSet(text), best = null, bestScore = 0;
+    state.questions.forEach(function (q) {
+      if (best && best.exact) return; // an exact match already wins
+      var qn = normDupText(q.question);
+      if (qn === n) { best = { qid: q.qid, score: 1, exact: true }; bestScore = 1; return; }
+      var qs = dupWordSet(q.question);
+      var inter = 0, union = 0, keys = {};
+      Object.keys(target).forEach(function (w) { keys[w] = true; });
+      Object.keys(qs).forEach(function (w) { keys[w] = true; });
+      Object.keys(keys).forEach(function (w) { if (target[w] && qs[w]) inter++; union++; });
+      var score = union ? inter / union : 0;
+      if (score > bestScore) { bestScore = score; best = { qid: q.qid, score: score, exact: false }; }
+    });
+    if (best && best.exact) return best;
+    if (best && best.score >= 0.8) return best;
+    return null;
+  }
+  function readManualForm() {
+    return {
+      question: $('manualQ').value.trim(),
+      options: { A: $('manualOptA').value.trim(), B: $('manualOptB').value.trim(), C: $('manualOptC').value.trim(), D: $('manualOptD').value.trim(), E: $('manualOptE').value.trim() },
+      correct: $('manualCorrect').value,
+      source: $('manualSource').value.trim(),
+      chapter: $('manualChapter').value
+    };
+  }
+  function validateManualForm(f) {
+    var errors = [];
+    var ar = { A: 'أ', B: 'ب', C: 'ج', D: 'د' };
+    if (!f.question) errors.push('نص السؤال');
+    ['A', 'B', 'C', 'D'].forEach(function (L) { if (!f.options[L]) errors.push('الاختيار ' + ar[L]); });
+    if (!f.correct) errors.push('الإجابة الصحيحة');
+    else if (!f.options[f.correct]) errors.push('الإجابة الصحيحة لازم تكون اختيار مكتوب');
+    if (!f.source) errors.push('المصدر');
+    if (!f.chapter) errors.push('الشابتر');
+    return errors;
+  }
+  function addManualQuestion() {
+    var f = readManualForm();
+    var status = $('manualStatus');
+    var errors = validateManualForm(f);
+    if (errors.length) {
+      status.textContent = 'السؤال ناقص — كمّل الأول: ' + errors.join('، ') + '.';
+      return false;
+    }
+    var dup = findDup(f.question);
+    var confirmRow = $('manualDupConfirmRow');
+    if (dup && dup.exact) {
+      status.textContent = 'السؤال ده موجود أصلًا بنفس النص (' + dup.qid + ') — مش هنضيفه تاني.';
+      return false;
+    }
+    if (dup && !$('manualDupConfirm').checked) {
+      if (confirmRow) confirmRow.hidden = false;
+      status.textContent = 'السؤال شبه سؤال موجود (' + dup.qid + ') — لو دي مش تكرار، علّم المربع فوق وأضِف تاني.';
+      return false;
+    }
+    var qid = 'MAN-' + Date.now().toString(36).toUpperCase();
+    var imported = appendQuestions([normalizeQuestion({
+      qid: qid, question: f.question,
+      optionA: f.options.A, optionB: f.options.B, optionC: f.options.C, optionD: f.options.D, optionE: f.options.E,
+      chapter: f.chapter, subtopic: f.chapter, correctOption: f.correct,
+      reviewStatus: 'New', sourceAnswer: '', sourceAnswerStatus: 'Missing'
+    }, f.source, 'manual-entry')], 'manual-entry');
+    logActivity('أضاف سؤال يدويًا', imported[0].qid + ' — ' + f.chapter, { type: 'add', qid: imported[0].qid });
+    ['manualQ', 'manualOptA', 'manualOptB', 'manualOptC', 'manualOptD', 'manualOptE', 'manualSource'].forEach(function (id) { $(id).value = ''; });
+    $('manualCorrect').value = ''; $('manualChapter').value = '';
+    var dc = $('manualDupConfirm'); if (dc) dc.checked = false;
+    if (confirmRow) confirmRow.hidden = true;
+    status.textContent = 'تمت الإضافة: ' + imported[0].qid + ' — دخل كمسودة غير معتمدة ومحتاجة مراجعة.';
+    toast('تمت إضافة السؤال ' + imported[0].qid + ' كمسودة.');
+    return true;
+  }
   $('docFileInput').addEventListener('change', function () {
     var f = this.files[0];
     if (!f) return;
@@ -3370,6 +3458,9 @@
     }
     this.value = '';
   });
+  var mSel = $('manualChapter');
+  if (mSel) mSel.innerHTML = '<option value="">— اختار الشابتر —</option>' + CHAPTERS.map(function (c) { return '<option value="' + esc(c) + '">' + esc(c) + '</option>'; }).join('');
+  $('manualAddBtn').addEventListener('click', function () { addManualQuestion(); });
   $('templateBtn').addEventListener('click', function () {
     var template = [{
       qid: 'NEW-001', question: 'نص السؤال هنا',
@@ -3485,6 +3576,7 @@
     _testBackfillActivity: backfillActivity,
     _testMergeActivity: mergeActivity,
     _testMergeComments: mergeComments,
+    _testFindDup: findDup,
     _testAddComment: addComment,
     // Test hook: log out and clear the session (reviewer, activity,
     // requests) WITHOUT wiping the stored PIN bindings — a real logout

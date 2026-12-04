@@ -1143,6 +1143,37 @@ async function loadPage(port, seedStorage, opts) {
     check('approving logs an approve entry', $12('qidLabel').textContent === 'MSK-IBW1-001');
     click12(d12.querySelector('[data-view="dashboard"]'));
     check('reviewer progress shows the approver + count + chapter', $12('reviewerProgress').textContent.indexOf('1 اعتماد') !== -1 && $12('reviewerProgress').textContent.indexOf('مراجع') !== -1, $12('reviewerProgress').textContent.slice(0, 120));
+    // 25. Manual add-question form + duplicate check on add (brainstorm phase 3).
+    const dom13 = await loadPage(port, {}, { skipGate: true });
+    const w13 = dom13.window; const d13 = w13.document;
+    errors = errors.concat(dom13._errors);
+    const $13 = (id) => d13.getElementById(id);
+    const click13 = (el) => el.dispatchEvent(new w13.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const total13 = () => d13.querySelector('#counts .count b').textContent;
+    const fillManual = (q, opts, correct, source, chapter) => {
+      $13('manualQ').value = q;
+      ['A', 'B', 'C', 'D', 'E'].forEach(function (L, i) { $13('manualOpt' + L).value = (opts && opts[i]) || ''; });
+      $13('manualCorrect').value = correct || '';
+      $13('manualSource').value = source || '';
+      $13('manualChapter').value = chapter || '';
+    };
+    check('manual form exists with all 15 chapters', !!$13('manualQ') && !!$13('manualAddBtn') && $13('manualChapter').options.length === 16, $13('manualChapter') ? String($13('manualChapter').options.length) : 'no select');
+    click13($13('manualAddBtn'));
+    check('incomplete question is blocked with the missing fields listed', $13('manualStatus').textContent.indexOf('ناقص') !== -1 && $13('manualStatus').textContent.indexOf('المصدر') !== -1 && total13() === '85', $13('manualStatus').textContent.slice(0, 80));
+    fillManual('Which structure passes through the carpal tunnel?', ['Median nerve', 'Ulnar nerve', 'Radial nerve', 'Flexor digitorum', ''], 'A', 'Mock 2024', 'Hand Ms');
+    click13($13('manualAddBtn'));
+    check('complete question is added as a draft', $13('manualStatus').textContent.indexOf('تمت الإضافة') !== -1 && total13() === '86', $13('manualStatus').textContent + ' total=' + total13());
+    const arm1Text = w13.MSK_APP.getBank().questions[0].question;
+    check('first bank question is ARM-001', w13.MSK_APP.getBank().questions[0].qid === 'ARM-001');
+    fillManual(arm1Text, ['One', 'Two', 'Three', 'Four', ''], 'A', 'Mock 2024', 'Bones');
+    click13($13('manualAddBtn'));
+    check('exact duplicate is blocked outright', $13('manualStatus').textContent.indexOf('موجود أصلًا') !== -1 && $13('manualStatus').textContent.indexOf('ARM-001') !== -1 && total13() === '86', $13('manualStatus').textContent.slice(0, 80));
+    fillManual(arm1Text + ' please', ['One', 'Two', 'Three', 'Four', ''], 'A', 'Mock 2024', 'Bones');
+    click13($13('manualAddBtn'));
+    check('near-duplicate warns and asks for confirmation', $13('manualStatus').textContent.indexOf('شبه سؤال موجود') !== -1 && $13('manualDupConfirmRow').hidden === false && total13() === '86', $13('manualStatus').textContent.slice(0, 80));
+    $13('manualDupConfirm').checked = true;
+    click13($13('manualAddBtn'));
+    check('confirmed near-duplicate is added after the human says it is not a dup', $13('manualStatus').textContent.indexOf('تمت الإضافة') !== -1 && total13() === '87', $13('manualStatus').textContent + ' total=' + total13());
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
