@@ -74,5 +74,17 @@ check('worker enforces the emergency stop', workerSrc.includes('agentStopped') &
 check('worker validates audit entries (reason required)', workerSrc.includes('validateAuditEntry') && workerSrc.includes('reason is required'));
 check('worker contains no API key literal', !/sk-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{10,}/.test(workerSrc));
 
+// Module template (phase 7): modules.json.
+const modules = JSON.parse(fs.readFileSync(path.join(root, 'modules.json'), 'utf8'));
+check('modules.json has MSK + EGU', Array.isArray(modules.modules) && modules.modules.length === 2, String(modules.modules && modules.modules.length));
+const msk = modules.modules.find((m) => m.id === 'MSK');
+const egu = modules.modules.find((m) => m.id === 'EGU');
+check('MSK module is active with Dr Omar 15 chapters in order',
+  msk && msk.status === 'active' && JSON.stringify(msk.chapters) === JSON.stringify(['Bones', 'Pectoral Ms', 'Back Ms', 'Scapular Ms', 'Serratus & Arm Ms', 'Flexors of FA', 'Extensors of FA', 'Hand Ms', 'Joints', 'Arteries', 'Veins', 'Lymphatics', 'Nerves & Dermatomes', 'Specials', 'Surface anatomy & clinical & N injuries']));
+check('EGU module is a placeholder: planned, no invented chapters', egu && egu.status === 'planned' && Array.isArray(egu.chapters) && egu.chapters.length === 0, egu ? egu.status : 'missing');
+check('EGU placeholder says what is unknown', egu && typeof egu.note === 'string' && egu.note.length > 10);
+check('MSK module records the open items (LL list, embryology, reference)',
+  msk && typeof msk.note === 'string' && msk.note.indexOf('LL') !== -1);
+
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);
