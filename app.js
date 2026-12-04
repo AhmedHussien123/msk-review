@@ -1487,30 +1487,178 @@
    * is NOT written to the audit log: the worker's decision ('ok' /
    * 'human') is not an accept/reject/return verdict, and recording it
    * as one would mislabel the question. */
-  /* ---------- per-source stop + daily spend cap (agents page) ----------
-   * UI-only toggles are NOT enforcement: these flags are checked in
-   * runAgentOnCurrent() (and the spaced pipeline runner) before any
-   * fetch, so a stopped source or a blown daily cap blocks the run
-   * from the site. The Worker itself has no per-source stop or spend
-   * cap yet — that enforcement belongs in the Worker (Phase 2 cost
-   * guard); until then this is the site-side gate. Cost is $0.0000
-   * on the free plan (runs carry costUsd only when a paid provider
-   * returns one), so the cap never blocks today — the hook is real
-   * for the day a paid provider is wired in. */
-  var PROVIDER_STOP_KEY = 'msk-review-provider-stopped-v1';
-  var SPEND_CAP_KEY = 'msk-review-spend-cap-v1';
-  var providerStopped = {};
-  try { var _ps = localStorage.getItem(PROVIDER_STOP_KEY); providerStopped = _ps ? JSON.parse(_ps) : {}; if (!providerStopped || typeof providerStopped !== 'object') providerStopped = {}; }
-  catch (e) { providerStopped = {}; }
-  function isProviderStopped(id) { return providerStopped[id] === true; }
-  function setProviderStopped(id, stopped) {
-    if (!canDo('agents')) { toast('إيقاف المصادر للأدمن بس.'); return false; }
-    providerStopped[id] = !!stopped;
-    try { localStorage.setItem(PROVIDER_STOP_KEY, JSON.stringify(providerStopped)); } catch (e) { /* storage full/blocked */ }
-    logActivity(stopped ? 'أوقف مصدر' : 'شغّل مصدر', id + ' — ' + (stopped ? 'مفيش تشغيلات جديدة هتروحله لحد ما ترجّعه' : 'رجع للشغل'));
-    renderAgents();
-    return true;
+  /* ---------- run provider picker + cross-check (agents page) ----------
+   * The picker chooses which provider a run goes to: 'auto' (the
+   * Worker default — Gemini, then Groq, then OpenRouter on 429 /
+   * quota / auth / 5xx) or one provider forced in the /run body
+   * (body.provider). The cross-check box sends crosscheck: true, so
+   * the Worker runs the same agent on Gemini + Groq and returns both
+   * legs with crosscheck.agree — agreement only, never proof of
+   * correctness (the log shows the Worker's agreementNote with it).
+   * Both choices are per-device (localStorage), like the run token. */
+  var RUN_PROVIDER_KEY = 'msk-review-run-provider-v1';
+  var RUN_CROSSCHECK_KEY = 'msk-review-run-crosscheck-v1';
+  var RUN_PROVIDERS = ['auto', 'gemini', 'groq', 'openrouter'];
+  var PROVIDER_LABEL = { gemini: 'Gemini', groq: 'Groq', openrouter: 'OpenRouter' };
+  function getRunProvider() {
+    try { var v = localStorage.getItem(RUN_PROVIDER_KEY); return RUN_PROVIDERS.indexOf(v) !== -1 ? v : 'auto'; }
+    catch (e) { return 'auto'; }
   }
+  function setRunProvider(v) {
+    if (RUN_PROVIDERS.indexOf(v) === -1) v = 'auto';
+    try { localStorage.setItem(RUN_PROVIDER_KEY, v); } catch (e) {}
+    renderAgents();
+  }
+  function runProviderLabel() {
+    var p = getRunProvider();
+    return p === 'auto' ? 'تلقائي — Gemini ثم Groq ثم OpenRouter' : PROVIDER_LABEL[p];
+  }
+  function crosscheckOn() {
+    try { return localStorage.getItem(RUN_CROSSCHECK_KEY) === '1'; } catch (e) { return false; }
+  }
+  function setCrosscheckOn(v) {
+    try { if (v) localStorage.setItem(RUN_CROSSCHECK_KEY, '1'); else localStorage.removeItem(RUN_CROSSCHECK_KEY); } catch (e) {}
+    renderAgents();
+  }
+  /* ---------- cost guard (agents page, Phase 2) ----------
+   * The per-source stop + daily request cap are enforced IN THE
+   * WORKER (Cloudflare KV, bound as MSK_GUARD_KV) — the site only
+   * reads the state (GET /guard/status) and sends admin commands
+   * (POST /guard/stop, /guard/start, /guard/cap) with the same
+   * x-worker-token the runs use. A stopped provider is never called
+   * by the Worker, and a provider over its daily cap is not called
+   * either. The old site-side stop (localStorage flags) is gone: it
+   * blocked Gemini runs even when Groq was picked, and a UI-only
+   * toggle is not enforcement. The cached status is the site's
+   * pre-run gate for a FORCED provider only — with Auto the Worker
+   * decides (it fails over), and its error is shown when all three
+   * are stopped or capped. Defaults (free tier, per UTC day):
+   * Gemini 20, Groq 1,000, OpenRouter 50 requests. */
+  var GUARD_PROVIDERS = ['gemini', 'groq', 'openrouter'];
+  var GUARD_DEFAULT_CAPS = { gemini: 20, groq: 1000, openrouter: 50 };
+  var guardStatus = null; // { day, providers: { gemini: { stopped, todayCount, cap }, ... } }
+  var guardError = '';
+  var guardStatusLoading = false;
+  var guardStatusFetched = false;
+  var guardCapDrafts = {};
+  function sanitizeGuardStatus(data) {
+    if (!data || typeof data !== 'object' || !data.providers || typeof data.providers !== 'object') return null;
+    var out = { day: typeof data.day === 'string' ? data.day : '', providers: {} };
+    GUARD_PROVIDERS.forEach(function (p) {
+      var info = data.providers[p] || {};
+      out.providers[p] = {
+        stopped: info.stopped === true,
+        todayCount: typeof info.todayCount === 'number' ? info.todayCount : 0,
+        cap: typeof info.cap === 'number' ? info.cap : GUARD_DEFAULT_CAPS[p]
+      };
+    });
+    return out;
+  }
+  function guardProviderInfo(provider) {
+    return (guardStatus && guardStatus.providers && guardStatus.providers[provider]) || null;
+  }
+  function isGuardStopped(provider) {
+    var info = guardProviderInfo(provider);
+    return !!(info && info.stopped);
+  }
+  function guardFetch(path, opts) {
+    var f = workerFetch();
+    if (!f) return Promise.reject(new Error('no-fetch'));
+    var ctrl = null;
+    try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
+    var timer = null;
+    if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 8000);
+    var o = { method: (opts && opts.method) || 'GET', headers: { 'content-type': 'application/json', 'x-worker-token': getWorkerToken() } };
+    if (opts && opts.body) o.body = JSON.stringify(opts.body);
+    if (ctrl) o.signal = ctrl.signal;
+    var p;
+    try { p = f.call(window, WORKER_URL + path, o); }
+    catch (e) { if (timer) clearTimeout(timer); return Promise.reject(e); }
+    return Promise.resolve(p).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res.json().then(function (data) { return { res: res, data: data }; }, function () { return { res: res, data: null }; });
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      throw err;
+    });
+  }
+  function fetchGuardStatus() {
+    if (guardStatusLoading) return Promise.resolve(guardStatus);
+    var wtoken = getWorkerToken();
+    if (!wtoken) { guardError = 'دخّل رمز تشغيل الوكلاء الأول — حالة الحارس محتاجة الرمز.'; return Promise.resolve(null); }
+    guardStatusLoading = true;
+    guardStatusFetched = true;
+    return guardFetch('/guard/status').then(function (out) {
+      guardStatusLoading = false;
+      if (!out.res.ok || (out.data && out.data.error)) {
+        guardStatus = null;
+        guardError = workerErrorText(null, out.data, out.res.status);
+      } else {
+        guardStatus = sanitizeGuardStatus(out.data);
+        guardError = guardStatus ? '' : 'الـ Worker رد بحالة حارس مش مفهومة — تحقق من نسخة الـ Worker المنشورة.';
+      }
+      renderAgents();
+      return guardStatus;
+    }).catch(function (err) {
+      guardStatusLoading = false;
+      guardStatus = null;
+      guardError = workerErrorText(err, null, 0);
+      renderAgents();
+      return null;
+    });
+  }
+  function maybeFetchGuardStatus() {
+    if (currentView !== 'agents') return;
+    if (!canDo('agents')) return;
+    if (guardStatus || guardStatusLoading || guardStatusFetched) return;
+    if (!getWorkerToken()) return;
+    fetchGuardStatus();
+  }
+  function setGuardStopped(provider, stopped) {
+    if (GUARD_PROVIDERS.indexOf(provider) === -1) return Promise.resolve(false);
+    if (!canDo('agents')) { toast('إيقاف المصادر للأدمن بس.'); return Promise.resolve(false); }
+    if (!getWorkerToken()) { toast('دخّل رمز تشغيل الوكلاء الأول.'); return Promise.resolve(false); }
+    return guardFetch(stopped ? '/guard/stop' : '/guard/start', { method: 'POST', body: { provider: provider } }).then(function (out) {
+      if (!out.res.ok || (out.data && out.data.error)) {
+        toast('تعذر ' + (stopped ? 'إيقاف' : 'تشغيل') + ' ' + PROVIDER_LABEL[provider] + ': ' + workerErrorText(null, out.data, out.res.status));
+        return false;
+      }
+      logActivity(stopped ? 'أوقف مصدر' : 'شغّل مصدر', PROVIDER_LABEL[provider] + ' — ' + (stopped ? 'حارس التكلفة في الـ Worker مش هيبعتله أي تشغيلة لحد ما ترجّعه' : 'رجع للشغل'));
+      toast(stopped ? ('اتوقف ' + PROVIDER_LABEL[provider] + ' — مفيش تشغيلات جديدة هتروحله لحد ما ترجّعه.') : ('رجع ' + PROVIDER_LABEL[provider] + ' للشغل.'));
+      guardStatusFetched = false;
+      fetchGuardStatus();
+      return true;
+    }).catch(function (err) {
+      toast('تعذر ' + (stopped ? 'إيقاف' : 'تشغيل') + ' ' + PROVIDER_LABEL[provider] + ': ' + workerErrorText(err, null, 0));
+      return false;
+    });
+  }
+  function setGuardCap(provider, cap) {
+    if (GUARD_PROVIDERS.indexOf(provider) === -1) return Promise.resolve(false);
+    if (!canDo('agents')) { toast('حدود الحارس للأدمن بس.'); return Promise.resolve(false); }
+    if (!getWorkerToken()) { toast('دخّل رمز تشغيل الوكلاء الأول.'); return Promise.resolve(false); }
+    var n = (cap === null || cap === '' || typeof cap === 'undefined') ? null : parseInt(cap, 10);
+    if (n !== null && (isNaN(n) || n < 0)) { toast('اكتب الحد اليومي بعدد صحيح (0 بيقفل المصدر خالص) — أو سيبه فاضي ويرجع للافتراضي.'); return Promise.resolve(false); }
+    return guardFetch('/guard/cap', { method: 'POST', body: { provider: provider, cap: n } }).then(function (out) {
+      if (!out.res.ok || (out.data && out.data.error)) {
+        toast('تعذر تظبيط حد ' + PROVIDER_LABEL[provider] + ': ' + workerErrorText(null, out.data, out.res.status));
+        return false;
+      }
+      guardCapDrafts[provider] = '';
+      toast(n === null ? ('رجع حد ' + PROVIDER_LABEL[provider] + ' للافتراضي (' + GUARD_DEFAULT_CAPS[provider] + ' طلب في اليوم).') : ('اتظبط الحد اليومي لـ ' + PROVIDER_LABEL[provider] + ' على ' + n + ' طلب.'));
+      guardStatusFetched = false;
+      fetchGuardStatus();
+      return true;
+    }).catch(function (err) {
+      toast('تعذر تظبيط حد ' + PROVIDER_LABEL[provider] + ': ' + workerErrorText(err, null, 0));
+      return false;
+    });
+  }
+  /* Daily $ spend cap (site-side, separate from the Worker's request
+   * caps above): all three providers are free tier, so cost is
+   * $0.0000 and the cap never blocks today — the hook is real for
+   * the day a paid provider is wired in. */
+  var SPEND_CAP_KEY = 'msk-review-spend-cap-v1';
   function runCostUsd(r) { return (r && typeof r.costUsd === 'number') ? r.costUsd : 0; }
   function getSpendCap() {
     try { var v = parseFloat(localStorage.getItem(SPEND_CAP_KEY)); return (isNaN(v) || v < 0) ? 0 : v; }
@@ -1539,7 +1687,9 @@
   }
   function workerErrorText(err, resJson, status) {
     if (resJson && resJson.error === 'NO_API_KEY') return 'الـ Worker شغال بس مفيش مفتاح Gemini (NO_API_KEY) — حط الـ secret GEMINI_API_KEY في Cloudflare (Workers > msk-review-agents > Settings > Variables and Secrets).';
-    if (resJson && resJson.error === 'MODEL_ERROR') return 'خطأ من النموذج (Gemini): ' + (resJson.detail || 'من غير تفاصيل') + ' — تحقق من المفتاح.';
+    if (resJson && resJson.error === 'MODEL_ERROR') return 'خطأ من النموذج: ' + (resJson.detail || 'من غير تفاصيل') + '.';
+    if (resJson && resJson.error === 'GUARD_STORE_UNAVAILABLE') return 'حارس التكلفة مش لاقي مخزنه (KV) — اربط MSK_GUARD_KV في Cloudflare وانشر الـ Worker من جديد.';
+    if (resJson && resJson.error === 'PROVIDER_STOPPED') return 'المصدر موقوف من حارس التكلفة — شغّله الأول من شاشة الوكلاء.';
     if (resJson && resJson.error === 'UNAUTHORIZED') return 'رمز تشغيل الوكلاء غلط أو مش متسجل — دخّل الرمز الصح في شاشة الوكلاء (بيتاخد من الأدمن، وبيتحفظ على الجهاز ده بس).';
     if (resJson && resJson.error === 'WORKER_TOKEN_NOT_SET') return 'رمز تشغيل الوكلاء لسه مش متظبط كـ secret في Cloudflare — حط WORKER_TOKEN في Workers > msk-review-agents > Settings > Variables and Secrets.';
     if (resJson && resJson.error === 'RATE_LIMITED') return 'طلبات كتير في الدقيقة من نفس الجهاز — استنى دقيقة وحاول تاني.';
@@ -1593,7 +1743,8 @@
     if (!a) return Promise.resolve(false);
     if (!canDo('agents')) { toast('تشغيل الوكلاء للأدمن بس.'); return Promise.resolve(false); }
     if (!isAgentEnabled(agentId)) { toast('الوكيل موقوف (طوارئ) — شغّله الأول.'); return Promise.resolve(false); }
-    if (isProviderStopped('gemini')) { toast('مصدر Gemini موقوف — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
+    var selProvider = getRunProvider();
+    if (selProvider !== 'auto' && isGuardStopped(selProvider)) { toast('مصدر ' + PROVIDER_LABEL[selProvider] + ' موقوف من حارس التكلفة — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
     if (spendCapBlocks()) { toast('حد الإنفاق اليومي اتعدّى ($' + getSpendCap().toFixed(4) + ') — التشغيل واقف لحد بكره.'); return Promise.resolve(false); }
     if (workerRunning) { toast('في وكيل شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
     var list = filteredQuestions();
@@ -1613,7 +1764,10 @@
     try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
     var timer = null;
     if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 60000);
-    var opts = { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': wtoken }, body: JSON.stringify({ input: input, disabledAgents: disabled }) };
+    var runBody = { input: input, disabledAgents: disabled };
+    if (selProvider !== 'auto') runBody.provider = selProvider;
+    if (crosscheckOn()) runBody.crosscheck = true;
+    var opts = { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': wtoken }, body: JSON.stringify(runBody) };
     if (ctrl) opts.signal = ctrl.signal;
     var p;
     try { p = f.call(window, WORKER_URL + '/run/' + agentId, opts); }
@@ -1642,7 +1796,7 @@
       var stage = PIPELINE_STAGES[a.stage - 1] ? PIPELINE_STAGES[a.stage - 1].id : null;
       if (stage) setPipeline(q.qid, stage, agentId, conf);
       setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
-      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage });
+      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, crosscheck: data && data.crosscheck });
       renderAgents();
       return true;
     }).catch(function (err) {
@@ -1660,12 +1814,13 @@
    * generate_content requests/min/model, so firing all 7 at once
    * 429s the last one (that is exactly what happened to the Reporter
    * on ARM-001). Skips emergency-stopped agents; stops the chain if
-   * the Gemini source is stopped or the daily spend cap is hit. */
+   * the picked source is stopped (Worker guard) or the daily spend
+   * cap is hit. */
   var pipelineRunning = false;
   function runPipelineOnCurrent() {
     if (!canDo('agents')) { toast('تشغيل الوكلاء للأدمن بس.'); return Promise.resolve(false); }
     if (pipelineRunning) { toast('خط الإنتاج شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
-    if (isProviderStopped('gemini')) { toast('مصدر Gemini موقوف — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
+    if (getRunProvider() !== 'auto' && isGuardStopped(getRunProvider())) { toast('مصدر ' + PROVIDER_LABEL[getRunProvider()] + ' موقوف من حارس التكلفة — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
     if (spendCapBlocks()) { toast('حد الإنفاق اليومي اتعدّى ($' + getSpendCap().toFixed(4) + ') — التشغيل واقف لحد بكره.'); return Promise.resolve(false); }
     var ids = AGENTS_UI.filter(function (a) { return isAgentEnabled(a.id); }).map(function (a) { return a.id; });
     if (!ids.length) { toast('كل الوكلاء موقوفين — شغّل واحد على الأقل الأول.'); return Promise.resolve(false); }
@@ -1674,7 +1829,7 @@
     var i = 0; var lastStart = 0;
     function next() {
       if (i >= ids.length) { pipelineRunning = false; renderAgents(); toast('اكتملت جولة خط الإنتاج.'); return; }
-      if (isProviderStopped('gemini') || spendCapBlocks()) { pipelineRunning = false; renderAgents(); toast('اتوقف خط الإنتاج — المصدر موقوف أو حد الإنفاق اتعدّى.'); return; }
+      if ((getRunProvider() !== 'auto' && isGuardStopped(getRunProvider())) || spendCapBlocks()) { pipelineRunning = false; renderAgents(); toast('اتوقف خط الإنتاج — المصدر موقوف أو حد الإنفاق اتعدّى.'); return; }
       var wait = Math.max(0, 13000 - (Date.now() - lastStart));
       setTimeout(function () {
         lastStart = Date.now();
@@ -1784,6 +1939,34 @@
       } catch (e) { /* local mirror already has it */ }
     }
   }
+  /* Cross-check result, copied from the Worker response only: both
+   * legs (provider + model + decision + confidence + reason each),
+   * the agreement flag, and the Worker's agreementNote — agreement
+   * is agreement only, never proof of correctness. Failed legs keep
+   * their error + detail instead of a decision. */
+  function sanitizeCrosscheck(cc) {
+    if (!cc || typeof cc !== 'object') return null;
+    var runs = Array.isArray(cc.runs) ? cc.runs.map(function (leg) {
+      if (!leg || typeof leg !== 'object') return null;
+      var clean = { provider: leg.provider || null, ok: leg.ok === true };
+      if (clean.ok) {
+        clean.model = leg.model || null;
+        clean.decision = leg.decision || null;
+        clean.confidence = typeof leg.confidence === 'number' ? leg.confidence : null;
+        clean.reason = String(leg.reason || '');
+      } else {
+        clean.error = leg.error || 'error';
+        clean.detail = String(leg.detail || '');
+      }
+      return clean;
+    }).filter(function (x) { return !!x; }) : [];
+    return {
+      agree: (cc.agree === true || cc.agree === false) ? cc.agree : null,
+      providers: Array.isArray(cc.providers) ? cc.providers.filter(function (p) { return typeof p === 'string'; }).slice(0, 2) : [],
+      runs: runs,
+      agreementNote: typeof cc.agreementNote === 'string' ? cc.agreementNote : ''
+    };
+  }
   function recordAgentRun(agentId, qid, outcome) {
     var a = AGENTS_UI.find(function (x) { return x.id === agentId; });
     if (!a || !qid) return false;
@@ -1798,6 +1981,7 @@
         cached: typeof u.cached === 'number' ? u.cached : null
       };
     }
+    var crosscheck = sanitizeCrosscheck(outcome && outcome.crosscheck);
     var row = {
       id: 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
       time: nowTime(), ts: Date.now(),
@@ -1809,7 +1993,8 @@
       model: (outcome && outcome.model) || null,
       serverMs: typeof (outcome && outcome.serverMs) === 'number' ? outcome.serverMs : null,
       costUsd: typeof (outcome && outcome.costUsd) === 'number' ? outcome.costUsd : 0,
-      usage: usage
+      usage: usage,
+      crosscheck: crosscheck
     };
     agentRuns.unshift(row);
     if (agentRuns.length > AGENT_RUNS_MAX) agentRuns.length = AGENT_RUNS_MAX;
@@ -1829,7 +2014,7 @@
         if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
         return;
       }
-      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null });
+      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck) });
       changed = true;
     });
     if (changed) {
@@ -1845,7 +2030,7 @@
     if (!s || typeof s.pushAgentRun !== 'function') return;
     agentRuns.forEach(function (r) {
       if (r.id && r.id.charAt(0) === 'u') {
-        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage }); } catch (e) {}
+        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage, crosscheck: r.crosscheck || null }); } catch (e) {}
       }
     });
   }
@@ -1981,6 +2166,29 @@
       toast('اتنزّل ملف سجل التشغيل CSV — ' + rows.length + ' تشغيلات');
     } catch (e) { toast('تعذر تنزيل الـ CSV في المتصفح ده.'); }
   }
+  /* Cross-check block inside a run row: both legs (provider + model
+   * + decision + confidence), the agreement badge, and the honesty
+   * line — the Worker's agreementNote when the run has one, else the
+   * site's Arabic sentence. Agreement is shown with its note every
+   * time; never as proof of correctness. */
+  var CROSSCHECK_HONESTY_AR = 'اتفاق المزوّدين معناه اتفاق بس، مش دليل صحة — المرجع المعتمد هو مصادر الإجابات البشرية.';
+  function crosscheckHtml(cc) {
+    if (!cc) return '';
+    var legs = (cc.runs || []).map(function (leg) {
+      if (leg.ok) {
+        return '<span class="lg-detail">' + esc(leg.provider || '—') + ' · <span class="mono" style="font-size:12px">' + esc(leg.model || '—') + '</span> — ' + esc(AGENT_RUN_DECISION_LABEL[leg.decision] || leg.decision || '—') + (typeof leg.confidence === 'number' ? ' · ثقة ' + leg.confidence + '%' : '') + (leg.reason ? ' — ' + esc(leg.reason) : '') + '</span>';
+      }
+      return '<span class="lg-detail">' + esc(leg.provider || '—') + ' — فشل: ' + esc(leg.error || 'error') + (leg.detail ? ' — ' + esc(leg.detail) : '') + '</span>';
+    }).join('');
+    var agreeBadge = cc.agree === true
+      ? '<span class="badge ok">متفقان</span>'
+      : cc.agree === false
+        ? '<span class="badge fail">مختلفان</span>'
+        : '<span class="badge warn">مش قابل للمقارنة</span>';
+    var note = (cc.agreementNote && cc.agreementNote.trim()) ? cc.agreementNote : CROSSCHECK_HONESTY_AR;
+    return '<div style="margin-top:8px"><b>مقارنة بين مزودين:</b> ' + agreeBadge + legs +
+      '<span class="lg-detail">' + esc(note) + '</span></div>';
+  }
   function agentRunsHtml() {
     var rows = filteredAgentRuns();
     if (!rows.length) return '';
@@ -2007,7 +2215,8 @@
         '<span class="mono">' + runCostText(r) + '</span>' +
         '</summary>' +
         '<div class="run-detail">' + esc(r.reason || 'من غير سبب مكتوب') +
-        '<span class="lg-detail">المزوّد: ' + esc(r.provider || '—') + ' · النموذج: ' + esc(r.model || '—') + ' · ' + tokens + '</span></div></details>';
+        '<span class="lg-detail">المزوّد: ' + esc(r.provider || '—') + ' · النموذج: ' + esc(r.model || '—') + ' · ' + tokens + '</span>' +
+        crosscheckHtml(r.crosscheck) + '</div></details>';
     }).join('');
   }
   var AGENT_ICONS = {
@@ -2026,11 +2235,13 @@
     var admin = canDo('agents');
     renderAgentsStats();
     renderAgentsToken(admin);
+    renderAgentsRunControls(admin);
     renderAgentsAlert();
     renderAgentsPipeline();
     renderAgentsCards(admin);
     renderAgentsHealth(admin);
     renderAgentsLog();
+    maybeFetchGuardStatus();
     var aas = $('adminAuthStatus');
     if (aas) {
       var s = window.MSK_SYNC;
@@ -2105,6 +2316,15 @@
     document.querySelectorAll('[data-worker-token-save],[data-worker-token-clear]').forEach(function (b) { b.disabled = !admin; });
     var prb = $('pipelineRunBtn');
     if (prb) { prb.disabled = !admin || pipelineRunning; prb.textContent = pipelineRunning ? '⏳ بيشغّل خط الإنتاج…' : '▶ تشغيل خط الإنتاج كله'; }
+  }
+  /* Run controls (head-actions): provider picker + cross-check box.
+   * The picker's value and the box are synced from localStorage on
+   * every render, and disabled for non-admins like the run buttons. */
+  function renderAgentsRunControls(admin) {
+    var ps = $('runProviderSelect');
+    if (ps) { ps.value = getRunProvider(); ps.disabled = !admin; }
+    var cx = $('runCrosscheck');
+    if (cx) { cx.checked = crosscheckOn(); cx.disabled = !admin; }
   }
   /* The 429 alert shows only when a rate-limited run actually exists
    * in the log — it is live state, not a hardcoded banner. */
@@ -2191,7 +2411,7 @@
     '<article class="agent phase2">' +
       '<div class="a-ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></div>' +
       '<div class="a-main">' +
-        '<div class="a-title"><h4 style="color:var(--ink2)">المرحلة التانية</h4><span class="en">PHASE 2 — MULTI-PROVIDER</span></div>' +
+        '<div class="a-title"><h4 style="color:var(--ink2)">المرحلة التانية — شغالة دلوقتي</h4><span class="en">PHASE 2 — MULTI-PROVIDER · LIVE</span></div>' +
         '<p>مزوّدين إضافيين مجانيين عشان الحمل يتوزع وحد الـ 5 طلبات/دقيقة ما يوقفش الشغل: Groq بمفتاح جديد خاص بـ MSK، و OpenRouter بالنماذج المجانية — مع مقارنة بين النماذج، واتفاق نموذجين معناه اتفاق بس مش صحة: المرجع هو مصادر الإجابات البشرية.</p>' +
         '<div class="agent-meta"><span class="chip">Groq — gpt-oss-120b</span><span class="chip">OpenRouter :free</span><span class="chip">Gemini — أساسي</span></div>' +
       '</div>' +
@@ -2199,12 +2419,48 @@
   }
   /* Health aside: live provider/model, rate limit, token breakdown of
    * the latest usage-bearing run, per-source stop, spend cap, rules. */
+  /* Cost-guard block (health aside): per-provider usage today vs the
+   * daily cap, stop/start, and cap setting — all Worker-enforced
+   * (KV). Without a cached status the rows show the default caps
+   * with '—' counts; the refresh button (or opening the view with a
+   * token) fetches the live numbers. */
+  function guardRowsHtml(admin) {
+    var statusLine;
+    if (guardStatusLoading) statusLine = '<div class="h-row"><span>الحالة</span><b>جارٍ جلب حالة الحارس…</b></div>';
+    else if (guardError) statusLine = '<div class="h-row"><span>الحالة</span><b style="color:var(--red)">تعذر جلب الحالة</b></div><div class="meter-note">' + esc(guardError) + '</div>';
+    else if (guardStatus) statusLine = '<div class="h-row"><span>الحالة</span><b>متزامن' + (guardStatus.day ? ' — يوم ' + esc(guardStatus.day) + ' UTC' : '') + '</b></div>';
+    else if (!getWorkerToken()) statusLine = '<div class="h-row"><span>الحالة</span><b>محتاج رمز التشغيل</b></div><div class="meter-note">دخّل رمز التشغيل فوق عشان حالة الحارس تظهر.</div>';
+    else statusLine = '<div class="h-row"><span>الحالة</span><b>لسه ما اتجابتش</b></div>';
+    var rows = GUARD_PROVIDERS.map(function (p) {
+      var info = guardProviderInfo(p);
+      var cap = info ? info.cap : GUARD_DEFAULT_CAPS[p];
+      var count = info ? info.todayCount : null;
+      var stopped = info ? info.stopped : false;
+      var overCap = info ? (count >= cap) : false;
+      var pct = cap > 0 ? Math.min(100, Math.round((count || 0) / cap * 100)) : 100;
+      var badge = stopped ? '<span class="badge fail">متوقف</span>' : (overCap ? '<span class="badge warn">وصل للحد</span>' : '<span class="badge ok">شغال</span>');
+      var sub = (count != null ? count : '—') + ' / ' + cap + ' طلب اليوم';
+      var draft = guardCapDrafts[p];
+      var canAct = admin && !!guardStatus;
+      return '<div class="prov-row"><div class="prov-main"><b>' + PROVIDER_LABEL[p] + '</b><span>' + sub + '</span></div>' +
+        badge +
+        '<button type="button" class="btn-stop' + (stopped ? ' armed' : '') + '" data-guard-toggle="' + p + '"' + (canAct ? '' : ' disabled') + '>' + (stopped ? 'متوقف — دوس للتشغيل' : 'إيقاف المصدر') + '</button></div>' +
+        '<div class="meter"><i style="width:' + pct + '%"></i></div>' +
+        '<div class="cap-row"><label for="guardCapInput-' + p + '">الحد اليومي (طلبات)</label>' +
+        '<input class="cap-input mono" id="guardCapInput-' + p + '" type="number" min="0" step="1" placeholder="' + cap + '" value="' + esc(draft != null ? draft : '') + '"' + (canAct ? '' : ' disabled') + '>' +
+        '<button type="button" class="btn small" data-guard-cap-save="' + p + '"' + (canAct ? '' : ' disabled') + '>حفظ الحد</button></div>';
+    }).join('');
+    return '<h4>حارس التكلفة — استخدام اليوم</h4>' + statusLine + rows +
+      '<div class="meter-note">الحارس متنفذ في الـ Worker نفسه (KV) — الإيقاف والحد بيمنعوا أي تشغيلة جديدة على المصدر فورًا، وده غير إيقاف وكيل بعينه من كارته. سيب الحد فاضي ودوس «حفظ الحد» عشان يرجع للافتراضي (Gemini ‏20، Groq ‏1000، OpenRouter ‏50). العدّاد بيتصفر كل يوم UTC.</div>' +
+      '<div class="cap-row"><button type="button" class="btn small" data-guard-refresh' + (admin ? '' : ' disabled') + '>تحديث حالة الحارس</button></div>';
+  }
   function renderAgentsHealth(admin) {
     var box = $('agentsHealth');
     if (!box) return;
     var capInput = $('spendCapInput');
     var capDraft = capInput ? capInput.value : null;
     var capFocused = !!(capInput && document.activeElement === capInput);
+    GUARD_PROVIDERS.forEach(function (p) { var gci = $('guardCapInput-' + p); if (gci) guardCapDrafts[p] = gci.value; });
     var lastRun = agentRuns.length ? agentRuns[0] : null;
     var lastWithUsage = null;
     agentRuns.forEach(function (r) { if (!lastWithUsage && r.usage && typeof r.usage.total === 'number') lastWithUsage = r; });
@@ -2231,8 +2487,8 @@
     }
     box.innerHTML =
       '<div>' +
-        '<div class="h-row"><b>المزوّد الحالي</b><span>Gemini — الأساسي</span></div>' +
-        '<div class="h-row" style="margin-top:6px"><b>النموذج</b><span class="mono">' + esc((lastRun && lastRun.model) || 'gemini-3.5-flash') + '</span></div>' +
+        '<div class="h-row"><b>المزوّد الحالي</b><span>' + esc(runProviderLabel()) + '</span></div>' +
+        '<div class="h-row" style="margin-top:6px"><b>النموذج</b><span class="mono">' + esc((lastRun && lastRun.model) || 'gemini-3.6-flash') + '</span></div>' +
         '<div class="h-row" style="margin-top:6px"><b>الخادم</b><span>Cloudflare Worker</span></div>' +
       '</div>' +
       '<div class="health-div">' +
@@ -2244,15 +2500,7 @@
       '<div class="health-div">' +
         '<h4>تفصيلة توكنز آخر تشغيل موثّق</h4>' + tokHtml +
       '</div>' +
-      '<div class="health-div">' +
-        '<h4>المزوّدين — إيقاف لكل مصدر</h4>' +
-        '<div class="prov-row"><div class="prov-main"><b>Gemini</b><span>الأساسي — شغال دلوقتي</span></div>' +
-          (isProviderStopped('gemini') ? '<span class="badge fail">متوقف</span>' : '<span class="badge ok">شغال</span>') +
-          '<button type="button" class="btn-stop' + (isProviderStopped('gemini') ? ' armed' : '') + '" data-provider-toggle="gemini"' + (admin ? '' : ' disabled') + '>' + (isProviderStopped('gemini') ? 'متوقف — دوس للتشغيل' : 'إيقاف المصدر') + '</button></div>' +
-        '<div class="prov-row"><div class="prov-main"><b>Groq</b><span>مرحلة تانية — مفتاح جديد خاص بـ MSK، لسه مش مربوط</span></div><span class="badge warn">مش مربوط</span><button type="button" class="btn-stop" disabled title="بيتفعل لما المصدر يتربط في المرحلة التانية">إيقاف المصدر</button></div>' +
-        '<div class="prov-row"><div class="prov-main"><b>OpenRouter</b><span>مرحلة تانية — نماذج :free، لسه مش مربوط</span></div><span class="badge warn">مش مربوط</span><button type="button" class="btn-stop" disabled title="بيتفعل لما المصدر يتربط في المرحلة التانية">إيقاف المصدر</button></div>' +
-        '<div class="meter-note">إيقاف المصدر بيمنع أي تشغيلة جديدة عليه فورًا — وده غير إيقاف وكيل بعينه من كارته.</div>' +
-      '</div>' +
+      '<div class="health-div">' + guardRowsHtml(admin) + '</div>' +
       '<div class="health-div">' +
         '<h4>حد الإنفاق اليومي</h4>' +
         '<div class="h-row"><span>إنفاق النهارده</span><b class="mono">$' + spent.toFixed(4) + '</b></div>' +
@@ -3798,7 +4046,7 @@
     }
   });
   /* Agents view: one delegated listener for every control — token,
-   * agent run/stop, provider stop, spend cap, pipeline, log filters,
+   * agent run/stop, guard controls, spend cap, pipeline, log filters,
    * CSV export — plus card-click log filtering. */
   var av = $('view-agents');
   if (av) av.addEventListener('click', function (e) {
@@ -3806,9 +4054,9 @@
     if (!t) return;
     function closest(sel) { return t.closest ? t.closest(sel) : null; }
     var ts = closest('[data-worker-token-save]');
-    if (ts && !ts.disabled) { var inp = $('workerTokenInput'); var v = inp ? inp.value.trim() : ''; setWorkerToken(v); toast(v ? 'اتحفظ رمز تشغيل الوكلاء على الجهاز ده.' : 'اتمسح رمز تشغيل الوكلاء.'); renderAgents(); return; }
+    if (ts && !ts.disabled) { var inp = $('workerTokenInput'); var v = inp ? inp.value.trim() : ''; setWorkerToken(v); guardStatus = null; guardError = ''; guardStatusFetched = false; toast(v ? 'اتحفظ رمز تشغيل الوكلاء على الجهاز ده.' : 'اتمسح رمز تشغيل الوكلاء.'); renderAgents(); return; }
     var tc = closest('[data-worker-token-clear]');
-    if (tc && !tc.disabled) { var inp2 = $('workerTokenInput'); if (inp2) inp2.value = ''; setWorkerToken(''); toast('اتمسح رمز تشغيل الوكلاء.'); renderAgents(); return; }
+    if (tc && !tc.disabled) { var inp2 = $('workerTokenInput'); if (inp2) inp2.value = ''; setWorkerToken(''); guardStatus = null; guardError = ''; guardStatusFetched = false; toast('اتمسح رمز تشغيل الوكلاء.'); renderAgents(); return; }
     var b = closest('[data-agent-toggle]');
     if (b && !b.disabled) { var tid = b.getAttribute('data-agent-toggle'); setAgentEnabled(tid, !isAgentEnabled(tid)); return; }
     var r = closest('[data-agent-run]');
@@ -3824,8 +4072,12 @@
       if (nb) nb.focus();
       return;
     }
-    var pv = closest('[data-provider-toggle]');
-    if (pv && !pv.disabled) { var pid = pv.getAttribute('data-provider-toggle'); setProviderStopped(pid, !isProviderStopped(pid)); return; }
+    var gv = closest('[data-guard-toggle]');
+    if (gv && !gv.disabled) { var gpid = gv.getAttribute('data-guard-toggle'); setGuardStopped(gpid, !isGuardStopped(gpid)); return; }
+    var gc = closest('[data-guard-cap-save]');
+    if (gc && !gc.disabled) { var gcpid = gc.getAttribute('data-guard-cap-save'); var gci = $('guardCapInput-' + gcpid); setGuardCap(gcpid, gci ? gci.value : ''); return; }
+    var gr = closest('[data-guard-refresh]');
+    if (gr && !gr.disabled) { guardStatusFetched = false; guardStatus = null; guardError = ''; fetchGuardStatus(); return; }
     var sc = closest('[data-spend-cap-save]');
     if (sc && !sc.disabled) { var ci = $('spendCapInput'); setSpendCap(ci ? ci.value : ''); return; }
     var pr = closest('[data-pipeline-run]');
@@ -3859,6 +4111,10 @@
   });
   var wcb = $('workerCheckBtn');
   if (wcb) wcb.addEventListener('click', function () { workerStatusChecked = true; checkWorkerStatus(); });
+  var rps = $('runProviderSelect');
+  if (rps) rps.addEventListener('change', function () { setRunProvider(rps.value); });
+  var rcx = $('runCrosscheck');
+  if (rcx) rcx.addEventListener('change', function () { setCrosscheckOn(rcx.checked); });
   var asib = $('adminSignInBtn');
   if (asib) asib.addEventListener('click', function () {
     var s = window.MSK_SYNC;
@@ -4970,8 +5226,13 @@
     _testCheckWorker: checkWorkerStatus,
     _testRunAgent: runAgentOnCurrent,
     _testRunPipeline: runPipelineOnCurrent,
-    _testIsProviderStopped: isProviderStopped,
-    _testSetProviderStopped: setProviderStopped,
+    _testGetRunProvider: getRunProvider,
+    _testSetRunProvider: setRunProvider,
+    _testCrosscheckOn: crosscheckOn,
+    _testSetCrosscheckOn: setCrosscheckOn,
+    _testGuardStatus: function () { return guardStatus; },
+    _testSetGuardStatus: function (s) { guardStatus = sanitizeGuardStatus(s); guardError = ''; guardStatusFetched = true; renderAgents(); },
+    _testIsGuardStopped: isGuardStopped,
     _testGetSpendCap: getSpendCap,
     _testSetSpendCap: setSpendCap,
     _testTodaySpendUsd: todaySpendUsd,

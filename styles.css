@@ -786,6 +786,9 @@ html[data-theme="light"] #view-agents .ag-head{ background:linear-gradient(180de
 #view-agents .ag-head h2 em{ font-style:normal; color:var(--gold); }
 #view-agents .ag-head p{ margin:5px 0 0; color:var(--ink2); font-size:14px; max-width:660px; }
 #view-agents .head-actions{ display:flex; gap:9px; flex-wrap:wrap; align-items:center; }
+#view-agents .head-actions .prov-pick{ display:flex; align-items:center; gap:6px; font-size:13px; font-weight:700; color:var(--ink2); }
+#view-agents .head-actions .prov-pick select{ min-height:36px; font-size:13px; }
+#view-agents .head-actions .xcheck-pick{ display:flex; align-items:center; gap:6px; font-size:13px; font-weight:700; color:var(--ink2); cursor:pointer; }
 
 /* ---------- Stat band (5 live cards) ---------- */
 #view-agents .statband{
