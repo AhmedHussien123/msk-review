@@ -1082,6 +1082,35 @@ async function loadPage(port, seedStorage, opts) {
       if (m[1] !== 'fbDb') { badRecv = m[0]; break; }
     }
     check('no ref object method .set/.update/.remove in sync.js', badRecv === null, 'found ' + badRecv);
+    // 23. Smart review queue + dedicated مرور list (brainstorm phase 1).
+    //     Runs on a FRESH page: section 8 deleted the Arm file on the
+    //     original page (70 questions left), so ARM-001 is only visible
+    //     after a reload, like sections 9+ do.
+    const dom11 = await loadPage(port, {}, { skipGate: true });
+    const w11 = dom11.window; const d11 = w11.document;
+    errors = errors.concat(dom11._errors);
+    const $11 = (id) => d11.getElementById(id);
+    const click11 = (el) => el.dispatchEvent(new w11.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const setSearch11 = (v) => {
+      const inp = $11('searchInput'); inp.value = v;
+      inp.dispatchEvent(new w11.Event('input', { bubbles: true }));
+    };
+    check('smart queue toggle exists', !!$11('smartQueueBtn'), 'no smartQueueBtn');
+    check('smart queue is off by default', w11.MSK_APP.isSmartQueueOn() === false);
+    check('first question is still ARM-001 with smart queue off', $11('qidLabel').textContent === 'ARM-001', $11('qidLabel').textContent);
+    click11($11('smartQueueBtn'));
+    check('smart queue on puts the disputed question first', $11('qidLabel').textContent === 'MSK-IBW1-033', $11('qidLabel').textContent);
+    check('smart queue toggle shows its on state', $11('smartQueueBtn').classList.contains('on'));
+    click11($11('smartQueueBtn'));
+    check('smart queue off restores bank order (ARM-001 first)', $11('qidLabel').textContent === 'ARM-001', $11('qidLabel').textContent);
+    check('murur list exists on the dashboard', !!$11('mururList'), 'no mururList');
+    check('murur list is empty at first', $11('mururList').textContent.indexOf('لسه مفيش') !== -1, $11('mururList').textContent.slice(0, 60));
+    setSearch11('ARM-003');
+    click11($11('mururBtn'));
+    check('murur list shows the flagged question', $11('mururList').textContent.indexOf('ARM-003') !== -1, $11('mururList').textContent.slice(0, 80));
+    click11($11('mururBtn')); // unflag again
+    check('murur list is empty again after unflagging', $11('mururList').textContent.indexOf('ARM-003') === -1, $11('mururList').textContent.slice(0, 60));
+    setSearch11('');
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

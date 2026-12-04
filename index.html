@@ -100,6 +100,11 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
               <div id="queueList"></div>
             </div>
             <div class="card">
+              <h3>قائمة المرور ★</h3>
+              <p class="hint">الأسئلة الصعبة المحفوظة لجلسة المرور مع دكتور عمر — دوس على أي سؤال يفتحه في شاشة المراجعة.</p>
+              <div id="mururList"></div>
+            </div>
+            <div class="card">
               <h3>التوزيع على الشباتر</h3>
               <p class="hint">عدد الأسئلة الجاهزة من إجمالي كل شابتر.</p>
               <div id="chapterBars"></div>
@@ -159,6 +164,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           </div>
           <button class="toggle-chip" id="hardToggle" type="button">★ مرور فقط <span class="cnt" data-cnt="hard">0</span></button>
           <button class="btn small" id="firstUnapprovedBtn" type="button">⏭ أول غير معتمد</button>
+          <button class="toggle-chip" id="smartQueueBtn" type="button" title="الطابور الذكي: الأسئلة اللي عليها مشاكل مفتوحة أو متنازع عليها تطلع الأول في قائمة المراجعة">🧠 طابور ذكي</button>
         </div>
         <div id="fileBanner" class="file-banner" hidden>
           <span id="fileBannerText"></span>
