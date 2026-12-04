@@ -124,6 +124,11 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
               <div id="activityLog"></div>
             </div>
             <div class="card">
+              <h3>تقدّم المراجعين</h3>
+              <p class="hint">عدد الاعتمادات لكل مراجع، متقسّمة على الشباتر — من سجل الاعتمادات (الاعتماد الملغي بيتخصم).</p>
+              <div id="reviewerProgress"></div>
+            </div>
+            <div class="card">
               <h3>التصدير</h3>
               <p class="hint">ملفا Word (أسئلة + إجابات) من الأسئلة الجاهزة فقط، والترقيم يبدأ من 1 في كل شابتر.</p>
               <div id="exportWarn"></div>
@@ -176,6 +181,26 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
             <div id="questionCard" class="qcard"></div>
             <div id="detailsPanel" class="details" hidden></div>
             <div id="dupPanel" class="dup-panel" hidden></div>
+            <div class="card" id="commentsCard" style="margin-top:12px">
+              <h3>النقاش 💬</h3>
+              <p class="hint">ناقش السؤال هنا بدل التليجرام — والقرار النهائي بيتسجّل لما النقاش يتقفل.</p>
+              <div id="commentsList"></div>
+              <div id="commentForm">
+                <textarea id="commentInput" rows="2" placeholder="اكتب تعليقك…" style="width:100%"></textarea>
+                <div style="display:flex; gap:8px; margin-top:6px; flex-wrap:wrap">
+                  <button class="btn small" id="commentAddBtn" type="button">إضافة تعليق</button>
+                </div>
+              </div>
+              <div id="commentResolveRow" style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap">
+                <input id="commentDecisionInput" placeholder="القرار النهائي (اختياري)…" style="flex:1; min-width:160px">
+                <button class="btn small" id="commentResolveBtn" type="button">قفل النقاش بالقرار</button>
+              </div>
+              <div id="commentClosedRow" hidden style="margin-top:8px">
+                <span class="chip green">النقاش مقفول ✓</span>
+                <span id="commentDecisionText" class="muted"></span>
+                <button class="btn small" id="commentReopenBtn" type="button">إعادة فتح النقاش</button>
+              </div>
+            </div>
           </div>
         </div>
         <!-- Hidden compat shims: the old filter controls the tests drive. -->
