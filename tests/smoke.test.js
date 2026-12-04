@@ -1544,6 +1544,52 @@ async function loadPage(port, seedStorage, opts) {
     click22($22('adminSignInBtn'));
     await sleep(100);
     check('successful admin sign-in clears the error and shows the signed-in line', $22('adminAuthStatus').textContent.indexOf('مسجّل دخول أدمن') !== -1 && $22('adminAuthStatus').textContent.indexOf('الإيميل أو كلمة السر غلط') === -1, $22('adminAuthStatus').textContent);
+    // 36. Agents page cleanup (simplify + widen): cards render collapsed
+    //     with a "تفاصيل" expander, the grid is 2 columns wide, the run
+    //     log keeps all 10 columns, and run/stop still work.
+    const dom23 = await loadPage(port, {}, { skipGate: true });
+    const w23 = dom23.window; const d23 = w23.document;
+    errors = errors.concat(dom23._errors);
+    const $23 = (id) => d23.getElementById(id);
+    const click23 = (el) => el.dispatchEvent(new w23.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const key23 = (el, k) => el.dispatchEvent(new w23.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+    w23.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    click23(d23.querySelector('[data-view="agents"]'));
+    const card23 = (id) => d23.querySelector('.agent[data-agent="' + id + '"]');
+    const detDisplays = (card) => Array.prototype.map.call(card.querySelectorAll('.a-details'), function (el) { return w23.getComputedStyle(el).display; });
+    var solverCard = card23('solver');
+    check('agent cards render collapsed by default (details hidden)', !!solverCard && !solverCard.classList.contains('details-open') && detDisplays(solverCard).every(function (d) { return d === 'none'; }) && solverCard.querySelector('[data-agent-details="solver"]').getAttribute('aria-expanded') === 'false', detDisplays(solverCard).join(','));
+    check('collapsed card still shows title, confidence and run/stop buttons', !!solverCard && solverCard.querySelector('.a-title').textContent.indexOf('الحلّال') !== -1 && solverCard.querySelector('.conf-row').textContent.indexOf('ثقة آخر تشغيل') !== -1 && !!solverCard.querySelector('[data-agent-run="solver"]') && !!solverCard.querySelector('[data-agent-toggle="solver"]'));
+    click23(solverCard.querySelector('[data-agent-details="solver"]'));
+    solverCard = card23('solver');
+    check('تفاصيل expander opens the card details', !!solverCard && solverCard.classList.contains('details-open') && detDisplays(solverCard).every(function (d) { return d !== 'none'; }) && solverCard.querySelector('[data-agent-details="solver"]').getAttribute('aria-expanded') === 'true', detDisplays(solverCard).join(','));
+    check('clicking تفاصيل does not filter the log like a card click does', !d23.querySelector('.agent.selected'));
+    click23(solverCard.querySelector('.a-title'));
+    check('clicking the card body still filters the log', !!d23.querySelector('.agent[data-agent="solver"].selected'));
+    click23(card23('solver').querySelector('.a-title'));
+    check('clicking the card body again clears the log filter', !d23.querySelector('.agent.selected'));
+    key23(card23('solver').querySelector('[data-agent-details="solver"]'), 'Enter');
+    check('Enter on the تفاصيل toggle does not filter the log', !d23.querySelector('.agent.selected'));
+    click23(card23('solver').querySelector('[data-agent-details="solver"]'));
+    solverCard = card23('solver');
+    check('تفاصيل expander closes the card details again', !!solverCard && !solverCard.classList.contains('details-open') && detDisplays(solverCard).every(function (d) { return d === 'none'; }) && solverCard.querySelector('[data-agent-details="solver"]').getAttribute('aria-expanded') === 'false');
+    var css36 = fs.readFileSync(path.join(ROOT, 'styles.css'), 'utf8');
+    check('agents grid is 2 columns on wide screens', css36.indexOf('#view-agents .agents{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; padding:20px;') !== -1);
+    check('agents grid keeps 1 column on mobile', css36.indexOf("@media (max-width:640px){ #view-agents .agents{ grid-template-columns:1fr; } }") !== -1);
+    check('run log keeps all 10 columns', d23.querySelectorAll('.run-head > span').length === 10, d23.querySelectorAll('.run-head > span').length + ' header cells');
+    // Run button: in jsdom fetch is unavailable, so the run attempt
+    // stops at the fetch check; with fetch it would stop at the missing
+    // token. Either way the button must fire runAgentOnCurrent — and the
+    // open details must survive the re-render.
+    click23(card23('solver').querySelector('[data-agent-details="solver"]'));
+    click23(card23('solver').querySelector('[data-agent-run="solver"]'));
+    check('run button still fires (run attempt starts and reports why it cannot proceed)', $23('workerStatus').textContent.indexOf('رمز تشغيل') !== -1 || $23('workerStatus').textContent.indexOf('مش بيدعم fetch') !== -1, $23('workerStatus').textContent);
+    check('open details survive a full re-render after a run attempt', card23('solver').classList.contains('details-open'));
+    var skToggle23 = card23('skeptic').querySelector('[data-agent-toggle="skeptic"]');
+    click23(skToggle23);
+    check('emergency stop still works after the card restructure', w23.MSK_APP._testIsAgentEnabled('skeptic') === false);
+    click23(card23('skeptic').querySelector('[data-agent-toggle="skeptic"]'));
+    check('stopped agent can be restarted again', w23.MSK_APP._testIsAgentEnabled('skeptic') === true);
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
