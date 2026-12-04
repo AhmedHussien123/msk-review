@@ -1796,7 +1796,7 @@
       var stage = PIPELINE_STAGES[a.stage - 1] ? PIPELINE_STAGES[a.stage - 1].id : null;
       if (stage) setPipeline(q.qid, stage, agentId, conf);
       setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
-      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, crosscheck: data && data.crosscheck });
+      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', result: data && data.result, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, crosscheck: data && data.crosscheck });
       renderAgents();
       return true;
     }).catch(function (err) {
@@ -1939,6 +1939,25 @@
       } catch (e) { /* local mirror already has it */ }
     }
   }
+  /* The reason text shown in a run row's expanded detail. Most agents
+   * return a top-level `reason`; the Reporter returns none — its
+   * decision text is `result.report` (markdown) — and the Skeptic
+   * returns none either — its decision text is the `proof` of each
+   * break in `result.breaks`. Use the Worker's own text, verbatim;
+   * never invent a summary. The Extractor returns no reason text at
+   * all (its output is the extracted questions), so its rows keep the
+   * "no reason" note — as do runs recorded before this change, which
+   * carry no reason. */
+  function runReasonFromResponse(data) {
+    if (data && typeof data.reason === 'string' && data.reason.trim()) return data.reason;
+    var res = data && data.result;
+    if (res && typeof res.report === 'string' && res.report.trim()) return res.report;
+    if (res && Array.isArray(res.breaks) && res.breaks.length) {
+      var proofs = res.breaks.map(function (b) { return b && typeof b.proof === 'string' ? b.proof : ''; }).filter(function (s) { return !!s; });
+      if (proofs.length) return proofs.join('\n');
+    }
+    return '';
+  }
   /* Cross-check result, copied from the Worker response only: both
    * legs (provider + model + decision + confidence + reason each),
    * the agreement flag, and the Worker's agreementNote — agreement
@@ -1953,7 +1972,7 @@
         clean.model = leg.model || null;
         clean.decision = leg.decision || null;
         clean.confidence = typeof leg.confidence === 'number' ? leg.confidence : null;
-        clean.reason = String(leg.reason || '');
+        clean.reason = runReasonFromResponse(leg);
       } else {
         clean.error = leg.error || 'error';
         clean.detail = String(leg.detail || '');
@@ -1988,7 +2007,7 @@
       agent: agentId, qid: qid,
       decision: (outcome && outcome.decision) || (outcome && outcome.ok ? 'ok' : 'error'),
       confidence: typeof (outcome && outcome.confidence) === 'number' ? outcome.confidence : 0,
-      reason: String((outcome && outcome.reason) || ''),
+      reason: runReasonFromResponse(outcome),
       provider: (outcome && outcome.provider) || null,
       model: (outcome && outcome.model) || null,
       serverMs: typeof (outcome && outcome.serverMs) === 'number' ? outcome.serverMs : null,
@@ -5214,6 +5233,7 @@
     _testSetPipeline: setPipeline,
     _testLogAudit: logAudit,
     _testLogAgentRun: recordAgentRun,
+    _testRunReasonFromResponse: runReasonFromResponse,
     _testAgentRuns: function () { return agentRuns.slice(); },
     _testSetAgentRunsUnavailable: function (v) { agentRunsUnavailable = !!v; renderAgents(); },
     _testIsAdminUser: isAdminUser,
