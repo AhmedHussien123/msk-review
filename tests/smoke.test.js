@@ -1451,6 +1451,56 @@ async function loadPage(port, seedStorage, opts) {
     $20('adminPassInput').value = 'secret';
     click20($20('adminSignInBtn'));
     check('admin sign-in without sync fails visibly', $20('adminAuthStatus').textContent.indexOf('المزامنة مش متاحة') !== -1, $20('adminAuthStatus').textContent);
+
+    // 33. Agents redesign (charcoal + teal): live stat band, token panel,
+    //     cost/provider/model columns, provider stop, spend cap, shortcuts.
+    //     (Seed bank here: 85 questions, 15 approved, 0 source-backed.)
+    const dom21 = await loadPage(port, {}, { skipGate: true });
+    const w21 = dom21.window; const d21 = w21.document;
+    errors = errors.concat(dom21._errors);
+    const $21 = (id) => d21.getElementById(id);
+    const click21 = (el) => el.dispatchEvent(new w21.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const key21 = (k, opts) => d21.dispatchEvent(new w21.KeyboardEvent('keydown', Object.assign({ key: k, bubbles: true, cancelable: true }, opts || {})));
+    w21.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    click21(d21.querySelector('[data-view="agents"]'));
+    check('agents stat band shows live counts with the honest 0-source line', $21('agentsStats').textContent.indexOf('15 / 85') !== -1 && $21('agentsStats').textContent.indexOf('0 من 85 ليهم مصدر إجابة مسجل') !== -1, $21('agentsStats').textContent.slice(0, 160));
+    check('token panel reports the token as unset (401) before any token is stored', $21('tokenState').textContent.indexOf('مش متظبط') !== -1 && $21('tokenState').textContent.indexOf('401') !== -1, $21('tokenState').textContent);
+    check('error-states panel names the Worker failure modes', $21('view-agents').textContent.indexOf('WORKER_TOKEN_NOT_SET') !== -1 && $21('view-agents').textContent.indexOf('NO_API_KEY') !== -1 && $21('view-agents').textContent.indexOf('401') !== -1);
+    check('pipeline run button exists for the admin', !!d21.querySelector('[data-pipeline-run]') && d21.querySelector('[data-pipeline-run]').disabled === false);
+    // Store a token: the token panel flips to "set".
+    w21.localStorage.setItem('msk-review-worker-token-v1', 'test-token');
+    click21(d21.querySelector('[data-view="dashboard"]'));
+    click21(d21.querySelector('[data-view="agents"]'));
+    check('token panel reports the token as set after storing one', $21('tokenState').textContent.indexOf('متظبط') !== -1, $21('tokenState').textContent);
+    // Stub a successful run with a full trace, then check the columns.
+    w21.fetch = async () => ({ ok: true, status: 200, json: async () => ({ agent: 'solver', stage: 4, decision: 'ok', reason: 'الإجابة مطابقة للمنهج', confidence: 90, provider: 'gemini', model: 'gemini-3.5-flash', serverMs: 2012, usage: { prompt: 147, completion: 77, total: 520, thoughts: 296, cached: null }, result: {} }) });
+    const ranOk21 = await w21.MSK_APP._testRunAgent('solver');
+    check('run log shows provider, model and the $0.0000 free-plan cost', ranOk21 === true && $21('agentRunsLog').textContent.indexOf('gemini') !== -1 && $21('agentRunsLog').textContent.indexOf('gemini-3.5-flash') !== -1 && $21('agentRunsLog').textContent.indexOf('$0.0000') !== -1, $21('agentRunsLog').textContent.slice(0, 200));
+    // Provider stop blocks runs site-side; restarting unblocks.
+    w21.MSK_APP._testSetProviderStopped('gemini', true);
+    const ranStopped = await w21.MSK_APP._testRunAgent('solver');
+    check('stopped Gemini source blocks new runs', ranStopped === false && $21('toast').textContent.indexOf('موقوف') !== -1, $21('toast').textContent);
+    w21.MSK_APP._testSetProviderStopped('gemini', false);
+    // Spend cap: a recorded $0.50 run plus a $0.10 cap blocks new runs.
+    w21.MSK_APP._testLogAgentRun('solver', 'ARM-001', { ok: true, decision: 'ok', confidence: 90, reason: 'x', costUsd: 0.5 });
+    check('today spend sums run costs ($0.5000)', Math.abs(w21.MSK_APP._testTodaySpendUsd() - 0.5) < 1e-9, String(w21.MSK_APP._testTodaySpendUsd()));
+    w21.MSK_APP._testSetSpendCap(0.1);
+    check('spend cap blocks new runs once today spend passes it', w21.MSK_APP._testSpendCapBlocks() === true && (await w21.MSK_APP._testRunAgent('solver')) === false);
+    w21.MSK_APP._testSetSpendCap(0);
+    // Log search: '/' focuses it, typing filters, Esc clears.
+    key21('/');
+    check("'/' focuses the run-log search on the agents view", d21.activeElement === $21('logSearch'));
+    const ls21 = $21('logSearch');
+    ls21.value = 'zzz-no-match';
+    ls21.dispatchEvent(new w21.Event('input', { bubbles: true }));
+    check('log search filters out non-matching runs', $21('agentRunsLog').textContent.indexOf('مفيش تشغيلات مطابقة') !== -1, $21('agentRunsLog').textContent.slice(0, 80));
+    key21('Escape');
+    check('Esc clears the log search and shows the runs again', $21('agentRunsLog').textContent.indexOf('ARM-001') !== -1 && $21('logSearch').value === '', $21('agentRunsLog').textContent.slice(0, 80));
+    // T deletes in review (opens the delete overlay asking for a reason).
+    click21(d21.querySelector('[data-view="review"]'));
+    key21('t');
+    check("T opens delete for the current question (same as Del)", $21('delOverlay').hidden === false);
+    click21($21('cancelDel'));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
