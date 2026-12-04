@@ -20,6 +20,18 @@
  *   NO_API_KEY — by design, no key is invented or stored in this repo.
  *   The secret is only reachable because fetch takes the env argument.
  *
+ * CORS: the site calls this worker from the browser (origin
+ * https://ahmedhussien123.github.io), so the worker answers OPTIONS
+ * preflight and adds Access-Control-Allow-Origin for that origin only
+ * (never `*`) to every response, including errors — otherwise the
+ * browser rejects the call and the site cannot even read a 503
+ * NO_API_KEY. Any other origin gets no allow header.
+ *
+ * Deployed (2026-12-04): https://msk-review-agents.jbdh2164.workers.dev/
+ * — imported from this repo into Cloudflare, but auto-deploy follows
+ * the clone repo Abdo217869/msk-review-agents, NOT this repo. A push
+ * here does not redeploy the live worker; redeploy from this repo with
+ * `wrangler deploy`, or sync / re-point the Cloudflare connection.
  * Phase 5 shipped the first 3 agents (extractor, classifier,
  * source-reviewer). Phase 6 added the rest: solver, skeptic and reporter
  * call the model; general-reviewer prepares the brief for Muse (it IS
@@ -40,6 +52,32 @@ const AGENTS = [
 
 const PIPELINE_STAGES = ['extracted', 'classified', 'source-checked', 'solved', 'skeptic-checked', 'review', 'reported', 'done'];
 const CONFIDENCE_DEFAULT = 70;
+
+// CORS: only the review site may call this worker from a browser.
+// The site origin is https://ahmedhussien123.github.io — never `*`.
+// Any other origin gets no Access-Control-Allow-Origin header, so the
+// browser blocks the call by design.
+const SITE_ORIGIN = 'https://ahmedhussien123.github.io';
+
+function corsHeaders(request) {
+  var origin = '';
+  try { origin = (request && request.headers) ? (request.headers.get('origin') || '') : ''; } catch (e) { origin = ''; }
+  if (origin !== SITE_ORIGIN) return {};
+  return {
+    'Access-Control-Allow-Origin': SITE_ORIGIN,
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, x-gemini-key',
+    'Access-Control-Max-Age': '86400',
+    'Vary': 'Origin'
+  };
+}
+
+function withCors(res, request) {
+  var headers = new Headers(res.headers);
+  var extra = corsHeaders(request);
+  Object.keys(extra).forEach(function (k) { headers.set(k, extra[k]); });
+  return new Response(res.body, { status: res.status, headers: headers });
+}
 
 function json(body, status) {
   return new Response(JSON.stringify(body), { status: status || 200, headers: { 'content-type': 'application/json' } });
@@ -187,31 +225,46 @@ export default {
     var url = new URL(request.url);
     var path = url.pathname;
 
+    // CORS preflight from the site: answer it, with the allow headers
+    // only for the site origin. Any other origin gets a bare 204 — the
+    // browser then blocks the call, by design.
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders(request) });
+    }
+    var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      return json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES });
-    }
-    if (request.method === 'GET' && path === '/agents') {
-      return json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT });
-    }
-    if (request.method === 'POST' && path.indexOf('/run/') === 0) {
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES });
+    } else if (request.method === 'GET' && path === '/agents') {
+      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT });
+    } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
       var agentId = decodeURIComponent(path.slice('/run/'.length));
       var agent = findAgent(agentId);
-      if (!agent) return json({ error: 'UNKNOWN_AGENT', agent: agentId }, 404);
-      var body = {};
-      try { body = await request.json(); } catch (e) { body = {}; }
-      return runAgent(agent, body, resolveApiKey(body, request, env));
-    }
-    if (request.method === 'POST' && path === '/audit') {
+      if (!agent) {
+        res = json({ error: 'UNKNOWN_AGENT', agent: agentId }, 404);
+      } else {
+        var body = {};
+        try { body = await request.json(); } catch (e) { body = {}; }
+        res = await runAgent(agent, body, resolveApiKey(body, request, env));
+      }
+    } else if (request.method === 'POST' && path === '/audit') {
       var entry = {};
       try { entry = await request.json(); } catch (e) { entry = {}; }
       var problems = validateAuditEntry(entry);
-      if (problems.length) return json({ error: 'INVALID_AUDIT_ENTRY', problems: problems }, 400);
-      // The worker is stateless in this skeleton: the caller persists the
-      // entry to the Firebase /audit node (the shared audit log shown in
-      // the site's Agents view). Returning the normalised entry confirms
-      // the shape; a KV/Durable-Object store is a later step if needed.
-      return json({ ok: true, entry: { qid: entry.qid, agent: entry.agent, decision: entry.decision, reason: entry.reason, confidence: entry.confidence, time: entry.time || new Date().toISOString() } });
+      if (problems.length) {
+        res = json({ error: 'INVALID_AUDIT_ENTRY', problems: problems }, 400);
+      } else {
+        // The worker is stateless in this skeleton: the caller persists the
+        // entry to the Firebase /audit node (the shared audit log shown in
+        // the site's Agents view). Returning the normalised entry confirms
+        // the shape; a KV/Durable-Object store is a later step if needed.
+        res = json({ ok: true, entry: { qid: entry.qid, agent: entry.agent, decision: entry.decision, reason: entry.reason, confidence: entry.confidence, time: entry.time || new Date().toISOString() } });
+      }
+    } else {
+      res = json({ error: 'NOT_FOUND', path: path }, 404);
     }
-    return json({ error: 'NOT_FOUND', path: path }, 404);
+    // Every response carries the CORS headers (when the caller is the
+    // site origin), including errors — the browser must be able to read
+    // a 503 NO_API_KEY or a 404 to show it to the user.
+    return withCors(res, request);
   }
 };

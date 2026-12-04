@@ -1,7 +1,10 @@
 # Agent-company Worker — deploy guide
 
-> Skeleton for phases 5–6. Nothing here is live yet: deploying needs a
-> human with a Cloudflare account. **No API keys in this repo, ever.**
+> Deployed 2026-12-04 at https://msk-review-agents.jbdh2164.workers.dev/
+> (Cloudflare account of the user). **No API keys in this repo, ever.**
+> Auto-deploy follows the clone repo `Abdo217869/msk-review-agents`,
+> not this repo — a push here does not redeploy the live Worker; redeploy
+> from this repo with `wrangler deploy`, or sync / re-point the connection.
 
 ## What this is
 
@@ -17,6 +20,17 @@ Endpoints:
 | `GET /agents` | Full registry (stages, thresholds, permissions) |
 | `POST /run/:agent` | Run one agent on one input. Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. |
 | `POST /audit` | Validates one audit-log entry shape (the caller persists it to Firebase `/audit`). |
+
+## CORS
+
+The site calls the Worker from the browser, so the Worker answers
+`OPTIONS` preflight and adds `Access-Control-Allow-Origin` for
+`https://ahmedhussien123.github.io` only (never `*`) to every
+response, including errors — the browser must be able to read a `503
+NO_API_KEY` to show it. Any other origin gets no allow header.
+Until a build with this is deployed, browser calls from the site are
+rejected by the browser with no clear error, so the site must not be
+wired to the Worker before the CORS build is live.
 
 ## Deploy (human steps)
 
@@ -38,8 +52,13 @@ Endpoints:
 
 ## What is blocked
 
-- No Cloudflare account is connected to this repo, and no Gemini key
-  exists here. Both are human steps; nothing in this repo invents them.
+- The live Worker is the pre-CORS build. The CORS build in this repo
+  goes live only when a human redeploys it (`wrangler deploy` from this
+  repo, or sync / re-point the Cloudflare connection — see the note at
+  the top). Until then the site must not call the Worker.
+- The Gemini key is a human step: set it as a secret
+  (`wrangler secret put GEMINI_API_KEY`) or supply it per batch. No key
+  exists in this repo, and nothing here invents one.
 - The worker is stateless in this skeleton: the caller (site or batch
   runner) persists audit entries to Firebase `/audit` and updates each
   question's `pipeline.stage`. A KV/Durable-Object store is a later step

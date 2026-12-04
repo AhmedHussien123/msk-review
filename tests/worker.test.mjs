@@ -1,4 +1,4 @@
-// Worker key-resolution tests (no dependencies, no real Gemini call).
+// Worker key-resolution + CORS tests (no dependencies, no real Gemini call).
 // Run by `npm test` after the agents test. Stubs global fetch so the
 // Gemini call never leaves the process, and drives the worker's fetch
 // handler directly with mock Requests and env objects.
@@ -67,6 +67,40 @@ check('no key means no Gemini call', seenKeys.length === 0, String(seenKeys.leng
 const briefReq = new Request('http://localhost/run/general-reviewer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: { question: {}, decisions: [] } }) });
 const briefRes = await worker.fetch(briefReq, {});
 check('general-reviewer works with no key', briefRes.status === 200, 'status=' + briefRes.status);
+
+// 6. CORS: the site origin gets the allow headers on every response
+// (including preflight and errors); any other origin gets none.
+const SITE_ORIGIN = 'https://ahmedhussien123.github.io';
+async function callWorker({ method = 'GET', path = '/', origin = '', body = null } = {}) {
+  const headers = { ...(origin ? { origin } : {}) };
+  if (body !== null) headers['content-type'] = 'application/json';
+  const req = new Request('http://localhost' + path, {
+    method,
+    headers,
+    body: body === null ? undefined : JSON.stringify(body),
+  });
+  const res = await worker.fetch(req, {});
+  const text = await res.text();
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+  return { status: res.status, headers: res.headers, json: parsed };
+}
+
+let c = await callWorker({ method: 'OPTIONS', path: '/run/solver', origin: SITE_ORIGIN });
+check('CORS preflight from the site origin returns 204', c.status === 204, 'status=' + c.status);
+check('CORS preflight allows the site origin', c.headers.get('access-control-allow-origin') === SITE_ORIGIN, String(c.headers.get('access-control-allow-origin')));
+check('CORS preflight allows POST and OPTIONS', (c.headers.get('access-control-allow-methods') || '').indexOf('POST') !== -1 && (c.headers.get('access-control-allow-methods') || '').indexOf('OPTIONS') !== -1, String(c.headers.get('access-control-allow-methods')));
+check('CORS preflight allows Content-Type and x-gemini-key', (c.headers.get('access-control-allow-headers') || '').indexOf('x-gemini-key') !== -1, String(c.headers.get('access-control-allow-headers')));
+c = await callWorker({ method: 'OPTIONS', path: '/run/solver', origin: 'https://evil.example' });
+check('CORS preflight from another origin gets no allow header', c.headers.get('access-control-allow-origin') === null, String(c.headers.get('access-control-allow-origin')));
+c = await callWorker({ method: 'GET', path: '/', origin: SITE_ORIGIN });
+check('GET / from the site origin carries the CORS header', c.headers.get('access-control-allow-origin') === SITE_ORIGIN, String(c.headers.get('access-control-allow-origin')));
+c = await callWorker({ method: 'GET', path: '/', origin: 'https://evil.example' });
+check('GET / from another origin carries no CORS header', c.headers.get('access-control-allow-origin') === null, String(c.headers.get('access-control-allow-origin')));
+c = await callWorker({ method: 'GET', path: '/nope', origin: SITE_ORIGIN });
+check('404 from the site origin still carries the CORS header', c.status === 404 && c.headers.get('access-control-allow-origin') === SITE_ORIGIN, 'status=' + c.status);
+c = await callWorker({ method: 'POST', path: '/run/solver', origin: SITE_ORIGIN, body: { input: { question: 'Q?' } } });
+check('503 NO_API_KEY from the site origin still carries the CORS header', c.status === 503 && c.json && c.json.error === 'NO_API_KEY' && c.headers.get('access-control-allow-origin') === SITE_ORIGIN, 'status=' + c.status);
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
