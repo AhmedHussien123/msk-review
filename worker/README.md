@@ -15,7 +15,7 @@ Endpoints:
 |---|---|
 | `GET /` | Service status + agent list + pipeline stages |
 | `GET /agents` | Full registry (stages, thresholds, permissions) |
-| `POST /run/:agent` | Run one agent on one input. Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. |
+| `POST /run/:agent` | Run one agent on one input. Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. |
 | `POST /audit` | Validates one audit-log entry shape (the caller persists it to Firebase `/audit`). |
 
 ## Deploy (human steps)
@@ -27,11 +27,14 @@ Endpoints:
 4. The Worker URL is printed by Wrangler, e.g.
    `https://msk-review-agents.<subdomain>.workers.dev`.
 5. Use it: `POST <url>/run/classifier` with a body containing `input`
-   and the caller's own Gemini key (`apiKey`). Without a key the call
-   answers `503 NO_API_KEY` — that is the designed behaviour.
-6. (Optional, later) Set a shared key as a secret instead of passing it
-   per call: `wrangler secret put GEMINI_API_KEY`. Only a human with the
-   account can do this.
+   and the caller's own Gemini key. The key is resolved in order:
+   body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY`
+   Worker secret. Without a key anywhere the call answers
+   `503 NO_API_KEY` — that is the designed behaviour.
+6. (Recommended) Set a shared key as a secret so calls need no
+   per-call key: `wrangler secret put GEMINI_API_KEY`. Only a human
+   with the account can do this; the secret lives in Cloudflare, never
+   in this repo.
 
 ## What is blocked
 

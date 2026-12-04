@@ -12,10 +12,13 @@
  *
  * What is NOT live yet (blocked, needs a human with the accounts):
  * - `wrangler deploy` on a Cloudflare account (see worker/README.md).
- * - A Gemini API key, supplied per batch by the person running it
- *   (header x-gemini-key, or the GEMINI_API_KEY secret). Without a key
- *   every /run call answers 503 NO_API_KEY — by design, no key is
- *   invented or stored in this repo.
+ * - A Gemini API key, supplied per batch by the person running it.
+ *   Key resolution, in order: request body `apiKey`, the `x-gemini-key`
+ *   header, then the `GEMINI_API_KEY` Worker secret (env — set with
+ *   `wrangler secret put GEMINI_API_KEY` by a human with the account;
+ *   see worker/README.md). Without a key every /run call answers 503
+ *   NO_API_KEY — by design, no key is invented or stored in this repo.
+ *   The secret is only reachable because fetch takes the env argument.
  *
  * Phase 5 shipped the first 3 agents (extractor, classifier,
  * source-reviewer). Phase 6 added the rest: solver, skeptic and reporter
@@ -119,7 +122,20 @@ const PROMPTS = {
   }
 };
 
-async function runAgent(agent, body) {
+/**
+ * Key resolution, in order: request body apiKey, the x-gemini-key
+ * header, then the GEMINI_API_KEY Worker secret (env). A stored secret
+ * is only reachable because the fetch handler takes the env argument.
+ */
+function resolveApiKey(body, request, env) {
+  if (body && body.apiKey) return body.apiKey;
+  var headerKey = (request && request.headers) ? request.headers.get('x-gemini-key') : '';
+  if (headerKey) return headerKey;
+  if (env && env.GEMINI_API_KEY) return env.GEMINI_API_KEY;
+  return '';
+}
+
+async function runAgent(agent, body, apiKey) {
   if (agentStopped(agent, body)) {
     return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0 }, 423);
   }
@@ -135,9 +151,8 @@ async function runAgent(agent, body) {
     };
     return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'General Reviewer is Muse — the review happens in the Muse loop, not in the worker. Brief prepared.', confidence: 100, result: { brief: brief } });
   }
-  var apiKey = (body && body.apiKey) || '';
   if (!apiKey) {
-    return json({ error: 'NO_API_KEY', agent: agent.id, detail: 'No Gemini API key was supplied. The key comes from the person running the batch (request body apiKey) — it is never stored in the repo or in the worker.' }, 503);
+    return json({ error: 'NO_API_KEY', agent: agent.id, detail: 'No Gemini API key was supplied. Supply one per batch as body apiKey or the x-gemini-key header, or set GEMINI_API_KEY as a Worker secret — it is never stored in the repo.' }, 503);
   }
   var promptFn = PROMPTS[agent.id];
   if (!promptFn) return json({ error: 'NO_PROMPT', agent: agent.id }, 500);
@@ -168,7 +183,7 @@ function validateAuditEntry(e) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     var url = new URL(request.url);
     var path = url.pathname;
 
@@ -184,7 +199,7 @@ export default {
       if (!agent) return json({ error: 'UNKNOWN_AGENT', agent: agentId }, 404);
       var body = {};
       try { body = await request.json(); } catch (e) { body = {}; }
-      return runAgent(agent, body);
+      return runAgent(agent, body, resolveApiKey(body, request, env));
     }
     if (request.method === 'POST' && path === '/audit') {
       var entry = {};

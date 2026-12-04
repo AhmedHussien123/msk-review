@@ -1,0 +1,73 @@
+// Worker key-resolution tests (no dependencies, no real Gemini call).
+// Run by `npm test` after the agents test. Stubs global fetch so the
+// Gemini call never leaves the process, and drives the worker's fetch
+// handler directly with mock Requests and env objects.
+//
+// The worker source is ESM (`export default`) while the repo package is
+// CommonJS, so it is loaded via a temp .mjs copy outside the repo.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tmpPath = path.join(os.tmpdir(), 'msk-worker-under-test-' + process.pid + '.mjs');
+fs.copyFileSync(path.join(root, 'worker', 'src', 'index.js'), tmpPath);
+const worker = (await import(pathToFileURL(tmpPath).href)).default;
+fs.unlinkSync(tmpPath);
+
+let fails = 0;
+function check(name, ok, extra) {
+  if (ok) console.log('PASS — ' + name);
+  else { fails++; console.log('FAIL — ' + name + (extra ? ' (' + extra + ')' : '')); }
+}
+
+const seenKeys = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url) => {
+  seenKeys.push(new URL(url).searchParams.get('key'));
+  return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"answer":"A","reason":"curriculum supports it","confidence":90}' }] } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+};
+
+async function runSolver({ env = {}, headers = {}, body = {} } = {}) {
+  const req = new Request('http://localhost/run/solver', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+  const res = await worker.fetch(req, env);
+  return { status: res.status, json: await res.json() };
+}
+
+// 1. env secret works with no body key and no header.
+seenKeys.length = 0;
+let r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('env GEMINI_API_KEY works with no body key', r.status === 200 && r.json.decision === 'ok' && r.json.confidence === 90, 'status=' + r.status);
+check('env key is the one sent to Gemini', seenKeys[0] === 'env-key-123', String(seenKeys[0]));
+
+// 2. header key works with no body key and no env.
+seenKeys.length = 0;
+r = await runSolver({ headers: { 'x-gemini-key': 'header-key-456' }, body: { input: { question: 'Q?' } } });
+check('x-gemini-key header works with no body key', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+check('header key is the one sent to Gemini', seenKeys[0] === 'header-key-456', String(seenKeys[0]));
+
+// 3. body key still works and wins over header and env.
+seenKeys.length = 0;
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, headers: { 'x-gemini-key': 'header-key-456' }, body: { input: { question: 'Q?' }, apiKey: 'body-key-789' } });
+check('body apiKey still works', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+check('body key wins over header and env', seenKeys[0] === 'body-key-789', String(seenKeys[0]));
+
+// 4. no key anywhere still returns 503 NO_API_KEY and never calls Gemini.
+seenKeys.length = 0;
+r = await runSolver({ body: { input: { question: 'Q?' } } });
+check('no key at all returns 503 NO_API_KEY', r.status === 503 && r.json.error === 'NO_API_KEY', 'status=' + r.status);
+check('no key means no Gemini call', seenKeys.length === 0, String(seenKeys.length));
+
+// 5. general-reviewer still needs no key (it is Muse, no model call).
+const briefReq = new Request('http://localhost/run/general-reviewer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: { question: {}, decisions: [] } }) });
+const briefRes = await worker.fetch(briefReq, {});
+check('general-reviewer works with no key', briefRes.status === 200, 'status=' + briefRes.status);
+
+globalThis.fetch = realFetch;
+console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
+process.exit(fails ? 1 : 0);
