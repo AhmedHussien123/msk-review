@@ -75,6 +75,8 @@ check('worker supports the x-gemini-key header', workerSrc.includes("x-gemini-ke
 check('worker calls gemini-3.5-flash, never the retired gemini-2.0-flash', workerSrc.includes("GEMINI_MODEL = 'gemini-3.5-flash'") && !/GEMINI_(FALLBACK_)?MODEL = 'gemini-2\.0-flash'/.test(workerSrc));
 check('worker retries a 404 model with gemini-3.5-flash-lite', workerSrc.includes('gemini-3.5-flash-lite') && workerSrc.indexOf('HTTP 404') !== -1);
 check('worker MODEL_ERROR carries the full Gemini error body', workerSrc.includes('bodyText') && workerSrc.indexOf('Gemini request failed with HTTP') !== -1);
+check('worker /run response carries provider, model, serverMs and usage', workerSrc.includes('provider:') && workerSrc.includes('serverMs') && workerSrc.includes('usageMetadata') && workerSrc.includes('promptTokenCount') && workerSrc.includes('candidatesTokenCount'));
+check('worker general-reviewer trace has no model call: model null, usage null', workerSrc.includes('model: null') && workerSrc.includes('usage: null'));
 check('worker requires the shared run token on /run (fail closed)', workerSrc.includes('WORKER_TOKEN') && workerSrc.includes('x-worker-token') && workerSrc.includes('WORKER_TOKEN_NOT_SET'));
 check('worker also accepts a second run token (WORKER_TOKEN_2)', workerSrc.includes('WORKER_TOKEN_2'));
 check('worker rate-limits /run per IP', workerSrc.includes('RATE_LIMITED') && workerSrc.includes('RATE_LIMIT_PER_MINUTE'));
