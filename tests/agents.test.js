@@ -72,6 +72,8 @@ check('worker routes the general-reviewer brief to Muse (no model call)', worker
 check('worker enforces the confidence rule', workerSrc.includes('applyConfidenceRule') && workerSrc.includes('confidenceThreshold'));
 check('worker reads the GEMINI_API_KEY secret from env (fetch takes env)', workerSrc.includes('async fetch(request, env)') && workerSrc.includes('env.GEMINI_API_KEY'));
 check('worker supports the x-gemini-key header', workerSrc.includes("x-gemini-key"));
+check('worker answers CORS preflight (OPTIONS) for the site origin', workerSrc.includes("request.method === 'OPTIONS'") && workerSrc.includes('Access-Control-Allow-Origin'));
+check('worker CORS is restricted to the site origin, never *', workerSrc.includes('https://ahmedhussien123.github.io') && workerSrc.indexOf("'Access-Control-Allow-Origin': '*'") === -1 && workerSrc.indexOf('"Access-Control-Allow-Origin": "*"') === -1);
 check('worker enforces the emergency stop', workerSrc.includes('agentStopped') && workerSrc.includes('disabledAgents'));
 check('worker validates audit entries (reason required)', workerSrc.includes('validateAuditEntry') && workerSrc.includes('reason is required'));
 check('worker contains no API key literal', !/sk-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{10,}/.test(workerSrc));
