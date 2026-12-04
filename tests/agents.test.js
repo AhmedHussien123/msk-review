@@ -75,6 +75,12 @@ check('worker supports the x-gemini-key header', workerSrc.includes("x-gemini-ke
 check('worker calls gemini-3.5-flash, never the retired gemini-2.0-flash', workerSrc.includes("GEMINI_MODEL = 'gemini-3.5-flash'") && !/GEMINI_(FALLBACK_)?MODEL = 'gemini-2\.0-flash'/.test(workerSrc));
 check('worker retries a 404 model with gemini-3.5-flash-lite', workerSrc.includes('gemini-3.5-flash-lite') && workerSrc.indexOf('HTTP 404') !== -1);
 check('worker MODEL_ERROR carries the full Gemini error body', workerSrc.includes('bodyText') && workerSrc.indexOf('Gemini request failed with HTTP') !== -1);
+check('worker requires the shared run token on /run (fail closed)', workerSrc.includes('WORKER_TOKEN') && workerSrc.includes('x-worker-token') && workerSrc.includes('WORKER_TOKEN_NOT_SET'));
+check('worker rate-limits /run per IP', workerSrc.includes('RATE_LIMITED') && workerSrc.includes('RATE_LIMIT_PER_MINUTE'));
+check('worker preflight allows the x-worker-token header', workerSrc.includes('x-worker-token') && workerSrc.indexOf('Access-Control-Allow-Headers') !== -1);
+const appSrc = fs.readFileSync(path.join(root, 'app.js'), 'utf8');
+check('site sends the worker token header on /run', appSrc.includes("'x-worker-token'"));
+check('site keeps the worker token in localStorage, never hardcoded', appSrc.includes('msk-review-worker-token-v1') && !/WORKER_TOKEN\s*=\s*['"][^'"]+['"]/.test(appSrc));
 check('worker answers CORS preflight (OPTIONS) for the site origin', workerSrc.includes("request.method === 'OPTIONS'") && workerSrc.includes('Access-Control-Allow-Origin'));
 check('worker CORS is restricted to the site origin, never *', workerSrc.includes('https://ahmedhussien123.github.io') && workerSrc.indexOf("'Access-Control-Allow-Origin': '*'") === -1 && workerSrc.indexOf('"Access-Control-Allow-Origin": "*"') === -1);
 check('worker enforces the emergency stop', workerSrc.includes('agentStopped') && workerSrc.includes('disabledAgents'));

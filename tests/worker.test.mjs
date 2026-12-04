@@ -39,13 +39,15 @@ globalThis.fetch = async (url) => {
   return geminiOk();
 };
 
-async function runSolver({ env = {}, headers = {}, body = {} } = {}) {
+async function runSolver({ env = {}, headers = {}, body = {}, ip = '127.0.0.1', noToken = false, noTokenEnv = false } = {}) {
+  const fullEnv = noTokenEnv ? env : { WORKER_TOKEN: 'test-worker-token', ...env };
+  const fullHeaders = { 'content-type': 'application/json', 'cf-connecting-ip': ip, ...(noToken ? {} : { 'x-worker-token': 'test-worker-token' }), ...headers };
   const req = new Request('http://localhost/run/solver', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: fullHeaders,
     body: JSON.stringify(body),
   });
-  const res = await worker.fetch(req, env);
+  const res = await worker.fetch(req, fullEnv);
   return { status: res.status, json: await res.json() };
 }
 
@@ -73,23 +75,29 @@ r = await runSolver({ body: { input: { question: 'Q?' } } });
 check('no key at all returns 503 NO_API_KEY', r.status === 503 && r.json.error === 'NO_API_KEY', 'status=' + r.status);
 check('no key means no Gemini call', seenKeys.length === 0, String(seenKeys.length));
 
-// 5. general-reviewer still needs no key (it is Muse, no model call).
-const briefReq = new Request('http://localhost/run/general-reviewer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: { question: {}, decisions: [] } }) });
-const briefRes = await worker.fetch(briefReq, {});
-check('general-reviewer works with no key', briefRes.status === 200, 'status=' + briefRes.status);
+// 5. general-reviewer still needs no Gemini key (it is Muse, no model call)
+// — but it still needs the worker token, like every /run call.
+const briefReq = new Request('http://localhost/run/general-reviewer', { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': 'test-worker-token', 'cf-connecting-ip': '127.0.0.2' }, body: JSON.stringify({ input: { question: {}, decisions: [] } }) });
+const briefRes = await worker.fetch(briefReq, { WORKER_TOKEN: 'test-worker-token' });
+check('general-reviewer works with no Gemini key (worker token still required)', briefRes.status === 200, 'status=' + briefRes.status);
 
 // 6. CORS: the site origin gets the allow headers on every response
 // (including preflight and errors); any other origin gets none.
 const SITE_ORIGIN = 'https://ahmedhussien123.github.io';
-async function callWorker({ method = 'GET', path = '/', origin = '', body = null } = {}) {
+async function callWorker({ method = 'GET', path = '/', origin = '', body = null, env = null } = {}) {
   const headers = { ...(origin ? { origin } : {}) };
   if (body !== null) headers['content-type'] = 'application/json';
+  const fullEnv = env || {};
+  if (method === 'POST' && path.indexOf('/run/') === 0) {
+    headers['x-worker-token'] = 'test-worker-token';
+    fullEnv.WORKER_TOKEN = 'test-worker-token';
+  }
   const req = new Request('http://localhost' + path, {
     method,
     headers,
     body: body === null ? undefined : JSON.stringify(body),
   });
-  const res = await worker.fetch(req, {});
+  const res = await worker.fetch(req, fullEnv);
   const text = await res.text();
   let parsed = null;
   try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
@@ -101,6 +109,7 @@ check('CORS preflight from the site origin returns 204', c.status === 204, 'stat
 check('CORS preflight allows the site origin', c.headers.get('access-control-allow-origin') === SITE_ORIGIN, String(c.headers.get('access-control-allow-origin')));
 check('CORS preflight allows POST and OPTIONS', (c.headers.get('access-control-allow-methods') || '').indexOf('POST') !== -1 && (c.headers.get('access-control-allow-methods') || '').indexOf('OPTIONS') !== -1, String(c.headers.get('access-control-allow-methods')));
 check('CORS preflight allows Content-Type and x-gemini-key', (c.headers.get('access-control-allow-headers') || '').indexOf('x-gemini-key') !== -1, String(c.headers.get('access-control-allow-headers')));
+check('CORS preflight allows the x-worker-token header', (c.headers.get('access-control-allow-headers') || '').indexOf('x-worker-token') !== -1, String(c.headers.get('access-control-allow-headers')));
 c = await callWorker({ method: 'OPTIONS', path: '/run/solver', origin: 'https://evil.example' });
 check('CORS preflight from another origin gets no allow header', c.headers.get('access-control-allow-origin') === null, String(c.headers.get('access-control-allow-origin')));
 c = await callWorker({ method: 'GET', path: '/', origin: SITE_ORIGIN });
@@ -141,6 +150,27 @@ fetchBehaviour = () => { badKeyCalls++; return new Response(JSON.stringify({ err
 r = await runSolver({ env: { GEMINI_API_KEY: 'bad-key' }, body: { input: { question: 'Q?' } } });
 check('400 from Gemini is not retried and surfaces the full body', badKeyCalls === 1 && r.status === 502 && (r.json.detail || '').indexOf('API key not valid') !== -1, 'calls=' + badKeyCalls + ' status=' + r.status);
 fetchBehaviour = null;
+
+// 8. Run-token auth + rate limit: /run requires the shared secret, and
+// each IP gets 30 calls per minute. Auth runs before the rate limit,
+// so rejected calls do not fill the bucket.
+seenKeys.length = 0;
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, headers: { 'x-worker-token': 'wrong-token' }, body: { input: { question: 'Q?' } } });
+check('wrong worker token returns 401 UNAUTHORIZED', r.status === 401 && r.json.error === 'UNAUTHORIZED', 'status=' + r.status);
+check('wrong worker token never calls Gemini', seenKeys.length === 0, String(seenKeys.length));
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, noToken: true, body: { input: { question: 'Q?' } } });
+check('missing worker token returns 401 UNAUTHORIZED', r.status === 401 && r.json.error === 'UNAUTHORIZED', 'status=' + r.status);
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, noTokenEnv: true, noToken: true, body: { input: { question: 'Q?' } } });
+check('no WORKER_TOKEN configured returns 503 WORKER_TOKEN_NOT_SET', r.status === 503 && r.json.error === 'WORKER_TOKEN_NOT_SET', 'status=' + r.status);
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('right worker token still runs the agent', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+
+// Rate limit: 30 calls per minute per IP, the 31st is 429.
+let burst = null;
+for (let i = 0; i < 31; i++) {
+  burst = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } }, ip: '10.20.30.40' });
+}
+check('31st /run call from one IP in a minute returns 429 RATE_LIMITED', burst.status === 429 && burst.json.error === 'RATE_LIMITED', 'status=' + burst.status);
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');

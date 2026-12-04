@@ -1406,6 +1406,9 @@
    * deployed — see worker/README.md. */
   var WORKER_URL = 'https://msk-review-agents.jbdh2164.workers.dev';
   var workerStatus = { state: 'unknown', text: 'لم يتم فحص اتصال الـ Worker بعد.' };
+  var WORKER_TOKEN_KEY = 'msk-review-worker-token-v1';
+  function getWorkerToken() { try { return localStorage.getItem(WORKER_TOKEN_KEY) || ''; } catch (e) { return ''; } }
+  function setWorkerToken(v) { try { if (v) localStorage.setItem(WORKER_TOKEN_KEY, v); else localStorage.removeItem(WORKER_TOKEN_KEY); } catch (e) {} }
   var workerStatusChecked = false;
   var workerRunning = null; // agent id currently running, or null
   var PIPELINE_STAGES = [
@@ -1475,6 +1478,9 @@
   function workerErrorText(err, resJson, status) {
     if (resJson && resJson.error === 'NO_API_KEY') return 'الـ Worker شغال بس مفيش مفتاح Gemini (NO_API_KEY) — حط الـ secret GEMINI_API_KEY في Cloudflare (Workers > msk-review-agents > Settings > Variables and Secrets).';
     if (resJson && resJson.error === 'MODEL_ERROR') return 'خطأ من النموذج (Gemini): ' + (resJson.detail || 'من غير تفاصيل') + ' — تحقق من المفتاح.';
+    if (resJson && resJson.error === 'UNAUTHORIZED') return 'رمز تشغيل الوكلاء غلط أو مش متسجل — دخّل الرمز الصح في شاشة الوكلاء (بيتاخد من الأدمن، وبيتحفظ على الجهاز ده بس).';
+    if (resJson && resJson.error === 'WORKER_TOKEN_NOT_SET') return 'رمز تشغيل الوكلاء لسه مش متظبط كـ secret في Cloudflare — حط WORKER_TOKEN في Workers > msk-review-agents > Settings > Variables and Secrets.';
+    if (resJson && resJson.error === 'RATE_LIMITED') return 'طلبات كتير في الدقيقة من نفس الجهاز — استنى دقيقة وحاول تاني.';
     if (resJson && resJson.error) return 'خطأ من الـ Worker: ' + resJson.error + (resJson.detail ? ' — ' + resJson.detail : '') + '.';
     if (status) return 'الـ Worker رد بحالة ' + status + ' من غير تفاصيل.';
     if (err) return 'تعذر الوصول للـ Worker — تحقق من الاتصال، ومن أن نسخة CORS منشورة (الـ preflight بيرجع الهيدرز).';
@@ -1528,6 +1534,8 @@
     if (!q) { setWorkerStatus('error', 'مفيش سؤال حالي — افتح شاشة المراجعة واختار سؤال الأول.'); return Promise.resolve(false); }
     var f = workerFetch();
     if (!f) { setWorkerStatus('error', 'المتصفح ده مش بيدعم fetch — مش هينفع يكلم الـ Worker.'); return Promise.resolve(false); }
+    var wtoken = getWorkerToken();
+    if (!wtoken) { setWorkerStatus('error', 'دخّل رمز تشغيل الوكلاء الأول من شاشة الوكلاء (الرمز بيتاخد من الأدمن وبيتحفظ على الجهاز ده بس).'); renderAgents(); return Promise.resolve(false); }
     workerRunning = agentId;
     setWorkerStatus('checking', 'جارٍ تشغيل ' + a.name + ' على ' + q.qid + '…');
     renderAgents();
@@ -1538,7 +1546,7 @@
     try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
     var timer = null;
     if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 60000);
-    var opts = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: input, disabledAgents: disabled }) };
+    var opts = { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': wtoken }, body: JSON.stringify({ input: input, disabledAgents: disabled }) };
     if (ctrl) opts.signal = ctrl.signal;
     var p;
     try { p = f.call(window, WORKER_URL + '/run/' + agentId, opts); }
@@ -1676,6 +1684,12 @@
           '<button type="button" class="btn small" data-agent-run="' + a.id + '"' + (admin ? '' : ' disabled') + '>▶ تشغيل</button>' +
           '<button type="button" class="btn small" data-agent-toggle="' + a.id + '"' + (admin ? '' : ' disabled') + '>' + (on ? '⏸ إيقاف' : '▶ تشغيل') + '</button></div>';
       }).join('') +
+      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">' +
+      '<input type="password" id="workerTokenInput" placeholder="رمز تشغيل الوكلاء" value="' + esc(getWorkerToken()) + '" style="flex:1;min-width:180px"' + (admin ? '' : ' disabled') + '>' +
+      '<button type="button" class="btn small" data-worker-token-save' + (admin ? '' : ' disabled') + '>حفظ الرمز</button>' +
+      (getWorkerToken() ? '<span class="chip green">الرمز متسجل على الجهاز ده ✓</span>' : '') +
+      '</div>' +
+      '<p class="hint">الرمز بيتاخد من الأدمن (secret اسمه WORKER_TOKEN في Cloudflare) وبيتحفظ على الجهاز ده بس — مش بيتسجل في الريبو ولا بيتبعت لحد.</p>' +
       '<p class="hint" style="margin-top:8px">زرار الطوارئ للأدمن بس: إيقاف وكيل بيحوّل شغله للبشري من غير ما يوقف باقي الخط، وبيتسجّل في سجل المراجعين. الـ Worker منشور على ' + WORKER_URL + ' — زر «تشغيل» (للأدمن بس) بيبعت السؤال الحالي للوكيل، والنتيجة بتظهر فوق وبتتسجل في خط الإنتاج. لو المفتاح مش متظبط، الـ Worker بيرجع NO_API_KEY وبيظهر هنا بدل ما يفشل في صمت.</p>';
     }
     var log = $('auditLog');
@@ -3182,6 +3196,8 @@
   });
   var al = $('agentsList');
   if (al) al.addEventListener('click', function (e) {
+    var ts = e.target && e.target.closest ? e.target.closest('[data-worker-token-save]') : null;
+    if (ts && !ts.disabled) { var inp = $('workerTokenInput'); var v = inp ? inp.value.trim() : ''; setWorkerToken(v); toast(v ? 'اتحفظ رمز تشغيل الوكلاء على الجهاز ده.' : 'اتمسح رمز تشغيل الوكلاء.'); renderAgents(); return; }
     var b = e.target && e.target.closest ? e.target.closest('[data-agent-toggle]') : null;
     if (b && !b.disabled) { var tid = b.getAttribute('data-agent-toggle'); setAgentEnabled(tid, !isAgentEnabled(tid)); return; }
     var r = e.target && e.target.closest ? e.target.closest('[data-agent-run]') : null;
