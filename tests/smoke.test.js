@@ -1263,6 +1263,35 @@ async function loadPage(port, seedStorage, opts) {
     check('run with no reason text still shows the old note', $15('agentRunsLog').textContent.indexOf('من غير سبب مكتوب') !== -1, $15('agentRunsLog').textContent.slice(0, 300));
     w15.MSK_APP._testLogAgentRun('classifier', 'ARM-002', { ok: true, decision: 'ok', confidence: 98, reason: '<b>نص</b> <script>alert(1)</script>', provider: 'gemini', model: 'gemini-3.6-flash', serverMs: 1000, usage: null });
     check('run reason is escaped, never rendered as HTML', $15('agentRunsLog').textContent.indexOf('<b>نص</b>') !== -1 && $15('agentRunsLog').innerHTML.indexOf('<b>نص</b>') === -1 && $15('agentRunsLog').innerHTML.indexOf('<script>alert(1)</script>') === -1, $15('agentRunsLog').innerHTML.slice(0, 300));
+    // Approved prompts (section 39): the expanded run row shows the
+    // new fields, the review gate blocks reported/done without review
+    // + human approval, and the per-question summary shows in the
+    // review screen's details panel.
+    w15.MSK_APP._testLogAgentRun('classifier', 'ARM-001', { ok: true, decision: 'ok', confidence: 98, reason: 'التصنيف مؤكد.', provider: 'gemini', model: 'gemini-3.6-flash', serverMs: 1200, usage: null, result: { limb: 'UL', chapter: 'Scapular Ms', identified: { topic: 'axillary artery branches', structures: ['axillary artery'] }, candidateChapters: [], status: 'verified', needsHuman: false, confidence: 98, reason: 'التصنيف مؤكد.' } });
+    check('expanded run row shows the classifier status, chapter and identified topic', $15('agentRunsLog').textContent.indexOf('تم التحقق') !== -1 && $15('agentRunsLog').textContent.indexOf('Scapular Ms') !== -1 && $15('agentRunsLog').textContent.indexOf('axillary artery branches') !== -1, $15('agentRunsLog').textContent.slice(0, 400));
+    w15.MSK_APP._testLogAgentRun('solver', 'ARM-001', { ok: true, decision: 'human', confidence: 90, reason: 'الحل غير موثّق.', provider: 'groq', model: 'openai/gpt-oss-120b', serverMs: 1400, usage: null, result: { answer: 'B', reason: 'الحل غير موثّق.', verified: false, verification: 'none', changes: [{ what: 'صلّحت صياغة السؤال', why: 'كانت غامضة' }], confidence: 90 } });
+    check('expanded run row shows the solver verification and its changes', $15('agentRunsLog').textContent.indexOf('موثّق: لأ') !== -1 && $15('agentRunsLog').textContent.indexOf('طريقة التوثيق: غير موثّق') !== -1 && $15('agentRunsLog').textContent.indexOf('الإجابة المقترحة: B') !== -1 && $15('agentRunsLog').textContent.indexOf('صلّحت صياغة السؤال') !== -1, $15('agentRunsLog').textContent.slice(0, 400));
+    w15.MSK_APP._testLogAgentRun('skeptic', 'ARM-001', { ok: true, decision: 'human', confidence: 90, reason: 'كسر.', provider: 'gemini', model: 'gemini-3.6-flash', serverMs: 1100, usage: null, result: { verdict: 'break', breaks: [{ type: 'two-correct-answers', proof: 'الخياران أ و ب صحيحان.' }], solutionVerified: false, confidence: 90, reason: 'كسر.' } });
+    check('expanded run row shows the skeptic solution is not confirmed', $15('agentRunsLog').textContent.indexOf('الحل مؤكد: لأ') !== -1 && $15('agentRunsLog').textContent.indexOf('two-correct-answers') !== -1, $15('agentRunsLog').textContent.slice(0, 400));
+    // Review gate (decision 10): ARM-001 is approved but not yet
+    // reviewed, so 'reported' is blocked; after the general-reviewer's
+    // 'review' stage it passes; MSK-IBW1-001 is not approved, so it
+    // stays blocked; 'done' needs 'reported' first.
+    check('review gate blocks reported before the general review', w15.MSK_APP._testSetPipeline('ARM-001', 'reported', 'reporter', 100) === false);
+    check('review gate allows reported after the general review', w15.MSK_APP._testSetPipeline('ARM-001', 'review', 'general-reviewer', 100) === true && w15.MSK_APP._testSetPipeline('ARM-001', 'reported', 'reporter', 100) === true);
+    check('review gate blocks reported for an unapproved question', w15.MSK_APP._testSetPipeline('MSK-IBW1-001', 'reported', 'reporter', 100) === false);
+    check('review gate blocks done before reported', w15.MSK_APP._testSetPipeline('MSK-IBW1-001', 'done', 'reporter', 100) === false);
+    check('review gate allows done after reported', w15.MSK_APP._testSetPipeline('ARM-001', 'done', 'reporter', 100) === true);
+    // Restore the stages the pipeline-board check below expects.
+    w15.MSK_APP._testSetPipeline('ARM-001', 'solved', 'solver', 88);
+    w15.MSK_APP._testSetPipeline('ARM-002', 'classified', 'classifier', 75);
+    // Per-question summary (decision 11): stored on the question
+    // record and shown in the review screen's details panel.
+    check('per-question summary is stored on the question record', w15.MSK_APP._testSetPerQuestion('ARM-001', { qid: 'ARM-001', status: 'verified', classification: 'Scapular Ms', source: 'Dr. Ibrahim Amr — final', verified: { source: true, duplicate: true, curriculum: true, wording: true, options: true }, solutionConfirmed: true, changes: [{ what: 'صلّحت صياغة السؤال', why: 'كانت غامضة' }], finalStatus: 'verified' }) === true);
+    w15.MSK_APP._testJumpToQid('ARM-001');
+    click15(d15.querySelector('#detailsBtn'));
+    check('review screen details panel shows the per-question summary', $15('detailsPanel').textContent.indexOf('ملخص الوكلاء للسؤال') !== -1 && $15('detailsPanel').textContent.indexOf('الحل مؤكد: أيوه') !== -1 && $15('detailsPanel').textContent.indexOf('صلّحت صياغة السؤال') !== -1, $15('detailsPanel').textContent.slice(0, 300));
+    click15(d15.querySelector('[data-view="agents"]'));
     w15.MSK_APP._testSetReviewer('أحمد', 'reviewer');
     check('agents nav is hidden for non-admins and the view redirects to the dashboard', d15.querySelector('[data-view="agents"]').hidden === true && d15.querySelector('[data-goto="agents"]').hidden === true && !$15('view-agents').classList.contains('active') && $15('view-dashboard').classList.contains('active'), 'hidden=' + d15.querySelector('[data-view="agents"]').hidden);
     click15(d15.querySelector('[data-view="agents"]'));

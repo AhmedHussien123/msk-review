@@ -24,6 +24,7 @@ function check(name, ok, extra) {
 
 const seenKeys = [];
 const seenUrls = [];
+const seenBodies = []; // model request bodies, so checks can read the prompt sent
 let fetchBehaviour = null; // optional (url) => Response, set by individual checks
 const realFetch = globalThis.fetch;
 function geminiOk() {
@@ -35,10 +36,11 @@ function geminiOkNoUsage() {
 function gemini404(model) {
   return new Response(JSON.stringify({ error: { code: 404, message: 'models/' + model + ' is not found for API version v1beta, or is not supported for generateContent', status: 'NOT_FOUND' } }), { status: 404, headers: { 'content-type': 'application/json' } });
 }
-globalThis.fetch = async (url) => {
+globalThis.fetch = async (url, init) => {
   seenUrls.push(String(url));
   seenKeys.push(new URL(url).searchParams.get('key'));
-  if (fetchBehaviour) return fetchBehaviour(url);
+  if (init && init.body) seenBodies.push(String(init.body));
+  if (fetchBehaviour) return fetchBehaviour(url, init);
   return geminiOk();
 };
 
@@ -56,16 +58,29 @@ function mockKv() {
   };
 }
 
-async function runSolver({ env = {}, headers = {}, body = {}, ip = '127.0.0.1', noToken = false, noTokenEnv = false, noKv = false } = {}) {
+async function runAgent(agentId, { env = {}, headers = {}, body = {}, ip = '127.0.0.1', noToken = false, noTokenEnv = false, noKv = false } = {}) {
   const fullEnv = noTokenEnv ? { ...(noKv ? {} : { MSK_GUARD_KV: mockKv() }), ...env } : { WORKER_TOKEN: 'test-worker-token', ...(noKv ? {} : { MSK_GUARD_KV: mockKv() }), ...env };
   const fullHeaders = { 'content-type': 'application/json', 'cf-connecting-ip': ip, ...(noToken ? {} : { 'x-worker-token': 'test-worker-token' }), ...headers };
-  const req = new Request('http://localhost/run/solver', {
+  const req = new Request('http://localhost/run/' + agentId, {
     method: 'POST',
     headers: fullHeaders,
     body: JSON.stringify(body),
   });
   const res = await worker.fetch(req, fullEnv);
   return { status: res.status, json: await res.json() };
+}
+
+async function runSolver(opts = {}) {
+  return runAgent('solver', opts);
+}
+
+// A Gemini response whose model text is the given JSON (for routing
+// checks), and the same for the OpenAI-compatible path.
+function geminiText(text) {
+  return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: text }] } }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 10, totalTokenCount: 20 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+}
+function openAiText(text) {
+  return new Response(JSON.stringify({ choices: [{ message: { content: text } }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } }), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
 // 1. env secret works with no body key and no header.
@@ -413,6 +428,70 @@ fetchBehaviour = (url) => {
   const j2 = await res2.json();
   check('OpenRouter list failure falls back to the documented default model', res2.status === 200 && j2.model === 'google/gemma-4-31b-it:free', 'status=' + res2.status + ' model=' + j2.model);
 }
+fetchBehaviour = null;
+
+// 11. Approved agent prompts (section 39): the draft prompts are sent
+// to the model verbatim with the shared block + decision memory, and
+// unverified / broken questions route to a human (decision 12).
+// Prompt capture: the model request body carries the full prompt.
+seenBodies.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+var classifierPrompt = seenBodies.join('\n');
+check('classifier prompt opens with the shared block', classifierPrompt.indexOf('You ADVISE ONLY') !== -1 && classifierPrompt.indexOf('never invent a reference') !== -1, classifierPrompt.slice(0, 120));
+check('classifier prompt injects its decision-memory rules (DM-003, DM-007 — not DM-001)', classifierPrompt.indexOf('DM-003') !== -1 && classifierPrompt.indexOf('DM-007') !== -1 && classifierPrompt.indexOf('DM-001') === -1, '');
+check('classifier prompt carries the approved output shape', classifierPrompt.indexOf('candidateChapters') !== -1 && classifierPrompt.indexOf('verified or unverified or needs-human') !== -1 && classifierPrompt.indexOf('Nerve injuries go in the last chapter') !== -1, '');
+seenBodies.length = 0;
+r = await runAgent('solver', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+var solverPrompt = seenBodies.join('\n');
+check('solver prompt injects its decision-memory rules (DM-001, DM-002, DM-006, DM-007)', solverPrompt.indexOf('DM-001') !== -1 && solverPrompt.indexOf('DM-002') !== -1 && solverPrompt.indexOf('DM-006') !== -1 && solverPrompt.indexOf('DM-007') !== -1, '');
+check('solver prompt carries the approved output shape (verification, untrusted key)', solverPrompt.indexOf('verification') !== -1 && solverPrompt.indexOf('source-key') !== -1 && solverPrompt.indexOf('UNTRUSTED') !== -1 && solverPrompt.indexOf('Never guess') !== -1, '');
+seenBodies.length = 0;
+r = await runAgent('extractor', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { text: 'Q1 ...', originalFile: 'UPPER LIMB MCQS.pdf' } } });
+var extractorPrompt = seenBodies.join('\n');
+check('extractor prompt is text + original filename (decision 9)', extractorPrompt.indexOf('DM-004') !== -1 && extractorPrompt.indexOf('extracted-raw') !== -1 && extractorPrompt.indexOf('Original file: UPPER LIMB MCQS.pdf') !== -1, '');
+seenBodies.length = 0;
+r = await runAgent('reporter', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { questions: [] } } });
+var reporterPrompt = seenBodies.join('\n');
+check('reporter prompt carries the per-question summary shape (decision 8)', reporterPrompt.indexOf('perQuestion') !== -1 && reporterPrompt.indexOf('finalStatus') !== -1 && reporterPrompt.indexOf('solutionConfirmed') !== -1, '');
+seenBodies.length = 0;
+r = await runAgent('source-reviewer', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?', originalFile: 'f.pdf', sourceType: 'mock' } } });
+var sourcePrompt = seenBodies.join('\n');
+check('source-reviewer prompt receives the original file + source type', sourcePrompt.indexOf('unverifiedNotes') !== -1 && sourcePrompt.indexOf('DM-005') !== -1 && sourcePrompt.indexOf('f.pdf') !== -1 && sourcePrompt.indexOf('mock') !== -1, '');
+
+// General-reviewer brief: the decision-memory rules travel with it.
+r = await runAgent('general-reviewer', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?', decisions: [] } } });
+var dmRules = r.json.result && r.json.result.brief && r.json.result.brief.decisionMemoryRules;
+check('general-reviewer brief carries all 7 decision-memory rules', Array.isArray(dmRules) && dmRules.length === 7 && dmRules.some((x) => x.id === 'DM-001') && dmRules.some((x) => x.id === 'DM-007') && dmRules.every((x) => typeof x.rule === 'string' && x.rule.length > 0), JSON.stringify(dmRules || []).slice(0, 200));
+
+// Decision 12: verified:false / solutionVerified:false / break route
+// to a human immediately, whatever the confidence.
+fetchBehaviour = () => geminiText('{"answer":"A","reason":"not verified","verified":false,"verification":"none","confidence":90}');
+r = await runSolver({ ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('solver verified:false routes to a human despite 90% confidence (decision 12)', r.status === 200 && r.json.decision === 'human', 'status=' + r.status + ' decision=' + r.json.decision);
+fetchBehaviour = () => geminiText('{"answer":"A","reason":"from the book","verified":true,"verification":"curriculum","curriculumRef":"book ch 2","confidence":90}');
+r = await runSolver({ ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('solver verified:true with high confidence stays ok', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status + ' decision=' + r.json.decision);
+fetchBehaviour = () => geminiText('{"verdict":"no-break","solutionVerified":false,"confidence":90,"reason":"cannot confirm"}');
+r = await runAgent('skeptic', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('skeptic solutionVerified:false routes to a human', r.status === 200 && r.json.decision === 'human', 'status=' + r.status + ' decision=' + r.json.decision);
+fetchBehaviour = () => geminiText('{"verdict":"break","breaks":[{"type":"two-correct-answers","proof":"both B and C follow from the book"}],"solutionVerified":false,"confidence":90,"reason":"broken"}');
+r = await runAgent('skeptic', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('skeptic break routes to a human', r.status === 200 && r.json.decision === 'human', 'status=' + r.status + ' decision=' + r.json.decision);
+fetchBehaviour = () => geminiText('{"verdict":"no-break","solutionVerified":true,"confidence":90,"reason":"confirmed"}');
+r = await runAgent('skeptic', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('skeptic no-break with a confirmed solution stays ok', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status + ' decision=' + r.json.decision);
+fetchBehaviour = () => geminiText('{"limb":"UL","chapter":"Bones","needsHuman":true,"confidence":90,"reason":"ambiguous"}');
+r = await runAgent('classifier', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('classifier needsHuman still routes to a human', r.status === 200 && r.json.decision === 'human', 'status=' + r.status + ' decision=' + r.json.decision);
+fetchBehaviour = null;
+
+// Cross-check: a leg whose answer is unverified routes to a human
+// even when the other leg is fine.
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1
+  ? openAiText('{"answer":"A","reason":"ok","verified":true,"confidence":90}')
+  : geminiText('{"answer":"A","reason":"unverified","verified":false,"confidence":90}');
+r = await runSolver({ ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { crosscheck: true, input: { question: 'Q?' } } });
+check('cross-check leg with verified:false routes to a human', r.status === 200 && r.json.crosscheck && r.json.crosscheck.runs[0].decision === 'human' && r.json.crosscheck.runs[1].decision === 'ok' && r.json.decision === 'human', 'status=' + r.status + ' ' + JSON.stringify(r.json.crosscheck && r.json.crosscheck.runs.map((x) => x.decision)));
 fetchBehaviour = null;
 
 globalThis.fetch = realFetch;
