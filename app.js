@@ -124,7 +124,7 @@
    * default (false) is only groups that still exist as groups. */
   function groupByDup(includeDissolved) {
     var map = {}, order = [];
-    state.questions.forEach(function (q) {
+    moduleQuestions().forEach(function (q) {
       if (!q.duplicateGroup) return;
       if (!includeDissolved && q.dupDissolved) return;
       if (!map[q.duplicateGroup]) { map[q.duplicateGroup] = { gid: q.duplicateGroup, members: [], dissolved: false }; order.push(map[q.duplicateGroup]); }
@@ -1519,6 +1519,47 @@
       }).join('') : '<div class="empty">لسه مفيش قرارات وكلاء متسجلة — كل قرار هيتسجل هنا بسببه وثقته.</div>';
     }
   }
+
+  /* ---------- module template + EGU launch (brainstorm phase 7) ----------
+   * One bank, one module filter. Each module reuses the same 7-agent
+   * pipeline, the same roles and the same review flow; only the chapters
+   * (in teaching order), known sources, team and approved reference
+   * differ per module. The source of truth is modules.json — the list
+   * below is an embedded copy for the static site; keep them in sync.
+   * EGU is a placeholder only: chapters, team and reference are unknown
+   * and nothing is invented. MSK finishes and stabilises first
+   * (including LL when it arrives), then EGU is the first copy of the
+   * template. */
+  var MODULES_UI = [
+    { id: 'MSK', name: 'MSK — Musculoskeletal', status: 'active', chapters: CHAPTERS.slice(), note: '' },
+    { id: 'EGU', name: 'EGU', status: 'planned', chapters: [], note: 'قريبًا — الشباتر لسه مش معروفة.' }
+  ];
+  var MODULE_KEY = 'msk-review-module-v1';
+  var currentModule = 'MSK';
+  try { var _m = localStorage.getItem(MODULE_KEY); if (_m === 'MSK' || _m === 'EGU') currentModule = _m; } catch (e) {}
+  function moduleQuestions() {
+    return state.questions.filter(function (q) { return (q.module || 'MSK') === currentModule; });
+  }
+  function setModule(id) {
+    if (id !== 'MSK' && id !== 'EGU') return;
+    currentModule = id;
+    try { localStorage.setItem(MODULE_KEY, id); } catch (e) {}
+    currentFilter = 'all'; currentChapter = 'all'; currentFile = null; currentSource = 'all';
+    hardOnly = false; searchTerm = ''; currentIndex = 0;
+    renderAll();
+  }
+  function renderModules() {
+    var box = $('modulesList');
+    if (!box) return;
+    box.innerHTML = MODULES_UI.map(function (m) {
+      var n = moduleQuestions().length;
+      var count = m.id === currentModule ? n : (m.id === 'MSK' ? state.questions.filter(function (q) { return (q.module || 'MSK') === 'MSK'; }).length : 0);
+      return '<div class="log-row"><span class="log-av" style="background:' + (m.status === 'active' ? '#177245' : '#9a6206') + '">' + esc(m.id.charAt(0)) + '</span>' +
+        '<span class="lg-main"><b>' + esc(m.name) + '</b> — ' + (m.status === 'active' ? 'نشط' : 'قريبًا') + ' · ' + count + ' سؤال' +
+        '<span class="lg-detail">' + (m.chapters.length ? m.chapters.length + ' شابتر' : esc(m.note || 'الشباتر لسه مش معروفة.')) + '</span></span>' +
+        (m.id === currentModule ? '<span class="chip green">الحالي</span>' : '<button type="button" class="btn small" data-module-switch="' + m.id + '">فتح</button>') + '</div>';
+    }).join('');
+  }
   /* ---------- automatic local backup snapshots ----------
    * Before any destructive action (reset / backup import / snapshot
    * restore) a snapshot of the CURRENT bank is forced, and every save
@@ -1817,6 +1858,7 @@
   function filteredQuestions() {
     var term = searchTerm.trim().toLowerCase();
     var list = state.questions.filter(function (q) {
+      if ((q.module || 'MSK') !== currentModule) return false;
       if (currentFile && q.sourceFile !== currentFile) return false;
       if (currentSource !== 'all' && q.source !== currentSource) return false;
       if (hardOnly && !q.hardForReview) return false;
@@ -1858,7 +1900,7 @@
     return list;
   }
   function counts() {
-    var qs = state.questions;
+    var qs = moduleQuestions();
     // "مجموعات مكررة" counts only groups that still need a decision
     // (not dissolved, at least one member undecided) — decided and
     // dissolved groups leave the badge/tile, like the dashboard queue.
@@ -1882,7 +1924,7 @@
   }
   /* Human-readable list of what is still open, by qid. */
   function openIssues() {
-    var qs = state.questions;
+    var qs = moduleQuestions();
     var review = qs.filter(function (q) { return q.reviewStatus === 'Needs Review'; }).map(function (q) { return q.qid; });
     var disputed = qs.filter(function (q) { return q.reviewStatus === 'Disputed'; }).map(function (q) { return q.qid; });
     var unapproved = qs.filter(function (q) { return !q.approved; }).map(function (q) { return q.qid; });
@@ -1949,7 +1991,7 @@
     var box = $('chapterCounts');
     if (box.hidden) return;
     var groups = {};
-    state.questions.forEach(function (q) {
+    moduleQuestions().forEach(function (q) {
       var ch = displayChapter(q);
       if (!groups[ch]) groups[ch] = { total: 0, approved: 0, subs: {} };
       groups[ch].total++;
@@ -1977,9 +2019,9 @@
     // In Dr Omar's order, by effective chapter (subtopic-aware).
     var chapters = [];
     CHAPTERS.forEach(function (c) {
-      if (state.questions.some(function (q) { return displayChapter(q) === c; })) chapters.push(c);
+      if (moduleQuestions().some(function (q) { return displayChapter(q) === c; })) chapters.push(c);
     });
-    var hasUnclassified = state.questions.some(isUnclassified);
+    var hasUnclassified = moduleQuestions().some(isUnclassified);
     var html = '<option value="all">كل الشباتر</option>';
     chapters.forEach(function (c) { html += '<option value="' + esc(c) + '">' + esc(c) + '</option>'; });
     if (hasUnclassified) html += '<option value="__unclassified">غير مصنف</option>';
@@ -1997,7 +2039,7 @@
     var sSel = $('sourceFilter');
     if (sSel) {
       var sources = [];
-      state.questions.forEach(function (q) { if (q.source && sources.indexOf(q.source) === -1) sources.push(q.source); });
+      moduleQuestions().forEach(function (q) { if (q.source && sources.indexOf(q.source) === -1) sources.push(q.source); });
       sSel.innerHTML = '<option value="all">كل المصادر</option>' + sources.map(function (s) {
         return '<option value="' + esc(s) + '">' + esc(s) + '</option>';
       }).join('');
@@ -2066,7 +2108,7 @@
     // session with Dr Omar, not mixed into the daily queue.
     var ml = $('mururList');
     if (ml) {
-      var hardQs = state.questions.filter(function (q) { return !!q.hardForReview; });
+      var hardQs = moduleQuestions().filter(function (q) { return !!q.hardForReview; });
       ml.innerHTML = hardQs.length ? hardQs.map(function (q) {
         return '<button type="button" class="queue-item" data-qid="' + esc(q.qid) + '">' +
           '<span class="mono" dir="ltr">' + esc(q.qid) + '</span>' +
@@ -2079,6 +2121,7 @@
     }
     renderReviewerProgress();
     renderPipeline();
+    renderModules();
     // Chapter bars: ready / total per chapter, in Dr Omar's chapter order.
     var groups = {};
     state.questions.forEach(function (q) {
@@ -2147,6 +2190,8 @@
         if (cnt[k] != null) el.textContent = cnt[k];
       });
     }
+    var mf = $('moduleFilter');
+    if (mf) mf.value = currentModule;
     var sq = $('smartQueueBtn');
     if (sq) { sq.classList.toggle('on', smartQueue); sq.textContent = smartQueue ? '🧠 الطابور الذكي: شغال' : '🧠 طابور ذكي'; }
     var ht = $('hardToggle');
@@ -3046,6 +3091,12 @@
     });
   });
   $('hardToggle').addEventListener('click', function () { hardOnly = !hardOnly; currentIndex = 0; renderAll(); });
+  $('moduleFilter').addEventListener('change', function () { setModule(this.value); });
+  var ml = $('modulesList');
+  if (ml) ml.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest ? e.target.closest('[data-module-switch]') : null;
+    if (b) setModule(b.getAttribute('data-module-switch'));
+  });
   $('smartQueueBtn').addEventListener('click', function () {
     smartQueue = !smartQueue;
     try { localStorage.setItem(SMART_QUEUE_KEY, smartQueue ? '1' : '0'); } catch (e) {}
@@ -3210,7 +3261,7 @@
   // leaked into the export; they are now listed in the preview as a
   // warning instead (see notReadyApproved()).
   function wordQuestions() {
-    return state.questions.filter(function (q) {
+    return moduleQuestions().filter(function (q) {
       return isReady(q) && q.keepDecision !== 'Remove';
     });
   }
@@ -3675,6 +3726,7 @@
     q.dupDecidedBy = q.dupDecidedBy || '';
     q.heldOut = !!q.heldOut;
     q.pipeline = q.pipeline || null;
+    q.module = q.module || currentModule;
     q.limb = (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL';
     q.approved = false; // imported questions always start unapproved (manual approval only)
     q.approvedBy = '';
@@ -3953,6 +4005,8 @@
     _testSetAgentEnabled: setAgentEnabled,
     _testIsAgentEnabled: isAgentEnabled,
     _testAgentsList: function () { return AGENTS_UI; },
+    _testSetModule: setModule,
+    _testCurrentModule: function () { return currentModule; },
     _testAddComment: addComment,
     // Test hook: log out and clear the session (reviewer, activity,
     // requests) WITHOUT wiping the stored PIN bindings — a real logout

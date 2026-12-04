@@ -237,3 +237,30 @@ other network requests are the `docx` library (jsDelivr CDN, used only
 for `.docx` downloads) and the Firebase SDK (Google CDN). The Firebase
 config in `firebase-config.js` is public client configuration, not a
 secret; access is controlled by the database rules in the console.
+
+## What changed in Dec 2026 (brainstorm plan)
+
+- **Smart review queue + مرور list** on the dashboard; **in-question
+  comments** (with a recorded final decision) and **per-reviewer progress
+  per chapter**.
+- **Manual add-question form** on the import view (blocks incomplete
+  questions; literal/high-similarity duplicates blocked or confirmed by a
+  human). Mechanical PDF extraction is intentionally not built — see
+  `agents/decision-memory.json` rule DM-004.
+- **Team roles** (`docs/roles.md`): Admin, Approver (Dr Omar), Reviewer,
+  Uploader, Viewer — enforced in the UI and in the actions; **invite by
+  link** from the profile (one-time code, no Firebase Console).
+- **Agent company** (`docs/agents.md`, `agents/agents.json`,
+  `agents/decision-memory.json`, `worker/`): 7 agents in pipeline order
+  (Extractor → Classifier → Source/Duplicate reviewer → Solver →
+  Skeptic → General Reviewer = Muse → Reporter), each with a confidence
+  threshold, an audit log with reasons, a per-agent emergency stop, and a
+  pipeline dashboard. The Cloudflare Worker skeleton is in `worker/`;
+  deploying it needs a Cloudflare account + a Gemini key per batch
+  (human steps — no keys in this repo).
+- **Module template** (`modules.json`): one bank, one module filter. MSK
+  is active; **EGU is a placeholder** (chapters/team/reference unknown,
+  nothing invented) until MSK stabilises.
+- **Shared ownership** (`docs/shared-ownership-proposal.md`): proposal
+  only, not executed — moving the repo to a GitHub org and Firebase to a
+  shared account needs Ahmed + Abdullrhman to decide.

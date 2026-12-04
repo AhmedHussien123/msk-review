@@ -1229,6 +1229,33 @@ async function loadPage(port, seedStorage, opts) {
     w15.MSK_APP._testSetPipeline('ARM-002', 'classified', 'classifier', 75);
     click15(d15.querySelector('[data-view="dashboard"]'));
     check('pipeline board shows per-stage counts', $15('pipelineBoard').textContent.indexOf('حل · 1') !== -1 && $15('pipelineBoard').textContent.indexOf('تصنيف · 1') !== -1 && $15('pipelineBoard').textContent.indexOf('لسه ما دخلتش الخط · 83') !== -1, $15('pipelineBoard').textContent.slice(0, 120));
+    // 28. Module template + EGU launch (brainstorm phase 7).
+    const dom16 = await loadPage(port, {}, { skipGate: true });
+    const w16 = dom16.window; const d16 = w16.document;
+    errors = errors.concat(dom16._errors);
+    const $16 = (id) => d16.getElementById(id);
+    const click16 = (el) => el.dispatchEvent(new w16.MouseEvent('click', { bubbles: true, cancelable: true }));
+    const total16 = () => d16.querySelector('#counts .count b').textContent;
+    check('module filter exists, default is MSK with 85 questions', !!$16('moduleFilter') && $16('moduleFilter').value === 'MSK' && w16.MSK_APP._testCurrentModule() === 'MSK' && total16() === '85');
+    check('modules card lists MSK active and EGU planned', $16('modulesList').textContent.indexOf('MSK') !== -1 && $16('modulesList').textContent.indexOf('EGU') !== -1 && $16('modulesList').textContent.indexOf('قريبًا') !== -1, $16('modulesList').textContent.slice(0, 120));
+    $16('moduleFilter').value = 'EGU';
+    $16('moduleFilter').dispatchEvent(new w16.Event('change', { bubbles: true }));
+    check('switching to EGU shows an empty bank', w16.MSK_APP._testCurrentModule() === 'EGU' && total16() === '0' && $16('questionCard').textContent.indexOf('لا توجد أسئلة مطابقة') !== -1, total16());
+    // Add one question while on EGU — it belongs to EGU only.
+    click16(d16.querySelector('[data-view="import"]'));
+    $16('manualQ').value = 'Which artery supplies the testis?';
+    $16('manualOptA').value = 'Testicular artery';
+    $16('manualOptB').value = 'Renal artery';
+    $16('manualOptC').value = 'Inferior epigastric artery';
+    $16('manualOptD').value = 'Internal iliac artery';
+    $16('manualCorrect').value = 'A';
+    $16('manualSource').value = 'Mock EGU 2025';
+    $16('manualChapter').value = 'Arteries';
+    click16($16('manualAddBtn'));
+    check('manual add on EGU creates an EGU question', total16() === '1' && w16.MSK_APP.getBank().questions.find(function (q) { return q.question.indexOf('testis') !== -1; }).module === 'EGU', total16());
+    $16('moduleFilter').value = 'MSK';
+    $16('moduleFilter').dispatchEvent(new w16.Event('change', { bubbles: true }));
+    check('switching back to MSK restores the 85 MSK questions', total16() === '85' && w16.MSK_APP._testCurrentModule() === 'MSK', total16());
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

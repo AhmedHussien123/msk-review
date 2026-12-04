@@ -116,6 +116,11 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
               <div id="pipelineBoard"></div>
               <button class="btn small" type="button" data-goto="agents" style="margin-top:10px">فتح شاشة الوكلاء</button>
             </div>
+            <div class="card">
+              <h3>الموديولات</h3>
+              <p class="hint">بنك واحد بفلتر موديول — نفس الخط والأدوار والمراجعة لكل موديول. EGU لسه قريبًا.</p>
+              <div id="modulesList"></div>
+            </div>
           </div>
           <div>
             <div class="card">
@@ -161,6 +166,10 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           <span class="focus-progress" id="focusProgress" hidden></span>
         </div>
         <div class="filters">
+          <select id="moduleFilter" aria-label="الموديول">
+            <option value="MSK">موديول MSK</option>
+            <option value="EGU">موديول EGU</option>
+          </select>
           <input type="search" id="searchInput" placeholder="ابحث في نص السؤال أو الكود…" aria-label="بحث">
           <select id="chapterFilter" aria-label="الشابتر">
             <option value="all">كل الشباتر</option>
