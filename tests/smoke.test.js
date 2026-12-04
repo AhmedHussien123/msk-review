@@ -1204,11 +1204,15 @@ async function loadPage(port, seedStorage, opts) {
     w14.MSK_APP._testSetReviewer('أحمد', 'reviewer');
     check('reviewer can approve (button enabled)', $14('approveBtn').disabled === false);
     // 27. Agent company UI: agents view, emergency stop, audit log, pipeline board (brainstorm phase 6).
+    // Admin-only view (Phase 1): the agents nav is hidden until an
+    // admin logs in — the checks below run as the admin.
     const dom15 = await loadPage(port, {}, { skipGate: true });
     const w15 = dom15.window; const d15 = w15.document;
     errors = errors.concat(dom15._errors);
     const $15 = (id) => d15.getElementById(id);
     const click15 = (el) => el.dispatchEvent(new w15.MouseEvent('click', { bubbles: true, cancelable: true }));
+    w15.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    check('agents nav is visible for the admin', d15.querySelector('[data-view="agents"]').hidden === false && d15.querySelector('[data-goto="agents"]').hidden === false);
     click15(d15.querySelector('[data-view="agents"]'));
     check('agents view opens and lists all 7 agents', $15('view-agents').classList.contains('active') && $15('agentsList').textContent.indexOf('المشكك') !== -1 && $15('agentsList').textContent.indexOf('المراجع العام') !== -1, $15('agentsList').textContent.slice(0, 100));
     check('agents view shows the skeptic after the solver', $15('agentsList').textContent.indexOf('المشكك') > $15('agentsList').textContent.indexOf('الحلّال'));
@@ -1226,8 +1230,9 @@ async function loadPage(port, seedStorage, opts) {
     click15(skToggle());
     check('admin can restart the stopped agent', w15.MSK_APP._testIsAgentEnabled('skeptic') === true);
     w15.MSK_APP._testSetReviewer('أحمد', 'reviewer');
+    check('agents nav is hidden for non-admins and the view redirects to the dashboard', d15.querySelector('[data-view="agents"]').hidden === true && d15.querySelector('[data-goto="agents"]').hidden === true && !$15('view-agents').classList.contains('active') && $15('view-dashboard').classList.contains('active'), 'hidden=' + d15.querySelector('[data-view="agents"]').hidden);
     click15(d15.querySelector('[data-view="agents"]'));
-    check('non-admin cannot use the emergency stop', d15.querySelector('[data-agent-toggle="skeptic"]').disabled === true);
+    check('non-admin clicking the hidden agents nav still lands on the dashboard', !$15('view-agents').classList.contains('active') && $15('view-dashboard').classList.contains('active'));
     // Pipeline board: per-stage counts on the dashboard.
     w15.MSK_APP._testSetPipeline('ARM-001', 'solved', 'solver', 88);
     w15.MSK_APP._testSetPipeline('ARM-002', 'classified', 'classifier', 75);
@@ -1405,6 +1410,47 @@ async function loadPage(port, seedStorage, opts) {
     const ranOk = await w19.MSK_APP._testRunAgent('solver');
     check('successful run updates the pipeline and shows the result', ranOk === true && $19('workerStatus').textContent.indexOf('90%') !== -1 && w19.MSK_APP.getBank().questions.find((q) => q.qid === 'ARM-001').pipeline.stage === 'solved', $19('workerStatus').textContent);
     check('a run is not recorded as an audit accept', $19('auditLog').textContent.indexOf('لسه مفيش قرارات وكلاء') !== -1, $19('auditLog').textContent.slice(0, 80));
+    // 32. Phase 1 part 2: admin gating, agent run log, admin Auth UI.
+    const dom20 = await loadPage(port, {}, { skipGate: true });
+    const w20 = dom20.window; const d20 = w20.document;
+    errors = errors.concat(dom20._errors);
+    const $20 = (id) => d20.getElementById(id);
+    const click20 = (el) => el.dispatchEvent(new w20.MouseEvent('click', { bubbles: true, cancelable: true }));
+    // Gating: hidden for the logged-out visitor, visible for the admin.
+    check('agents nav hidden when logged out', d20.querySelector('[data-view="agents"]').hidden === true && d20.querySelector('[data-goto="agents"]').hidden === true);
+    w20.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    check('agents nav visible for the admin', d20.querySelector('[data-view="agents"]').hidden === false && d20.querySelector('[data-goto="agents"]').hidden === false);
+    click20(d20.querySelector('[data-view="agents"]'));
+    check('agents view opens for the admin', $20('view-agents').classList.contains('active'));
+    check('admin sign-in card exists (email + password, no stored secret)', !!$20('adminEmailInput') && !!$20('adminPassInput') && !!$20('adminSignInBtn'));
+    check('run history starts empty', $20('agentRunsLog').textContent.indexOf('لسه مفيش تشغيلات') !== -1);
+    check('run history says agreement is not proof of correctness', d20.querySelector('#view-agents').textContent.indexOf('مش دليل صحة') !== -1);
+    // Stub a successful run WITH the full trace (PR #33 + #34 shape).
+    w20.localStorage.setItem('msk-review-worker-token-v1', 'test-token');
+    w20.fetch = async () => ({ ok: true, status: 200, json: async () => ({ agent: 'solver', stage: 4, decision: 'ok', reason: 'الإجابة مطابقة للمنهج', confidence: 90, provider: 'gemini', model: 'gemini-3.5-flash', serverMs: 2012, usage: { prompt: 147, completion: 77, total: 520, thoughts: 296, cached: null }, result: {} }) });
+    const ranOk20 = await w20.MSK_APP._testRunAgent('solver');
+    const runs20 = w20.MSK_APP._testAgentRuns();
+    check('successful run is logged to the run log', ranOk20 === true && runs20.length === 1 && runs20[0].decision === 'ok' && runs20[0].qid === 'ARM-001' && runs20[0].provider === 'gemini' && runs20[0].model === 'gemini-3.5-flash' && runs20[0].serverMs === 2012, JSON.stringify(runs20[0]));
+    check('run log records thoughts tokens separately', runs20[0].usage && runs20[0].usage.thoughts === 296 && runs20[0].usage.total === 520 && runs20[0].usage.prompt === 147 && runs20[0].usage.completion === 77, JSON.stringify(runs20[0].usage));
+    check('run log never contains the worker token', (w20.localStorage.getItem('msk-review-agent-runs-v1') || '').indexOf('test-token') === -1);
+    check('run history renders the entry with expandable details', $20('agentRunsLog').textContent.indexOf('ARM-001') !== -1 && $20('agentRunsLog').textContent.indexOf('520') !== -1 && !!d20.querySelector('#agentRunsLog details'));
+    // A failed run is logged too.
+    w20.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: 'NO_API_KEY', agent: 'solver', detail: 'No Gemini API key was supplied.' }) });
+    const ranFail20 = await w20.MSK_APP._testRunAgent('solver');
+    const runs20b = w20.MSK_APP._testAgentRuns();
+    check('failed run is logged too (decision error)', ranFail20 === false && runs20b.length === 2 && runs20b[0].decision === 'error' && runs20b[1].decision === 'ok', JSON.stringify(runs20b.map((r) => r.decision)));
+    // Mirror cap: 100 entries max.
+    for (let i = 0; i < 105; i++) w20.MSK_APP._testLogAgentRun('solver', 'ARM-001', { ok: true, decision: 'ok', confidence: 90, reason: 'x' });
+    check('local run mirror caps at 100 entries', w20.MSK_APP._testAgentRuns().length === 100 && JSON.parse(w20.localStorage.getItem('msk-review-agent-runs-v1') || '[]').length === 100, String(w20.MSK_APP._testAgentRuns().length));
+    // PERMISSION_DENIED: the shared log shows as unavailable, the site keeps working.
+    w20.MSK_APP._testSetAgentRunsUnavailable(true);
+    check('denied shared log shows an unavailable state, never breaks the page', $20('agentRunsLog').textContent.indexOf('غير متاح') !== -1 && $20('view-agents').classList.contains('active'));
+    w20.MSK_APP._testSetAgentRunsUnavailable(false);
+    // Admin sign-in without sync: a clear message, no crash.
+    $20('adminEmailInput').value = 'admin@example.com';
+    $20('adminPassInput').value = 'secret';
+    click20($20('adminSignInBtn'));
+    check('admin sign-in without sync fails visibly', $20('adminAuthStatus').textContent.indexOf('المزامنة مش متاحة') !== -1, $20('adminAuthStatus').textContent);
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

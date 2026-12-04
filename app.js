@@ -321,6 +321,20 @@
   }
   function currentRole() { return reviewer ? roleOf(reviewer) : 'reviewer'; }
   function canDo(action) { return ROLES[currentRole()].can.indexOf(action) !== -1; }
+  /* ---------- admin gating for the Agents view (Phase 1) ----------
+   * The Agents screen is admin-only: the nav button and the dashboard
+   * shortcut are hidden for everyone else, and showView('agents')
+   * redirects non-admins to the dashboard. This is presentation only
+   * — the real protection of the run log is the Firebase rules on
+   * /agent-runs (admin UID). The PIN admin is عبد الرحمن (ADMIN_NAME);
+   * canDo('agents') is true only for the admin role. */
+  function isAdminUser() { return reviewer === ADMIN_NAME && canDo('agents'); }
+  function applyAgentGating() {
+    var show = canDo('agents');
+    document.querySelectorAll('[data-view="agents"]').forEach(function (b) { b.hidden = !show; });
+    document.querySelectorAll('[data-goto="agents"]').forEach(function (b) { b.hidden = !show; });
+    if (!show && currentView === 'agents') showView('dashboard');
+  }
   function pushRoleRemote(name, role) {
     var s = window.MSK_SYNC;
     if (s && typeof s.pushRole === 'function') { try { s.pushRole(name, role); } catch (e) {} }
@@ -641,6 +655,8 @@
     var n = reviewer, av = $('meAv'), nm = $('meName');
     if (nm) nm.textContent = n || 'سجّل اسمك';
     if (av) { av.textContent = n ? n.trim().charAt(0) : '؟'; av.style.background = n ? avColor(n) : ''; }
+    applyAgentGating();
+    subscribeAgentRuns();
   }
 
   /* ---------- login gate (name + personal 4-digit PIN) ----------
@@ -1179,6 +1195,7 @@
       try { if (typeof s.onInvites === 'function') s.onInvites(function (entries) { mergeInvites(entries); }); } catch (e) {}
       try { if (typeof s.onAgentFlags === 'function') s.onAgentFlags(function (entries) { mergeAgentFlags(entries); }); } catch (e) {}
       try { if (typeof s.onAudit === 'function') s.onAudit(function (entries) { mergeAudit(entries); }); } catch (e) {}
+      subscribeAgentRuns();
       return;
     }
     identityTries++;
@@ -1490,6 +1507,9 @@
     workerStatus = { state: state, text: text };
     var box = $('workerStatus');
     if (box) box.textContent = text;
+    // Health header: the dot + border follow the Worker state.
+    var health = $('workerHealth');
+    if (health) health.className = 'health health-' + (state === 'ok' ? 'ok' : state === 'error' ? 'error' : state === 'checking' ? 'checking' : 'unknown');
   }
   function checkWorkerStatus() {
     var f = workerFetch();
@@ -1554,6 +1574,7 @@
       if (timer) clearTimeout(timer);
       workerRunning = null;
       setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(e, null, 0));
+      recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(e, null, 0) });
       renderAgents();
       return Promise.resolve(false);
     }
@@ -1564,7 +1585,9 @@
       workerRunning = null;
       var data = out.data;
       if (!out.res.ok || (data && data.error)) {
-        setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(null, data, out.res.status));
+        var errText = workerErrorText(null, data, out.res.status);
+        setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + errText);
+        recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: errText, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage });
         renderAgents();
         return false;
       }
@@ -1572,12 +1595,14 @@
       var stage = PIPELINE_STAGES[a.stage - 1] ? PIPELINE_STAGES[a.stage - 1].id : null;
       if (stage) setPipeline(q.qid, stage, agentId, conf);
       setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
+      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage });
       renderAgents();
       return true;
     }).catch(function (err) {
       if (timer) clearTimeout(timer);
       workerRunning = null;
       setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(err, null, 0));
+      recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(err, null, 0) });
       renderAgents();
       return false;
     });
@@ -1646,6 +1671,140 @@
       }
     });
   }
+  /* ---------- agent run log (Phase 1) ----------
+   * Every /run call the site makes — success AND failure — is logged
+   * here and in Firebase /agent-runs (admin-only by the rules). The
+   * local mirror is primary (same pattern as the audit log): it works
+   * local-only and in jsdom tests; Firebase is the shared mirror.
+   * Logged fields only: time, agent, qid, decision, confidence,
+   * reason, provider, model, serverMs, usage {prompt, completion,
+   * total, thoughts, cached}. NO key or token is ever in a log entry:
+   * recordAgentRun() only copies fields from the run RESPONSE, and
+   * the worker token never passes through it. Agreement between two
+   * models is agreement only, never proof of correctness — the ground
+   * truth stays the human answer sources. */
+  var AGENT_RUNS_KEY = 'msk-review-agent-runs-v1';
+  var AGENT_RUNS_MAX = 100;
+  var agentRuns = [];
+  var agentRunsUnavailable = false;
+  var agentRunsSubscribed = false;
+  function loadAgentRuns() {
+    try { var raw = localStorage.getItem(AGENT_RUNS_KEY); var a = raw ? JSON.parse(raw) : []; agentRuns = Array.isArray(a) ? a : []; }
+    catch (e) { agentRuns = []; }
+  }
+  function saveAgentRuns() {
+    try { localStorage.setItem(AGENT_RUNS_KEY, JSON.stringify(agentRuns.slice(0, AGENT_RUNS_MAX))); } catch (e) { /* storage full/blocked */ }
+  }
+  function pushAgentRunRemote(entry) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushAgentRun === 'function') {
+      try {
+        var r = s.pushAgentRun(entry);
+        if (r && typeof r.catch === 'function') r.catch(function (err) {
+          if (err && err.code === 'PERMISSION_DENIED') { agentRunsUnavailable = true; renderAgents(); }
+        });
+      } catch (e) { /* local mirror already has it */ }
+    }
+  }
+  function recordAgentRun(agentId, qid, outcome) {
+    var a = AGENTS_UI.find(function (x) { return x.id === agentId; });
+    if (!a || !qid) return false;
+    var usage = null;
+    var u = outcome && outcome.usage;
+    if (u && typeof u === 'object') {
+      usage = {
+        prompt: typeof u.prompt === 'number' ? u.prompt : null,
+        completion: typeof u.completion === 'number' ? u.completion : null,
+        total: typeof u.total === 'number' ? u.total : null,
+        thoughts: typeof u.thoughts === 'number' ? u.thoughts : null,
+        cached: typeof u.cached === 'number' ? u.cached : null
+      };
+    }
+    var row = {
+      id: 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      time: nowTime(), ts: Date.now(),
+      agent: agentId, qid: qid,
+      decision: (outcome && outcome.decision) || (outcome && outcome.ok ? 'ok' : 'error'),
+      confidence: typeof (outcome && outcome.confidence) === 'number' ? outcome.confidence : 0,
+      reason: String((outcome && outcome.reason) || ''),
+      provider: (outcome && outcome.provider) || null,
+      model: (outcome && outcome.model) || null,
+      serverMs: typeof (outcome && outcome.serverMs) === 'number' ? outcome.serverMs : null,
+      usage: usage
+    };
+    agentRuns.unshift(row);
+    if (agentRuns.length > AGENT_RUNS_MAX) agentRuns.length = AGENT_RUNS_MAX;
+    saveAgentRuns();
+    pushAgentRunRemote(row);
+    renderAgents();
+    return true;
+  }
+  function mergeAgentRuns(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.qid || !e.agent) return;
+      var dup = null;
+      agentRuns.forEach(function (r) { if (r.id === e.id || (r.ts === e.ts && r.qid === e.qid && r.agent === e.agent)) dup = r; });
+      if (dup) {
+        if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
+        return;
+      }
+      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, usage: e.usage || null });
+      changed = true;
+    });
+    if (changed) {
+      agentRuns.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+      if (agentRuns.length > AGENT_RUNS_MAX) agentRuns.length = AGENT_RUNS_MAX;
+      saveAgentRuns();
+      renderAgents();
+    }
+    backfillAgentRuns();
+  }
+  function backfillAgentRuns() {
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.pushAgentRun !== 'function') return;
+    agentRuns.forEach(function (r) {
+      if (r.id && r.id.charAt(0) === 'u') {
+        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage }); } catch (e) {}
+      }
+    });
+  }
+  /* Subscribe to /agent-runs — admin only, and only once per session.
+   * A denied read (PERMISSION_DENIED — the rules allow the admin UID
+   * only) shows the log as unavailable instead of breaking the site;
+   * the local mirror keeps working. The flag resets on denial so a
+   * later admin sign-in can subscribe again. */
+  function subscribeAgentRuns() {
+    if (!canDo('agents') || agentRunsSubscribed) return;
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.onAgentRuns !== 'function') return;
+    agentRunsSubscribed = true;
+    try {
+      s.onAgentRuns(function (entries) { agentRunsUnavailable = false; mergeAgentRuns(entries); }, function (err) {
+        agentRunsSubscribed = false;
+        agentRunsUnavailable = true;
+        renderAgents();
+      });
+    } catch (e) { agentRunsSubscribed = false; }
+  }
+  /* ---------- admin sign-in with real Firebase Auth (Phase 1) ----------
+   * The site signs every visitor in anonymously (sync.js) — so the
+   * rules cannot tell the admin apart. For admin actions the admin
+   * signs in here with a real Firebase Auth account (email + password);
+   * auth.uid is then the stable UID the /agent-runs rules check
+   * against the /admins node. The PIN stays the admin UI gate; this
+   * only changes the Firebase identity. The password is cleared after
+   * every attempt and is never stored or logged. */
+  function setAdminAuthStatus(text) { var aas = $('adminAuthStatus'); if (aas) aas.textContent = text; }
+  function adminAuthErrorText(err) {
+    var code = (err && err.code) || '';
+    if (code === 'auth/operation-not-allowed') return 'تسجيل دخول الأدمن بالإيميل لسه مش مفعّل في Firebase — فعّله من Authentication > Sign-in method > Email/Password، وبعدين حاول تاني.';
+    if (code === 'auth/user-not-found' || code === 'auth/wrong-password' || code === 'auth/invalid-credential') return 'الإيميل أو كلمة السر غلط — اتأكد وحاول تاني.';
+    if (code === 'auth/invalid-email') return 'صيغة الإيميل غلط.';
+    if (code === 'auth/too-many-requests') return 'محاولات كتير — استنى شوية وحاول تاني.';
+    return 'تعذر تسجيل دخول الأدمن' + (code ? ' (' + code + ')' : '') + ' — تحقق من الاتصال وحاول تاني.';
+  }
   function setPipeline(qid, stage, agent, confidence) {
     var q = state.questions.find(function (x) { return x.qid === qid; });
     if (!q || !PIPELINE_LABEL[stage]) return false;
@@ -1669,6 +1828,19 @@
     }).join(' ') + (notStarted ? ' <span class="chip amber">لسه ما دخلتش الخط · ' + notStarted + '</span>' : '');
   }
   var AUDIT_DECISION_LABEL = { accept: 'قبل', reject: 'رفض', return: 'رجّع', human: 'للبشري' };
+  var AGENT_RUN_DECISION_LABEL = { ok: 'نجح', error: 'فشل', human: 'للبشري' };
+  function agentRunsHtml() {
+    return agentRuns.map(function (r) {
+      var ag = AGENTS_UI.find(function (x) { return x.id === r.agent; });
+      var u = r.usage || {};
+      var tokens = r.usage
+        ? 'توكنز: ' + (u.total != null ? u.total : '—') + ' (دخل ' + (u.prompt != null ? u.prompt : '—') + ' · مخرجات ' + (u.completion != null ? u.completion : '—') + ' · تفكير ' + (u.thoughts != null ? u.thoughts : '—') + (u.cached != null ? ' · مخزّن ' + u.cached : '') + ')'
+        : 'التوكنز مش متاحة للتشغيل ده';
+      return '<details class="run-row"><summary><b>' + esc(ag ? ag.name : r.agent) + '</b> — ' + esc(AGENT_RUN_DECISION_LABEL[r.decision] || r.decision) + ' <span class="mono" dir="ltr">' + esc(r.qid) + '</span> · ثقة ' + r.confidence + '%' + (typeof r.serverMs === 'number' ? ' · ' + r.serverMs + 'ms' : '') + ' · <span style="color:var(--ink3)">' + esc(r.time) + '</span></summary>' +
+        '<div class="run-detail">' + esc(r.reason || 'من غير سبب مكتوب') +
+        '<span class="lg-detail">المزوّد: ' + esc(r.provider || '—') + ' · النموذج: ' + esc(r.model || '—') + ' · ' + tokens + '</span></div></details>';
+    }).join('');
+  }
   function renderAgents() {
     var ws = $('workerStatus');
     if (ws) ws.textContent = workerStatus.text;
@@ -1692,6 +1864,28 @@
       '<p class="hint">الرمز بيتاخد من الأدمن (secret اسمه WORKER_TOKEN في Cloudflare) وبيتحفظ على الجهاز ده بس — مش بيتسجل في الريبو ولا بيتبعت لحد.</p>' +
       '<p class="hint" style="margin-top:8px">زرار الطوارئ للأدمن بس: إيقاف وكيل بيحوّل شغله للبشري من غير ما يوقف باقي الخط، وبيتسجّل في سجل المراجعين. الـ Worker منشور على ' + WORKER_URL + ' — زر «تشغيل» (للأدمن بس) بيبعت السؤال الحالي للوكيل، والنتيجة بتظهر فوق وبتتسجل في خط الإنتاج. لو المفتاح مش متظبط، الـ Worker بيرجع NO_API_KEY وبيظهر هنا بدل ما يفشل في صمت.</p>';
     }
+    var runs = $('agentRunsLog');
+    if (runs) {
+      var runsBody = agentRuns.length
+        ? agentRunsHtml()
+        : '<div class="empty">لسه مفيش تشغيلات متسجلة — كل تشغيل وكيل هيتسجل هنا بنتيجته وثقته والتوكنز.</div>';
+      runs.innerHTML = agentRunsUnavailable
+        ? '<div class="empty">سجل التشغيل المشترك غير متاح — قواعد Firebase بتسمح للأدمن بس، أو تسجيل دخول الأدمن لسه مش مفعّل. المعروض هنا نسخة الجهاز بس.</div>' + runsBody
+        : runsBody;
+    }
+    var aas = $('adminAuthStatus');
+    if (aas) {
+      var s = window.MSK_SYNC;
+      if (s && s.adminAuth) {
+        aas.textContent = 'مسجّل دخول أدمن: ' + (s.adminEmail || '') + ' — سجل التشغيل المشترك بيتزامن.';
+      } else if (s && s.ready) {
+        aas.textContent = 'دخول مجهول — سجل التشغيل المشترك مش هيتزامن إلا بعد تسجيل دخول الأدمن.';
+      } else {
+        aas.textContent = 'المزامنة مش متاحة دلوقتي (محلي بس) — تسجيل دخول الأدمن محتاج اتصال.';
+      }
+    }
+    var aso = $('adminSignOutBtn');
+    if (aso) { var s2 = window.MSK_SYNC; aso.hidden = !(s2 && s2.adminAuth); }
     var log = $('auditLog');
     if (log) {
       log.innerHTML = audit.length ? audit.map(function (a) {
@@ -2462,6 +2656,9 @@
     updateFocusProgress();
   }
   function showView(view) {
+    // Admin-only view: a non-admin reaching it (keyboard, deep link,
+    // stale button) lands on the dashboard instead.
+    if (view === 'agents' && !canDo('agents')) view = 'dashboard';
     currentView = view;
     document.querySelectorAll('.view').forEach(function (s) { s.classList.toggle('active', s.id === 'view-' + view); });
     document.querySelectorAll('[data-view]').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-view') === view); });
@@ -3064,6 +3261,7 @@
 
   function renderAll() {
     renderCounts(); renderChapterCounts(); renderEditReport(); renderFilterOptions(); renderCard(); renderFiles(); renderTrash(); renderAutoSnaps(); renderFileBanner(); renderDashboard(); renderDupView(); syncFilterControls();
+    applyAgentGating();
   }
 
   /* ---------- confirm modal ---------- */
@@ -3205,6 +3403,33 @@
   });
   var wcb = $('workerCheckBtn');
   if (wcb) wcb.addEventListener('click', function () { workerStatusChecked = true; checkWorkerStatus(); });
+  var asib = $('adminSignInBtn');
+  if (asib) asib.addEventListener('click', function () {
+    var s = window.MSK_SYNC;
+    var em = $('adminEmailInput'); var pw = $('adminPassInput');
+    var email = em ? em.value.trim() : ''; var pass = pw ? pw.value : '';
+    if (!s || typeof s.signInAdmin !== 'function') { setAdminAuthStatus('المزامنة مش متاحة دلوقتي — تسجيل دخول الأدمن محتاج اتصال.'); return; }
+    if (!email || !pass) { setAdminAuthStatus('اكتب إيميل الأدمن وكلمة السر الأول.'); return; }
+    setAdminAuthStatus('جارٍ تسجيل دخول الأدمن…');
+    asib.disabled = true;
+    s.signInAdmin(email, pass).then(function () {
+      asib.disabled = false;
+      if (pw) pw.value = '';
+      toast('تم تسجيل دخول الأدمن — سجل التشغيل المشترك هيتزامن.');
+      renderAgents();
+    }).catch(function (err) {
+      asib.disabled = false;
+      if (pw) pw.value = '';
+      setAdminAuthStatus(adminAuthErrorText(err));
+      renderAgents();
+    });
+  });
+  var asob = $('adminSignOutBtn');
+  if (asob) asob.addEventListener('click', function () {
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.signOutAdmin !== 'function') return;
+    s.signOutAdmin().then(function () { toast('تم تسجيل خروج الأدمن — رجعت للدخول المجهول.'); renderAgents(); }).catch(function () { renderAgents(); });
+  });
   $('firstUnapprovedBtn').addEventListener('click', function () {
     // Go to the first unapproved question in the whole bank (not just
     // the current filter): clear the filters so the question is visible.
@@ -4257,6 +4482,13 @@
     _testRoleOf: roleOf,
     _testSetPipeline: setPipeline,
     _testLogAudit: logAudit,
+    _testLogAgentRun: recordAgentRun,
+    _testAgentRuns: function () { return agentRuns.slice(); },
+    _testSetAgentRunsUnavailable: function (v) { agentRunsUnavailable = !!v; renderAgents(); },
+    _testIsAdminUser: isAdminUser,
+    // Called by sync.js when the admin signs in/out with a real Firebase
+    // Auth account: the run-log subscription needs the new identity.
+    onAdminAuthChanged: function () { subscribeAgentRuns(); renderAgents(); },
     _testSetAgentEnabled: setAgentEnabled,
     _testIsAgentEnabled: isAgentEnabled,
     _testWorkerUrl: function () { return WORKER_URL; },
@@ -4310,6 +4542,7 @@
   loadInvites();
   loadAgentFlags();
   loadAudit();
+  loadAgentRuns();
   var hm = (window.location.hash || '').match(/#invite=([A-Z0-9]+)/i);
   if (hm) pendingInviteCode = hm[1].toUpperCase();
   loadPinReqs();

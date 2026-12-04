@@ -248,13 +248,37 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       </section>
 
       <!-- ===== Agents ===== -->
+      <!-- Admin-only view (Phase 1): the nav button and the dashboard
+           shortcut are hidden for non-admins by applyAgentGating() in
+           app.js, and showView('agents') redirects non-admins away.
+           UI hiding is presentation only — the real protection of the
+           run log is the Firebase rules on /agent-runs (admin UID). -->
       <section class="view" id="view-agents">
         <div class="card">
           <h3>شركة الوكلاء</h3>
           <p class="hint">الوكلاء السبعة بالترتيب — كل وكيل يحط درجة ثقة على شغله، ولو أقل من الحد السؤال يروح للبشري على طول. الاعتماد النهائي بشري دايمًا (الفريق + د. عمر)، ولا وكيل يعتمد أو يحذف.</p>
-          <div id="workerStatus" class="hint">لم يتم فحص اتصال الـ Worker بعد.</div>
-          <button class="btn small" id="workerCheckBtn" type="button">فحص اتصال الـ Worker</button>
+          <div class="health health-unknown" id="workerHealth">
+            <span class="health-dot" aria-hidden="true"></span>
+            <span id="workerStatus" class="hint">لم يتم فحص اتصال الـ Worker بعد.</span>
+            <button class="btn small" id="workerCheckBtn" type="button">فحص اتصال الـ Worker</button>
+          </div>
           <div id="agentsList"></div>
+        </div>
+        <div class="card">
+          <h3>دخول الأدمن (Firebase)</h3>
+          <p class="hint">عشان سجل التشغيل المشترك يتزامن، الأدمن يسجّل دخول بحساب Firebase حقيقي (إيميل + كلمة سر) — القواعد بتسمح بالقراءة والكتابة للأدمن بس (لازم تتطبق من الكونسول أولًا). المراجعين العاديين بيكملوا بالدخول المجهول والـ PIN زي ما هم. كلمة السر بتتمسح بعد كل محاولة ومبتتحفظش.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="email" id="adminEmailInput" placeholder="إيميل الأدمن" autocomplete="username" dir="ltr" style="flex:1;min-width:180px">
+            <input type="password" id="adminPassInput" placeholder="كلمة السر" autocomplete="current-password" dir="ltr" style="flex:1;min-width:160px">
+            <button class="btn small" id="adminSignInBtn" type="button">تسجيل دخول الأدمن</button>
+            <button class="btn small" id="adminSignOutBtn" type="button" hidden>تسجيل خروج</button>
+          </div>
+          <div id="adminAuthStatus" class="hint" style="margin-top:8px">دخول مجهول — سجل التشغيل المشترك مش هيتزامن إلا بعد تسجيل دخول الأدمن.</div>
+        </div>
+        <div class="card">
+          <h3>سجل التشغيل</h3>
+          <p class="hint">كل تشغيل وكيل — ناجح أو فاشل — بوقته ونتيجته وثقته والتوكنز. اتفاق وكيلين مش دليل صحة: المرجع المعتمد هو مصادر الإجابات البشرية (الفريق + د. عمر). السجل ده مش بيسجّل أي مفتاح أو رمز أبدًا.</p>
+          <div id="agentRunsLog"></div>
         </div>
         <div class="card">
           <h3>سجل المراجعة</h3>

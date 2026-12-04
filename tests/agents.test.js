@@ -102,5 +102,28 @@ check('EGU placeholder says what is unknown', egu && typeof egu.note === 'string
 check('MSK module records the open items (LL list, embryology, reference)',
   msk && typeof msk.note === 'string' && msk.note.indexOf('LL') !== -1);
 
+// Phase 1 part 2 (site): admin gating, agent run log, admin Auth.
+const syncSrc = fs.readFileSync(path.join(root, 'sync.js'), 'utf8');
+const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+check('agents nav is hidden for non-admins (applyAgentGating)', appSrc.includes('applyAgentGating') && appSrc.includes('[data-view="agents"]') && appSrc.includes('hidden = !show'));
+check('showView redirects non-admins away from the agents view', appSrc.includes("view === 'agents'") && appSrc.includes("canDo('agents')"));
+check('run log lives in /agent-runs with a local mirror capped at 100', appSrc.includes('agent-runs') && appSrc.includes('msk-review-agent-runs-v1') && appSrc.includes('AGENT_RUNS_MAX = 100'));
+check('run log records provider, model, serverMs and full usage incl. thoughts', appSrc.includes('thoughts') && appSrc.includes('serverMs') && appSrc.includes('cached'));
+check('failed runs are logged too (decision error)', appSrc.includes("decision: 'error'"));
+check('agent-runs subscription is admin-only and handles PERMISSION_DENIED', appSrc.includes('subscribeAgentRuns') && appSrc.includes('agentRunsUnavailable') && syncSrc.includes('onAgentRuns') && syncSrc.includes('onError'));
+check('sync pushes run entries to /agent-runs', syncSrc.includes('pushAgentRun') && syncSrc.includes("'agent-runs'"));
+check('admin signs in with real Firebase Auth (email/password)', syncSrc.includes('signInWithEmailAndPassword') && syncSrc.includes('signInAdmin'));
+check('admin sign-out restores anonymous sign-in', syncSrc.includes('signOutAdmin') && syncSrc.includes('signInAnonymously'));
+check('persisted admin session is not clobbered by anonymous sign-in', syncSrc.includes('onAuthStateChanged'));
+check('agents view has a run history with expandable rows', htmlSrc.includes('agentRunsLog') && appSrc.includes('<details'));
+check('agents view has an admin sign-in card', htmlSrc.includes('adminEmailInput') && htmlSrc.includes('adminSignInBtn') && htmlSrc.includes('adminAuthStatus'));
+check('run log copy never presents model agreement as proof of correctness', htmlSrc.includes('مش دليل صحة'));
+// The run-log entry builder only copies response fields — it never
+// touches the worker token.
+const recStart = appSrc.indexOf('function recordAgentRun');
+const recEnd = appSrc.indexOf('\n  function ', recStart + 10);
+const recBody = recStart !== -1 ? appSrc.slice(recStart, recEnd === -1 ? recStart + 2000 : recEnd) : '';
+check('run log entry builder never touches the worker token', recBody.length > 100 && recBody.indexOf('getWorkerToken') === -1 && recBody.indexOf('WORKER_TOKEN') === -1, String(recBody.length));
+
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);
