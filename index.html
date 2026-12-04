@@ -83,8 +83,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           </div>
           <div class="stat">
             <div class="num" id="reviewNum" style="color:var(--amber)">0</div>
-            <div class="lbl">محتاجة مراجعة أو قرار</div>
-            <div class="sub">لسه متعتمدتش أو عندها مشكلة مفتوحة</div>
+            <div class="lbl">محتاجة قرار</div>
+            <div class="sub" id="reviewSub">لسه متعتمدتش أو عندها مشكلة مفتوحة</div>
           </div>
           <div class="stat">
             <div class="num" id="hardNum" style="color:var(--gold)">0</div>
@@ -389,7 +389,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           <div class="steps" style="grid-template-columns:1fr; gap:10px">
             <div class="step" style="box-shadow:none"><div class="n">1</div><h4>ارفع الملف وحدّد مصدره</h4><p>من «استيراد PDF» — الأسئلة بتدخل مسودات، والموقع بيقترح الشابتر وبيعلّم النواقص.</p></div>
             <div class="step" style="box-shadow:none"><div class="n">2</div><h4>راجع وحلّ المشاكل</h4><p>في «مراجعة الأسئلة»: أي سؤال عنده مشكلة مفتوحة (إجابة ناقصة، اختيار ناقص، مصدر غلط) اعتمادُه مقفول لحد ما تتحل.</p></div>
-            <div class="step" style="box-shadow:none"><div class="n">3</div><h4>اعتمد — وهيتنقل للتالي لوحده</h4><p>«جاهز للتصدير» حالة واحدة واضحة: معتمد + مفيش مشاكل مفتوحة. مفيش أرقام متناقضة.</p></div>
+            <div class="step" style="box-shadow:none"><div class="n">3</div><h4>اعتمد — وهيتنقل للتالي لوحده</h4><p>«جاهز للتصدير» حالة واحدة واضحة: معتمد + مفيش مشاكل مفتوحة + مصدر إجابة مسجَّل. مفيش أرقام متناقضة.</p></div>
             <div class="step" style="box-shadow:none"><div class="n">4</div><h4>احسم التكرار</h4><p>السؤالان اللي بيقولوا نفس المعلومة بيتلخّصوا في واحد: Keep للّي يفضل وRemove للّي يُستبعد.</p></div>
             <div class="step" style="box-shadow:none"><div class="n">5</div><h4>صدّر وابعت التقرير</h4><p>الـ Word بيطلع من الجاهز بس، وتقرير التعديلات بيتحمّل جاهز لدكتور عمر.</p></div>
           </div>
@@ -398,8 +398,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           <h3>يعني إيه؟ — المصطلحات ببساطة</h3>
           <p class="hint">نفس كلمات الموقع الحالي، بس مشروحة مكانها.</p>
           <div class="glossary">
-            <div><b>جاهز للتصدير</b> — معتمد ومفيش عليه أي مشكلة مفتوحة؛ ده اللي بيطلع في الـ Word.</div>
-            <div><b>محتاج مراجعة</b> — عنده مشكلة لازم تتحل قبل الاعتماد (إجابة أو اختيار ناقص، مصدر مش متأكد منه).</div>
+            <div><b>جاهز للتصدير</b> — معتمد ومفيش عليه أي مشكلة مفتوحة، ومصدر إجابته مسجَّل (حالة إجابة المصدر + إجابة المصدر + مصدر السؤال + شابتر)؛ ده اللي بيطلع في الـ Word. سؤال معتمد من غير مصدر إجابة يبقى «جاهز شكلاً» بس، ومش بيدخل الوورد.</div>
+            <div><b>محتاج مراجعة</b> — حالته «Needs Review» بس. ده غير <b>محتاجة قرار</b> في الداشبورد، ودي كل الأسئلة اللي واقفة على قرار (مش معتمدة + متنازع عليها + محتاجة مراجعة + قرار تكرار)، وبيظهر تحتها تفصيلة كل رقم.</div>
             <div><b>مرور ★</b> — سؤال صعب محفوظ مخصوص لجلسة «المرور» مع دكتور عمر.</div>
             <div><b>Keep / Remove</b> — في التكرار: Keep = السؤال يفضل، Remove = يُستبعد من الـ Word ويتسجّل سببه.</div>
             <div><b>مجموعة تكرار</b> — أسئلة بتسأل عن نفس المعلومة، بصياغة مختلفة أو زاوية مختلفة.</div>
