@@ -188,6 +188,29 @@
           }));
         });
       },
+      pushAgentFlag: function (id, enabled) {
+        return fbDb.set(fbDb.ref(db, 'agentFlags/' + encodeURIComponent(id)), { enabled: !!enabled, updatedAt: fbDb.serverTimestamp() });
+      },
+      onAgentFlags: function (cb) {
+        fbDb.onValue(fbDb.ref(db, 'agentFlags'), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) { return { id: decodeURIComponent(k), enabled: !!(val[k] || {}).enabled }; }));
+        });
+      },
+      pushAudit: function (entry) {
+        var r = fbDb.push(fbDb.ref(db, 'audit'));
+        return fbDb.set(r, entry).then(function () { return r.key; });
+      },
+      onAudit: function (cb) {
+        fbDb.onValue(fbDb.query(fbDb.ref(db, 'audit'), fbDb.limitToLast(200)), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) {
+            var e = val[k] || {};
+            e.id = k;
+            return e;
+          }));
+        });
+      },
       onActivity: function (cb) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'activity'), fbDb.limitToLast(200)), function (snap) {
           var val = snap.val() || {};

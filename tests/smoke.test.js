@@ -1199,6 +1199,36 @@ async function loadPage(port, seedStorage, opts) {
     check('uploader cannot approve or delete (buttons disabled)', $14('approveBtn').disabled === true && $14('delBtn').disabled === true);
     w14.MSK_APP._testSetReviewer('أحمد', 'reviewer');
     check('reviewer can approve (button enabled)', $14('approveBtn').disabled === false);
+    // 27. Agent company UI: agents view, emergency stop, audit log, pipeline board (brainstorm phase 6).
+    const dom15 = await loadPage(port, {}, { skipGate: true });
+    const w15 = dom15.window; const d15 = w15.document;
+    errors = errors.concat(dom15._errors);
+    const $15 = (id) => d15.getElementById(id);
+    const click15 = (el) => el.dispatchEvent(new w15.MouseEvent('click', { bubbles: true, cancelable: true }));
+    click15(d15.querySelector('[data-view="agents"]'));
+    check('agents view opens and lists all 7 agents', $15('view-agents').classList.contains('active') && $15('agentsList').textContent.indexOf('المشكك') !== -1 && $15('agentsList').textContent.indexOf('المراجع العام') !== -1, $15('agentsList').textContent.slice(0, 100));
+    check('agents view shows the skeptic after the solver', $15('agentsList').textContent.indexOf('المشكك') > $15('agentsList').textContent.indexOf('الحلّال'));
+    check('audit log starts empty', $15('auditLog').textContent.indexOf('لسه مفيش قرارات وكلاء') !== -1);
+    check('audit entry without a reason is refused', w15.MSK_APP._testLogAudit({ qid: 'ARM-001', agent: 'solver', decision: 'accept', reason: '', confidence: 92 }) === false);
+    check('valid audit entry is recorded with reason + confidence', w15.MSK_APP._testLogAudit({ qid: 'ARM-001', agent: 'solver', decision: 'accept', reason: 'الإجابة مطابقة للمنهج', confidence: 92 }) === true && $15('auditLog').textContent.indexOf('ARM-001') !== -1 && $15('auditLog').textContent.indexOf('الإجابة مطابقة للمنهج') !== -1 && $15('auditLog').textContent.indexOf('92%') !== -1, $15('auditLog').textContent.slice(0, 120));
+    // Emergency stop: admin only, one agent at a time.
+    w15.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    click15(d15.querySelector('[data-view="agents"]'));
+    const skToggle = () => d15.querySelector('[data-agent-toggle="skeptic"]');
+    check('admin sees an enabled stop button for the skeptic', skToggle() && skToggle().disabled === false && skToggle().textContent.indexOf('إيقاف') !== -1);
+    click15(skToggle());
+    check('emergency stop disables the skeptic only', w15.MSK_APP._testIsAgentEnabled('skeptic') === false && w15.MSK_APP._testIsAgentEnabled('solver') === true && skToggle().textContent.indexOf('تشغيل') !== -1);
+    check('stop is persisted locally', (w15.localStorage.getItem('msk-review-agents-v1') || '').indexOf('"skeptic":false') !== -1);
+    click15(skToggle());
+    check('admin can restart the stopped agent', w15.MSK_APP._testIsAgentEnabled('skeptic') === true);
+    w15.MSK_APP._testSetReviewer('أحمد', 'reviewer');
+    click15(d15.querySelector('[data-view="agents"]'));
+    check('non-admin cannot use the emergency stop', d15.querySelector('[data-agent-toggle="skeptic"]').disabled === true);
+    // Pipeline board: per-stage counts on the dashboard.
+    w15.MSK_APP._testSetPipeline('ARM-001', 'solved', 'solver', 88);
+    w15.MSK_APP._testSetPipeline('ARM-002', 'classified', 'classifier', 75);
+    click15(d15.querySelector('[data-view="dashboard"]'));
+    check('pipeline board shows per-stage counts', $15('pipelineBoard').textContent.indexOf('حل · 1') !== -1 && $15('pipelineBoard').textContent.indexOf('تصنيف · 1') !== -1 && $15('pipelineBoard').textContent.indexOf('لسه ما دخلتش الخط · 83') !== -1, $15('pipelineBoard').textContent.slice(0, 120));
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));

@@ -17,9 +17,10 @@
  *   every /run call answers 503 NO_API_KEY — by design, no key is
  *   invented or stored in this repo.
  *
- * Phase 5 ships the first 3 agents (extractor, classifier,
- * source-reviewer). Solver, Skeptic, General Reviewer and Reporter
- * handlers land in phase 6 (same shape, same contract).
+ * Phase 5 shipped the first 3 agents (extractor, classifier,
+ * source-reviewer). Phase 6 added the rest: solver, skeptic and reporter
+ * call the model; general-reviewer prepares the brief for Muse (it IS
+ * Muse, so it never calls another model from the worker).
  */
 
 // Registry copy: the source of truth is agents/agents.json. Keep the
@@ -100,6 +101,17 @@ const PROMPTS = {
     return 'You check the classification of this anatomy question. Output ONLY a JSON object {"limb":"UL or LL","chapter":"one of: Bones, Pectoral Ms, Back Ms, Scapular Ms, Serratus & Arm Ms, Flexors of FA, Extensors of FA, Hand Ms, Joints, Arteries, Veins, Lymphatics, Nerves & Dermatomes, Specials, Surface anatomy & clinical & N injuries","needsHuman":false,"confidence":0-100,"reason":"..."}. ' +
       'Set needsHuman true when the chapter is genuinely ambiguous. Question:\n' + (input.question || '');
   },
+  solver: function (input) {
+    return 'You solve this anatomy question and verify the answer against the curriculum excerpt if given. Output ONLY a JSON object {"answer":"A","reason":"...","curriculumRef":"...","confidence":0-100}. ' +
+      'If the curriculum excerpt does not support the answer, say so in reason and lower confidence. Never invent a curriculum reference. Question + options + excerpt:\n' + JSON.stringify(input || {});
+  },
+  skeptic: function (input) {
+    return 'You try to break this anatomy question. Output ONLY a JSON object {"verdict":"break or no-break","breaks":[{"type":"two-correct-answers|ambiguous-wording|illogical-option|other","proof":"..."}],"confidence":0-100}. ' +
+      'Be adversarial but fair: only report real breaks with proof. Question, options, proposed answer:\n' + JSON.stringify(input || {});
+  },
+  reporter: function (input) {
+    return 'You write a per-batch report in Arabic (markdown). Input is a JSON summary of a batch: counts in/accepted/rejected with reasons, duplicates, suspicious cases, who did what. Output ONLY a JSON object {"report":"...markdown...","confidence":100}. Batch:\n' + JSON.stringify(input || {});
+  },
   'source-reviewer': function (input) {
     return 'You review the source and duplicates of this anatomy question. Output ONLY a JSON object {"sourceType":"final/end/mock/self-effort/library/course/unknown","duplicateOf":"qid or empty","flags":["old-curriculum?","garbled-wording?","missing-option?"],"confidence":0-100,"reason":"..."}. ' +
       'Flag old-curriculum only when the text or source clearly indicates the old curriculum; never guess. ' +
@@ -107,15 +119,21 @@ const PROMPTS = {
   }
 };
 
-// Solver / Skeptic / General Reviewer / Reporter handlers land in phase 6.
-const PHASE6_AGENTS = ['solver', 'skeptic', 'general-reviewer', 'reporter'];
-
 async function runAgent(agent, body) {
   if (agentStopped(agent, body)) {
     return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0 }, 423);
   }
-  if (PHASE6_AGENTS.indexOf(agent.id) !== -1) {
-    return json({ error: 'NOT_IMPLEMENTED_YET', agent: agent.id, detail: 'This agent handler lands in phase 6. The contract is the same as the phase-5 agents.' }, 501);
+  // General Reviewer is Muse — the review happens in the Muse loop,
+  // not in the worker. The worker prepares the brief (question + all
+  // prior agent decisions + the decision-memory reminder) and routes it
+  // to Muse; no model call, no API key needed here.
+  if (agent.id === 'general-reviewer') {
+    var brief = {
+      question: (body && body.input && body.input.question) || {},
+      priorDecisions: (body && body.input && body.input.decisions) || [],
+      decisionMemoryNote: 'Consult agents/decision-memory.json rules before recommending. Final approval is human (team + Dr Omar).'
+    };
+    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'General Reviewer is Muse — the review happens in the Muse loop, not in the worker. Brief prepared.', confidence: 100, result: { brief: brief } });
   }
   var apiKey = (body && body.apiKey) || '';
   if (!apiKey) {
