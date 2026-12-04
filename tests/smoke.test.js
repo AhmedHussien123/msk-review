@@ -1229,6 +1229,26 @@ async function loadPage(port, seedStorage, opts) {
     check('stop is persisted locally', (w15.localStorage.getItem('msk-review-agents-v1') || '').indexOf('"skeptic":false') !== -1);
     click15(skToggle());
     check('admin can restart the stopped agent', w15.MSK_APP._testIsAgentEnabled('skeptic') === true);
+    // Phase 2 site: provider picker, cross-check toggle, guard section.
+    check('provider picker exists with Auto default', !!$15('runProviderSelect') && $15('runProviderSelect').value === 'auto' && $15('runProviderSelect').querySelectorAll('option').length === 4, $15('runProviderSelect') ? $15('runProviderSelect').value : 'missing');
+    $15('runProviderSelect').value = 'groq';
+    $15('runProviderSelect').dispatchEvent(new w15.Event('change', { bubbles: true }));
+    check('provider choice is remembered per device', w15.localStorage.getItem('msk-review-run-provider-v1') === 'groq' && w15.MSK_APP._testGetRunProvider() === 'groq');
+    $15('runProviderSelect').value = 'auto';
+    $15('runProviderSelect').dispatchEvent(new w15.Event('change', { bubbles: true }));
+    check('cross-check toggle exists, off by default', !!$15('runCrosscheck') && $15('runCrosscheck').checked === false);
+    $15('runCrosscheck').checked = true;
+    $15('runCrosscheck').dispatchEvent(new w15.Event('change', { bubbles: true }));
+    check('cross-check choice is remembered per device', w15.localStorage.getItem('msk-review-run-crosscheck-v1') === '1' && w15.MSK_APP._testCrosscheckOn() === true);
+    $15('runCrosscheck').checked = false;
+    $15('runCrosscheck').dispatchEvent(new w15.Event('change', { bubbles: true }));
+    check('guard section shows the three providers with their daily caps', $15('agentsHealth').textContent.indexOf('حارس التكلفة') !== -1 && $15('agentsHealth').textContent.indexOf('20 طلب اليوم') !== -1 && $15('agentsHealth').textContent.indexOf('1000 طلب اليوم') !== -1 && $15('agentsHealth').textContent.indexOf('50 طلب اليوم') !== -1, $15('agentsHealth').textContent.slice(0, 200));
+    w15.MSK_APP._testSetGuardStatus({ day: '2026-12-04', providers: { gemini: { stopped: false, todayCount: 3, cap: 20 }, groq: { stopped: true, todayCount: 0, cap: 1000 }, openrouter: { stopped: false, todayCount: 50, cap: 50 } } });
+    check('guard section shows live usage, a stopped provider and a capped provider', $15('agentsHealth').textContent.indexOf('3 / 20 طلب اليوم') !== -1 && $15('agentsHealth').textContent.indexOf('متوقف') !== -1 && $15('agentsHealth').textContent.indexOf('وصل للحد') !== -1, $15('agentsHealth').textContent.slice(0, 300));
+    check('guard stop button is enabled for the admin once status is loaded', d15.querySelector('[data-guard-toggle="groq"]') && d15.querySelector('[data-guard-toggle="groq"]').disabled === false);
+    // Cross-check display: both legs + agreement + the honesty line.
+    w15.MSK_APP._testLogAgentRun('classifier', 'ARM-001', { ok: true, decision: 'ok', confidence: 98, reason: 'Supraspinatus initiates abduction.', provider: 'crosscheck', model: null, serverMs: 1200, usage: null, crosscheck: { agree: true, providers: ['gemini', 'groq'], runs: [{ provider: 'gemini', model: 'gemini-3.6-flash', ok: true, decision: 'ok', confidence: 98, reason: 'Supraspinatus.' }, { provider: 'groq', model: 'openai/gpt-oss-120b', ok: true, decision: 'ok', confidence: 95, reason: 'Supraspinatus.' }], agreementNote: 'Agreement between two models is agreement only — it is NOT proof of correctness. Ground truth is the human-written answer sources.' } });
+    check('cross-check run shows both legs, agreement and the honesty line', $15('agentRunsLog').textContent.indexOf('gemini-3.6-flash') !== -1 && $15('agentRunsLog').textContent.indexOf('openai/gpt-oss-120b') !== -1 && $15('agentRunsLog').textContent.indexOf('متفقان') !== -1 && $15('agentRunsLog').textContent.indexOf('NOT proof of correctness') !== -1, $15('agentRunsLog').textContent.slice(0, 300));
     w15.MSK_APP._testSetReviewer('أحمد', 'reviewer');
     check('agents nav is hidden for non-admins and the view redirects to the dashboard', d15.querySelector('[data-view="agents"]').hidden === true && d15.querySelector('[data-goto="agents"]').hidden === true && !$15('view-agents').classList.contains('active') && $15('view-dashboard').classList.contains('active'), 'hidden=' + d15.querySelector('[data-view="agents"]').hidden);
     click15(d15.querySelector('[data-view="agents"]'));
@@ -1453,7 +1473,7 @@ async function loadPage(port, seedStorage, opts) {
     check('admin sign-in without sync fails visibly', $20('adminAuthStatus').textContent.indexOf('المزامنة مش متاحة') !== -1, $20('adminAuthStatus').textContent);
 
     // 33. Agents redesign (charcoal + teal): live stat band, token panel,
-    //     cost/provider/model columns, provider stop, spend cap, shortcuts.
+    //     cost/provider/model columns, Worker cost guard, spend cap, shortcuts.
     //     (Seed bank here: 85 questions, 15 approved, 0 source-backed.)
     const dom21 = await loadPage(port, {}, { skipGate: true });
     const w21 = dom21.window; const d21 = w21.document;
@@ -1476,11 +1496,15 @@ async function loadPage(port, seedStorage, opts) {
     w21.fetch = async () => ({ ok: true, status: 200, json: async () => ({ agent: 'solver', stage: 4, decision: 'ok', reason: 'الإجابة مطابقة للمنهج', confidence: 90, provider: 'gemini', model: 'gemini-3.5-flash', serverMs: 2012, usage: { prompt: 147, completion: 77, total: 520, thoughts: 296, cached: null }, result: {} }) });
     const ranOk21 = await w21.MSK_APP._testRunAgent('solver');
     check('run log shows provider, model and the $0.0000 free-plan cost', ranOk21 === true && $21('agentRunsLog').textContent.indexOf('gemini') !== -1 && $21('agentRunsLog').textContent.indexOf('gemini-3.5-flash') !== -1 && $21('agentRunsLog').textContent.indexOf('$0.0000') !== -1, $21('agentRunsLog').textContent.slice(0, 200));
-    // Provider stop blocks runs site-side; restarting unblocks.
-    w21.MSK_APP._testSetProviderStopped('gemini', true);
+    // Worker guard stop blocks a FORCED provider; restarting unblocks.
+    // (The old site-side stop is gone — the Worker guard is the
+    // enforcement now; Auto lets the Worker fail over instead.)
+    w21.MSK_APP._testSetRunProvider('gemini');
+    w21.MSK_APP._testSetGuardStatus({ day: '2026-12-04', providers: { gemini: { stopped: true, todayCount: 20, cap: 20 }, groq: { stopped: false, todayCount: 0, cap: 1000 }, openrouter: { stopped: false, todayCount: 0, cap: 50 } } });
     const ranStopped = await w21.MSK_APP._testRunAgent('solver');
-    check('stopped Gemini source blocks new runs', ranStopped === false && $21('toast').textContent.indexOf('موقوف') !== -1, $21('toast').textContent);
-    w21.MSK_APP._testSetProviderStopped('gemini', false);
+    check('stopped forced provider blocks new runs', ranStopped === false && $21('toast').textContent.indexOf('موقوف') !== -1, $21('toast').textContent);
+    w21.MSK_APP._testSetGuardStatus({ day: '2026-12-04', providers: { gemini: { stopped: false, todayCount: 20, cap: 20 }, groq: { stopped: false, todayCount: 0, cap: 1000 }, openrouter: { stopped: false, todayCount: 0, cap: 50 } } });
+    w21.MSK_APP._testSetRunProvider('auto');
     // Spend cap: a recorded $0.50 run plus a $0.10 cap blocks new runs.
     w21.MSK_APP._testLogAgentRun('solver', 'ARM-001', { ok: true, decision: 'ok', confidence: 90, reason: 'x', costUsd: 0.5 });
     check('today spend sums run costs ($0.5000)', Math.abs(w21.MSK_APP._testTodaySpendUsd() - 0.5) < 1e-9, String(w21.MSK_APP._testTodaySpendUsd()));

@@ -131,7 +131,10 @@ check('agents page has a token panel (x-worker-token, admin-only, state badge)',
 check('run log shows provider, model, tokens and cost columns', htmlSrc.includes('run-head') && htmlSrc.includes('التكلفة') && htmlSrc.includes('المزوّد') && htmlSrc.includes('النموذج') && appSrc.includes('runCostText'));
 check('run cost is recorded per run and shown with 4 decimals ($0.0000 free plan)', appSrc.includes('costUsd') && appSrc.includes("toFixed(4)") && appSrc.includes("'$' + runCostUsd(r)"));
 check('agents page has the error-states panel (401 / 503 / network / loading)', htmlSrc.includes('WORKER_TOKEN_NOT_SET') && htmlSrc.includes('NO_API_KEY') && htmlSrc.includes('UNAUTHORIZED') && htmlSrc.includes('NETWORK / CORS') && htmlSrc.includes('RUNNING'));
-check('per-source stop exists and gates runs site-side', appSrc.includes('isProviderStopped') && appSrc.includes('setProviderStopped') && appSrc.includes('data-provider-toggle') && appSrc.includes('PROVIDER_STOP_KEY') && appSrc.includes("isProviderStopped('gemini')"));
+// Phase 2 site: the Worker cost guard replaces the site-side stop
+// (PR #40's /guard/* endpoints are the enforcement now).
+check('Worker cost guard replaces the site-side stop (stop/start/cap/status via the Worker)', appSrc.includes('fetchGuardStatus') && appSrc.includes("'/guard/stop'") && appSrc.includes("'/guard/start'") && appSrc.includes("'/guard/cap'") && appSrc.includes("'/guard/status'") && appSrc.includes('data-guard-toggle') && appSrc.includes('data-guard-cap-save') && appSrc.includes('isGuardStopped') && !appSrc.includes('isProviderStopped') && !appSrc.includes('PROVIDER_STOP_KEY') && !appSrc.includes('data-provider-toggle'));
+check('a stopped forced provider blocks the run site-side (Auto lets the Worker fail over)', appSrc.includes("selProvider !== 'auto' && isGuardStopped(selProvider)"));
 check('daily spend cap exists and gates runs site-side', appSrc.includes('getSpendCap') && appSrc.includes('setSpendCap') && appSrc.includes('spendCapBlocks') && appSrc.includes('todaySpendUsd') && appSrc.includes('data-spend-cap-save') && appSrc.includes('SPEND_CAP_KEY'));
 check('spaced pipeline runner exists (13s gaps, respects the 5/min limit)', appSrc.includes('runPipelineOnCurrent') && appSrc.includes('13000') && appSrc.includes('data-pipeline-run') && appSrc.includes('pipelineRunning'));
 check('stat band carries the honest red 0-source line next to the approved count', appSrc.includes('ليهم مصدر إجابة مسجل') && appSrc.includes('renderAgentsStats'));
@@ -145,6 +148,29 @@ check('no preview demo data ships (no Ibrahim IBR- questions in the bank)', !htm
 check('agents page has live stat band, pipeline panel, health aside, 429 alert and log filters', htmlSrc.includes('agentsStats') && htmlSrc.includes('agentsPipeline') && htmlSrc.includes('agentsHealth') && htmlSrc.includes('agentsAlert429') && htmlSrc.includes('logSearch') && htmlSrc.includes('logFoot') && htmlSrc.includes('pipelineRunBtn'));
 check('charcoal + teal theme is in place (dark bg #0F1113, teal accents)', stylesSrc.includes('--bg:#0F1113') && stylesSrc.includes('#2FE0C5') && stylesSrc.includes('#15C2A8'));
 check('pinned test theme values are untouched (dark --card, --text, --topbar-bg; light --topbar-bg)', stylesSrc.includes('--card:#1a212a') && stylesSrc.includes('--text:#e9eef3') && stylesSrc.includes('--topbar-bg:#0b1a26') && stylesSrc.includes('--topbar-bg:#dbe9f3'));
+
+// Phase 2 site (section 37): provider picker, cross-check display,
+// daily usage vs caps, guard controls (admin + token gated).
+check('provider picker exists with Auto default (Gemini, then Groq, then OpenRouter)', htmlSrc.includes('runProviderSelect') && htmlSrc.includes('value="auto"') && htmlSrc.includes('value="gemini"') && htmlSrc.includes('value="groq"') && htmlSrc.includes('value="openrouter"') && htmlSrc.includes('تلقائي — Gemini ثم Groq ثم OpenRouter') && appSrc.includes('RUN_PROVIDER_KEY') && appSrc.includes("RUN_PROVIDERS = ['auto', 'gemini', 'groq', 'openrouter']"));
+check('run body sends the picked provider and the cross-check flag', appSrc.includes('runBody.provider = selProvider') && appSrc.includes('runBody.crosscheck = true') && appSrc.includes('body: JSON.stringify(runBody)'));
+check('cross-check toggle exists and is stored per device', htmlSrc.includes('runCrosscheck') && htmlSrc.includes('مقارنة بين مزودين') && appSrc.includes('RUN_CROSSCHECK_KEY') && appSrc.includes('function crosscheckOn()'));
+check('cross-check display shows both legs, agreement and the honesty line', appSrc.includes('sanitizeCrosscheck') && appSrc.includes('crosscheckHtml') && appSrc.includes('agreementNote') && appSrc.includes('CROSSCHECK_HONESTY_AR') && appSrc.includes('متفقان') && appSrc.includes('مختلفان') && appSrc.includes('مش قابل للمقارنة'));
+check('usage summary shows the three daily caps (Gemini 20, Groq 1000, OpenRouter 50)', appSrc.includes('GUARD_DEFAULT_CAPS = { gemini: 20, groq: 1000, openrouter: 50 }') && appSrc.includes('طلب اليوم'));
+check('run log keeps all 10 columns', htmlSrc.includes('run-head') && ['الوقت', 'الوكيل', 'السؤال', 'الحالة', 'الثقة', 'الزمن', 'المزوّد', 'النموذج', 'التوكنز', 'التكلفة'].every((h) => htmlSrc.includes(h)));
+check('guard error text covers the missing KV binding', appSrc.includes('GUARD_STORE_UNAVAILABLE') && appSrc.includes('MSK_GUARD_KV'));
+check('cross-check runs are recorded with their legs in the log entry', appSrc.includes('crosscheck: crosscheck') && appSrc.includes('crosscheck: sanitizeCrosscheck'));
+// Guard stop/cap bodies must be admin-gated and token-gated.
+const gsStart = appSrc.indexOf('function setGuardStopped');
+const gsEnd = appSrc.indexOf('\n  function ', gsStart + 10);
+const gsBody = gsStart !== -1 ? appSrc.slice(gsStart, gsEnd === -1 ? gsStart + 1500 : gsEnd) : '';
+const gcStart = appSrc.indexOf('function setGuardCap');
+const gcEnd = appSrc.indexOf('\n  function ', gcStart + 10);
+const gcBody = gcStart !== -1 ? appSrc.slice(gcStart, gcEnd === -1 ? gcStart + 1500 : gcEnd) : '';
+check('guard stop/cap are admin-gated and token-gated', gsBody.indexOf("canDo('agents')") !== -1 && gcBody.indexOf("canDo('agents')") !== -1 && gsBody.indexOf('getWorkerToken()') !== -1 && gcBody.indexOf('getWorkerToken()') !== -1, String(gsBody.length + '/' + gcBody.length));
+const grStart = appSrc.indexOf('function guardRowsHtml');
+const grEnd = appSrc.indexOf('\n  function ', grStart + 10);
+const grBody = grStart !== -1 ? appSrc.slice(grStart, grEnd === -1 ? grStart + 3000 : grEnd) : '';
+check('guard buttons render disabled without admin or loaded status', grBody.length > 500 && grBody.indexOf('canAct') !== -1 && grBody.indexOf('disabled') !== -1, String(grBody.length));
 
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);

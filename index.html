@@ -263,6 +263,15 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           </div>
           <div class="head-actions">
             <button class="btn" id="workerCheckBtn" type="button">فحص الاتصال</button>
+            <label class="prov-pick" for="runProviderSelect">المزوّد
+              <select id="runProviderSelect" aria-label="مزوّد التشغيل" dir="ltr">
+                <option value="auto">تلقائي — Gemini ثم Groq ثم OpenRouter</option>
+                <option value="gemini">Gemini</option>
+                <option value="groq">Groq</option>
+                <option value="openrouter">OpenRouter</option>
+              </select>
+            </label>
+            <label class="xcheck-pick"><input type="checkbox" id="runCrosscheck"> مقارنة بين مزودين</label>
             <button class="btn primary" id="pipelineRunBtn" type="button" data-pipeline-run>▶ تشغيل خط الإنتاج كله</button>
           </div>
         </div>
@@ -286,7 +295,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           <div class="ic">⚠</div>
           <div>
             <h3 id="agentsAlert429Title">تشغيل واحد فشل — تجاوز حد الطلبات</h3>
-            <p id="agentsAlert429Text">مش عطل في المفتاح: حد Gemini المجاني 5 طلبات في الدقيقة، والوكلاء اتشغّلوا ورا بعض في نفس اللحظة فآخر واحد اترفض (HTTP 429). الحل الدائم: تشغيل متباعد واحد ورا التاني، أو موزّع تاني (Groq) في المرحلة التانية.</p>
+            <p id="agentsAlert429Text">مش عطل في المفتاح: حد Gemini المجاني 5 طلبات في الدقيقة، والوكلاء اتشغّلوا ورا بعض في نفس اللحظة فآخر واحد اترفض (HTTP 429). الحل الدائم: التشغيل التلقائي بيحوّل لـ Groq لو Gemini اترفض، والتشغيل المتسلسل بفاصل 13 ثانية بيحافظ على الحد.</p>
           </div>
           <span class="badge badge-red tag">429 — تجاوز الحد</span>
         </div>
