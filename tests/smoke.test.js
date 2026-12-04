@@ -1501,6 +1501,24 @@ async function loadPage(port, seedStorage, opts) {
     key21('t');
     check("T opens delete for the current question (same as Del)", $21('delOverlay').hidden === false);
     click21($21('cancelDel'));
+    // 34. Collapsed mobile menu (≤900px): the sidebar must be visible so
+    //     the menu button is reachable. The earlier responsive block hides
+    //     it (.sidebar{ display:none; }) and the old bottom tab bar stays
+    //     dead — the collapsed menu replaces it.
+    var css34 = fs.readFileSync(path.join(ROOT, 'styles.css'), 'utf8');
+    var collapsedIdx = css34.indexOf('Collapsed mobile menu');
+    var collapsedCss = collapsedIdx === -1 ? '' : css34.slice(collapsedIdx);
+    check('collapsed mobile menu re-declares .sidebar display so it is visible at ≤900px', collapsedCss.indexOf('.sidebar{ display:flex;') !== -1, collapsedCss.slice(0, 140));
+    check('collapsed mobile menu comes after the earlier .sidebar display:none, so its display wins the cascade', collapsedIdx > css34.indexOf('.sidebar{ display:none; }'));
+    check('collapsed mobile menu keeps the old bottom tab bar off', collapsedCss.indexOf('.mobile-nav{ display:none !important; }') !== -1);
+    check('collapsed mobile menu hides the nav until opened, not the sidebar itself', collapsedCss.indexOf('.sidebar:not(.open) .nav') !== -1 && css34.indexOf('.sidebar{ display:none; }') !== -1);
+    var sb34 = d21.querySelector('.sidebar');
+    click21($21('menuToggle'));
+    check('menu button opens the sidebar nav', sb34.classList.contains('open') === true && $21('menuToggle').getAttribute('aria-expanded') === 'true');
+    var navViews = Array.prototype.map.call(d21.querySelectorAll('#sideNav [data-view]'), function (b) { return b.getAttribute('data-view'); });
+    check('opened menu lists every screen (8 nav destinations)', ['dashboard', 'review', 'duplicates', 'agents', 'report', 'import', 'trash', 'guide'].every(function (v) { return navViews.indexOf(v) !== -1; }), navViews.join(','));
+    click21($21('menuToggle'));
+    check('menu button closes the sidebar nav again', sb34.classList.contains('open') === false && $21('menuToggle').getAttribute('aria-expanded') === 'false');
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
