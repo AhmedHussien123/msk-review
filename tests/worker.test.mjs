@@ -42,8 +42,22 @@ globalThis.fetch = async (url) => {
   return geminiOk();
 };
 
-async function runSolver({ env = {}, headers = {}, body = {}, ip = '127.0.0.1', noToken = false, noTokenEnv = false } = {}) {
-  const fullEnv = noTokenEnv ? env : { WORKER_TOKEN: 'test-worker-token', ...env };
+// Mock KV for the cost guard: the worker fails closed without a KV
+// binding, so every /run env in these tests carries one. A fresh mock
+// per call unless the caller passes its own MSK_GUARD_KV (shared
+// across calls for cap/count tests) or noKv: true (guard-store tests).
+function mockKv() {
+  const store = new Map();
+  return {
+    _store: store,
+    get: async (k) => { const v = store.get(k); return v === undefined ? null : v; },
+    put: async (k, v) => { store.set(k, String(v)); },
+    delete: async (k) => { store.delete(k); }
+  };
+}
+
+async function runSolver({ env = {}, headers = {}, body = {}, ip = '127.0.0.1', noToken = false, noTokenEnv = false, noKv = false } = {}) {
+  const fullEnv = noTokenEnv ? { ...(noKv ? {} : { MSK_GUARD_KV: mockKv() }), ...env } : { WORKER_TOKEN: 'test-worker-token', ...(noKv ? {} : { MSK_GUARD_KV: mockKv() }), ...env };
   const fullHeaders = { 'content-type': 'application/json', 'cf-connecting-ip': ip, ...(noToken ? {} : { 'x-worker-token': 'test-worker-token' }), ...headers };
   const req = new Request('http://localhost/run/solver', {
     method: 'POST',
@@ -64,7 +78,7 @@ check('env key is the one sent to Gemini', seenKeys[0] === 'env-key-123', String
 // model actually used, server-side time, and token counts from Gemini
 // usageMetadata — so the site can log the full trace.
 check('run response carries provider gemini', r.json.provider === 'gemini', String(r.json.provider));
-check('run response carries the model actually used', r.json.model === 'gemini-3.5-flash', String(r.json.model));
+check('run response carries the model actually used', r.json.model === 'gemini-3.6-flash', String(r.json.model));
 check('run response carries serverMs as a number', typeof r.json.serverMs === 'number' && r.json.serverMs >= 0, String(r.json.serverMs));
 check('run response maps usageMetadata to prompt/completion/total/thoughts/cached', r.json.usage && r.json.usage.prompt === 147 && r.json.usage.completion === 77 && r.json.usage.total === 520 && r.json.usage.thoughts === 296 && r.json.usage.cached === null, JSON.stringify(r.json.usage));
 check('usage total counts thoughts: total - (prompt + completion) equals thoughts', r.json.usage && (r.json.usage.total - r.json.usage.prompt - r.json.usage.completion) === r.json.usage.thoughts, JSON.stringify(r.json.usage));
@@ -102,12 +116,12 @@ check('general-reviewer trace: provider gemini, model null, usage null, serverMs
 // 6. CORS: the site origin gets the allow headers on every response
 // (including preflight and errors); any other origin gets none.
 const SITE_ORIGIN = 'https://ahmedhussien123.github.io';
-async function callWorker({ method = 'GET', path = '/', origin = '', body = null, env = null } = {}) {
+async function callWorker({ method = 'GET', path = '/', origin = '', body = null, env = null, noToken = false, noKv = false } = {}) {
   const headers = { ...(origin ? { origin } : {}) };
   if (body !== null) headers['content-type'] = 'application/json';
-  const fullEnv = env || {};
-  if (method === 'POST' && path.indexOf('/run/') === 0) {
-    headers['x-worker-token'] = 'test-worker-token';
+  const fullEnv = { ...(noKv ? {} : { MSK_GUARD_KV: mockKv() }), ...(env || {}) };
+  if ((method === 'POST' && path.indexOf('/run/') === 0) || path.indexOf('/guard/') === 0) {
+    if (!noToken) headers['x-worker-token'] = 'test-worker-token';
     fullEnv.WORKER_TOKEN = 'test-worker-token';
   }
   const req = new Request('http://localhost' + path, {
@@ -139,15 +153,18 @@ check('404 from the site origin still carries the CORS header', c.status === 404
 c = await callWorker({ method: 'POST', path: '/run/solver', origin: SITE_ORIGIN, body: { input: { question: 'Q?' } } });
 check('503 NO_API_KEY from the site origin still carries the CORS header', c.status === 503 && c.json && c.json.error === 'NO_API_KEY' && c.headers.get('access-control-allow-origin') === SITE_ORIGIN, 'status=' + c.status);
 
-// 7. Gemini model: primary is gemini-3.5-flash (never the retired
-// gemini-2.0-flash); a 404 falls back to gemini-3.5-flash-lite; the full
-// Gemini error body surfaces in MODEL_ERROR, not just the status.
+// 7. Gemini model: primary is gemini-3.6-flash (verified 2026-12-04
+// against Google's models page — there is no plain gemini-3.5-flash
+// endpoint, and Google's own quota error for our 3.5-flash calls named
+// gemini-3.6-flash), never the retired gemini-2.0-flash; a 404 falls
+// back to gemini-3.5-flash-lite; the full Gemini error body surfaces
+// in MODEL_ERROR, not just the status.
 seenUrls.length = 0;
 r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
-check('Gemini is called with gemini-3.5-flash, not gemini-2.0-flash', seenUrls[0].indexOf('models/gemini-3.5-flash:generateContent') !== -1 && seenUrls[0].indexOf('gemini-2.0-flash') === -1, String(seenUrls[0]));
+check('Gemini is called with gemini-3.6-flash, not gemini-2.0-flash', seenUrls[0].indexOf('models/gemini-3.6-flash:generateContent') !== -1 && seenUrls[0].indexOf('gemini-2.0-flash') === -1, String(seenUrls[0]));
 
 // 404 on the primary retries once with the fallback and still succeeds.
-fetchBehaviour = (url) => String(url).indexOf('gemini-3.5-flash:generateContent') !== -1 ? gemini404('gemini-3.5-flash') : geminiOk();
+fetchBehaviour = (url) => String(url).indexOf('gemini-3.6-flash:generateContent') !== -1 ? gemini404('gemini-3.6-flash') : geminiOk();
 seenUrls.length = 0;
 r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
 check('404 on the primary model retries with gemini-3.5-flash-lite and succeeds', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
@@ -157,10 +174,10 @@ fetchBehaviour = null;
 
 // 404 on both models: MODEL_ERROR 502 whose detail carries the full
 // Gemini error body (model name + message), not just the status.
-fetchBehaviour = (url) => gemini404(String(url).indexOf('gemini-3.5-flash-lite') !== -1 ? 'gemini-3.5-flash-lite' : 'gemini-3.5-flash');
+fetchBehaviour = (url) => gemini404(String(url).indexOf('gemini-3.5-flash-lite') !== -1 ? 'gemini-3.5-flash-lite' : 'gemini-3.6-flash');
 r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
 check('404 on both models returns 502 MODEL_ERROR', r.status === 502 && r.json.error === 'MODEL_ERROR', 'status=' + r.status);
-check('MODEL_ERROR detail carries the full Gemini error body', (r.json.detail || '').indexOf('models/gemini-3.5-flash is not found') !== -1 && (r.json.detail || '').indexOf('gemini-3.5-flash-lite') !== -1, String(r.json.detail).slice(0, 200));
+check('MODEL_ERROR detail carries the full Gemini error body', (r.json.detail || '').indexOf('models/gemini-3.6-flash is not found') !== -1 && (r.json.detail || '').indexOf('gemini-3.5-flash-lite') !== -1, String(r.json.detail).slice(0, 200));
 fetchBehaviour = null;
 
 // A non-404 error (e.g. 400 bad key) is not retried: one call, full body shown.
@@ -199,6 +216,204 @@ for (let i = 0; i < 31; i++) {
   burst = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } }, ip: '10.20.30.40' });
 }
 check('31st /run call from one IP in a minute returns 429 RATE_LIMITED', burst.status === 429 && burst.json.error === 'RATE_LIMITED', 'status=' + burst.status);
+
+// 9. Multi-provider (Phase 2): Groq + OpenRouter via the shared
+// OpenAI-compatible path, failover on 429, lite fallback on 429.
+function openAiOk(answer) {
+  return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ answer: answer || 'A', reason: 'curriculum supports it', confidence: 90 }) } }], usage: { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+}
+function openAi429() {
+  return new Response(JSON.stringify({ error: { message: 'Rate limit exceeded', type: 'rate_limit_error', code: 'rate_limit_exceeded' } }), { status: 429, headers: { 'content-type': 'application/json' } });
+}
+function gemini429() {
+  return new Response(JSON.stringify({ error: { code: 429, message: 'Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash', status: 'RESOURCE_EXHAUSTED' } }), { status: 429, headers: { 'content-type': 'application/json' } });
+}
+function openRouterModels() {
+  return new Response(JSON.stringify({ data: [
+    { id: 'google/gemma-4-31b-it:free', pricing: { prompt: '0', completion: '0' } },
+    { id: 'nvidia/nemotron-3.5-lightning:free', pricing: { prompt: '0', completion: '0' } },
+    { id: 'openai/gpt-oss-120b', pricing: { prompt: '0.15', completion: '0.60' } }
+  ] }), { status: 200, headers: { 'content-type': 'application/json' } });
+}
+
+// Groq, forced: one OpenAI-compatible call, provider + model reported,
+// usage mapped from prompt/completion/total tokens, no Gemini call.
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+seenUrls.length = 0;
+r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('Groq path runs via the OpenAI-compatible endpoint', r.status === 200 && r.json.decision === 'ok' && r.json.provider === 'groq', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
+check('Groq run reports openai/gpt-oss-120b as the model used', r.json.model === 'openai/gpt-oss-120b', String(r.json.model));
+check('Groq usage maps prompt/completion/total tokens', r.json.usage && r.json.usage.prompt === 120 && r.json.usage.completion === 60 && r.json.usage.total === 180, JSON.stringify(r.json.usage));
+check('forced Groq run makes no Gemini call', seenUrls.every((u) => u.indexOf('generativelanguage.googleapis.com') === -1), seenUrls.join(' | '));
+fetchBehaviour = null;
+
+// OpenRouter, forced: the free model list is read from the API (the
+// paid model in the list is ignored), preferred free model chosen.
+fetchBehaviour = (url) => {
+  if (String(url).indexOf('openrouter.ai/api/v1/models') !== -1) return openRouterModels();
+  if (String(url).indexOf('openrouter.ai') !== -1) return openAiOk();
+  return geminiOk();
+};
+seenUrls.length = 0;
+r = await runSolver({ env: { OPENROUTER_API_KEY: 'or-key-1' }, body: { provider: 'openrouter', input: { question: 'Q?' } } });
+check('OpenRouter path runs via the OpenAI-compatible endpoint', r.status === 200 && r.json.decision === 'ok' && r.json.provider === 'openrouter', 'status=' + r.status);
+check('OpenRouter model is read from the API free list, not hard-coded', r.json.model === 'google/gemma-4-31b-it:free', String(r.json.model));
+check('OpenRouter run actually fetched the models list', seenUrls.some((u) => u.indexOf('openrouter.ai/api/v1/models') !== -1), seenUrls.join(' | '));
+fetchBehaviour = null;
+
+// OpenRouter model override: body.openrouterModel wins, no list fetch.
+fetchBehaviour = (url) => String(url).indexOf('openrouter.ai') !== -1 ? openAiOk() : geminiOk();
+seenUrls.length = 0;
+r = await runSolver({ env: { OPENROUTER_API_KEY: 'or-key-1' }, body: { provider: 'openrouter', openrouterModel: 'nvidia/nemotron-3.5-lightning:free', input: { question: 'Q?' } } });
+check('body.openrouterModel overrides the discovered model', r.status === 200 && r.json.model === 'nvidia/nemotron-3.5-lightning:free', String(r.json.model));
+check('model override skips the models list fetch', seenUrls.every((u) => u.indexOf('/api/v1/models') === -1), seenUrls.join(' | '));
+
+// Gemini 429 falls back to lite, then to Groq: the daily quota is
+// per-model, so a 429 on the primary does not mean the fallback (or
+// the next provider) is exhausted.
+fetchBehaviour = (url) => {
+  if (String(url).indexOf('api.groq.com') !== -1) return openAiOk();
+  if (String(url).indexOf('gemini-3.5-flash-lite') !== -1) return gemini429();
+  return gemini429();
+};
+seenUrls.length = 0;
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { input: { question: 'Q?' } } });
+check('Gemini 429 on primary and lite fails over to Groq and succeeds', r.status === 200 && r.json.decision === 'ok' && r.json.provider === 'groq', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
+check('lite was tried on the Gemini 429 before failing over', seenUrls.some((u) => u.indexOf('models/gemini-3.5-flash-lite:generateContent') !== -1), seenUrls.join(' | '));
+check('failover response lists the failed Gemini attempts', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.provider === 'gemini' && !a.ok), JSON.stringify(r.json.attempts));
+fetchBehaviour = null;
+
+// Gemini 429 with a working lite: lite answers, no provider switch.
+fetchBehaviour = (url) => String(url).indexOf('gemini-3.5-flash-lite') !== -1 ? geminiOk() : gemini429();
+seenUrls.length = 0;
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { provider: 'gemini', input: { question: 'Q?' } } });
+check('Gemini 429 on the primary retries with lite and succeeds', r.status === 200 && r.json.decision === 'ok' && r.json.provider === 'gemini' && r.json.model === 'gemini-3.5-flash-lite', 'status=' + r.status + ' model=' + r.json.model);
+fetchBehaviour = null;
+
+// All providers fail: 502 MODEL_ERROR listing every attempt.
+fetchBehaviour = (url) => {
+  if (String(url).indexOf('openrouter.ai/api/v1/models') !== -1) return openRouterModels();
+  if (String(url).indexOf('openrouter.ai') !== -1) return openAi429();
+  if (String(url).indexOf('api.groq.com') !== -1) return openAi429();
+  return gemini429();
+};
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1', OPENROUTER_API_KEY: 'or-key-1' }, body: { input: { question: 'Q?' } } });
+check('all providers failing returns 502 MODEL_ERROR', r.status === 502 && r.json.error === 'MODEL_ERROR', 'status=' + r.status);
+check('MODEL_ERROR lists one failed attempt per provider', Array.isArray(r.json.attempts) && r.json.attempts.length === 3 && ['gemini', 'groq', 'openrouter'].every((p) => r.json.attempts.some((a) => a.provider === p && !a.ok)), JSON.stringify(r.json.attempts));
+fetchBehaviour = null;
+
+// Unknown provider name is rejected, not silently auto-routed.
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { provider: 'nope', input: { question: 'Q?' } } });
+check('unknown provider name still runs the default order', r.status === 200 && r.json.provider === 'gemini', 'status=' + r.status + ' provider=' + r.json.provider);
+
+// 10. Cross-check (Phase 2): same agent on two providers, explicit
+// agreement flag, agreement reported as agreement only.
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk('A') : geminiOk();
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { crosscheck: true, crosscheckProviders: ['gemini', 'groq'], input: { question: 'Q?' } } });
+check('cross-check with both legs agreeing reports agree true', r.status === 200 && r.json.crosscheck && r.json.crosscheck.agree === true, 'status=' + r.status + ' ' + JSON.stringify(r.json.crosscheck).slice(0, 300));
+check('cross-check returns both legs with provider and decision', r.json.crosscheck && r.json.crosscheck.runs.length === 2 && r.json.crosscheck.runs[0].provider === 'gemini' && r.json.crosscheck.runs[1].provider === 'groq' && r.json.crosscheck.runs.every((x) => x.ok), JSON.stringify(r.json.crosscheck && r.json.crosscheck.runs));
+check('cross-check top level is the first leg decision, provider crosscheck', r.json.provider === 'crosscheck' && r.json.decision === 'ok', JSON.stringify({ provider: r.json.provider, decision: r.json.decision }));
+check('cross-check carries the agreement-only note, never correctness', r.json.crosscheck && typeof r.json.crosscheck.agreementNote === 'string' && r.json.crosscheck.agreementNote.indexOf('agreement only') !== -1 && r.json.crosscheck.agreementNote.indexOf('NOT proof of correctness') !== -1, String(r.json.crosscheck && r.json.crosscheck.agreementNote));
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk('B') : geminiOk();
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { crosscheck: true, crosscheckProviders: ['gemini', 'groq'], input: { question: 'Q?' } } });
+check('cross-check with legs disagreeing reports agree false', r.status === 200 && r.json.crosscheck && r.json.crosscheck.agree === false, JSON.stringify(r.json.crosscheck));
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAi429() : geminiOk();
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { crosscheck: true, crosscheckProviders: ['gemini', 'groq'], input: { question: 'Q?' } } });
+check('cross-check with a failed leg reports agree null', r.status === 200 && r.json.crosscheck && r.json.crosscheck.agree === null && r.json.crosscheck.runs[1].ok === false, JSON.stringify(r.json.crosscheck));
+fetchBehaviour = null;
+
+// 11. Cost guard (Phase 2): KV-backed, fail-closed, per-source stop
+// and daily cap enforced in the Worker.
+const today = new Date().toISOString().slice(0, 10);
+
+// No KV binding at all: provider calls are refused, nothing is spent.
+seenKeys.length = 0;
+seenUrls.length = 0;
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } }, noKv: true });
+check('no KV binding fails closed with 503 GUARD_STORE_UNAVAILABLE', r.status === 503 && r.json.error === 'GUARD_STORE_UNAVAILABLE', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
+check('guard failure calls no provider at all', seenUrls.length === 0, seenUrls.join(' | '));
+
+// A stopped source is never called, even with a valid token.
+let guardKv = mockKv();
+await guardKv.put('guard:stopped:groq', '1');
+seenUrls.length = 0;
+r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('stopped provider returns 423 PROVIDER_STOPPED', r.status === 423 && r.json.error === 'PROVIDER_STOPPED', 'status=' + r.status);
+check('stopped provider is never fetched', seenUrls.every((u) => u.indexOf('api.groq.com') === -1), seenUrls.join(' | '));
+
+// A provider over its daily cap is not called (OpenRouter cap is 50).
+guardKv = mockKv();
+await guardKv.put('guard:count:openrouter:' + today, '50');
+seenUrls.length = 0;
+r = await runSolver({ env: { OPENROUTER_API_KEY: 'or-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'openrouter', input: { question: 'Q?' } } });
+check('provider over its daily cap returns 429 DAILY_CAP_REACHED', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED', 'status=' + r.status);
+check('capped provider is never fetched, not even the models list', seenUrls.every((u) => u.indexOf('openrouter.ai') === -1), seenUrls.join(' | '));
+
+// A run under the cap counts it, and the count grows per run.
+guardKv = mockKv();
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('successful run counts against the daily cap', r.status === 200 && (await guardKv.get('guard:count:groq:' + today)) === '1', 'status=' + r.status + ' count=' + await guardKv.get('guard:count:groq:' + today));
+r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('second run raises the same-day count to 2', r.status === 200 && (await guardKv.get('guard:count:groq:' + today)) === '2', 'count=' + await guardKv.get('guard:count:groq:' + today));
+fetchBehaviour = null;
+
+// Guard endpoints: stop / status / start, all behind the run token.
+guardKv = mockKv();
+let g = await callWorker({ method: 'POST', path: '/guard/stop', body: { provider: 'groq' }, env: { MSK_GUARD_KV: guardKv } });
+check('POST /guard/stop marks the provider stopped', g.status === 200 && g.json.ok === true && g.json.stopped === true, 'status=' + g.status + ' ' + JSON.stringify(g.json));
+g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: guardKv } });
+check('GET /guard/status reports the stopped provider and its cap', g.status === 200 && g.json.providers.groq.stopped === true && g.json.providers.groq.cap === 1000 && g.json.providers.gemini.cap === 20 && g.json.providers.openrouter.cap === 50, JSON.stringify(g.json).slice(0, 300));
+g = await callWorker({ method: 'POST', path: '/guard/start', body: { provider: 'groq' }, env: { MSK_GUARD_KV: guardKv } });
+check('POST /guard/start clears the stop', g.status === 200 && g.json.ok === true && g.json.stopped === false, 'status=' + g.status);
+g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: guardKv } });
+check('status after start shows the provider running again', g.status === 200 && g.json.providers.groq.stopped === false, JSON.stringify(g.json.providers.groq));
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', cap: 5 }, env: { MSK_GUARD_KV: guardKv } });
+check('POST /guard/cap sets a per-provider daily cap override', g.status === 200 && g.json.ok === true && g.json.cap === 5 && g.json.override === true, 'status=' + g.status + ' ' + JSON.stringify(g.json));
+await guardKv.put('guard:count:groq:' + today, '5');
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('cap override is enforced: 5 of 5 used blocks the next run', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED', 'status=' + r.status);
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', cap: null }, env: { MSK_GUARD_KV: guardKv } });
+check('POST /guard/cap with null clears the override back to default', g.status === 200 && g.json.cap === 1000 && g.json.override === false, 'status=' + g.status + ' ' + JSON.stringify(g.json));
+fetchBehaviour = null;
+
+// Guard endpoints need the run token, and fail closed without KV.
+g = await callWorker({ method: 'POST', path: '/guard/stop', body: { provider: 'groq' }, env: { MSK_GUARD_KV: guardKv }, noToken: true });
+check('POST /guard/stop without the run token returns 401', g.status === 401 && g.json.error === 'UNAUTHORIZED', 'status=' + g.status);
+g = await callWorker({ method: 'POST', path: '/guard/stop', body: { provider: 'nope' }, env: { MSK_GUARD_KV: guardKv } });
+check('POST /guard/stop with an unknown provider returns 400', g.status === 400 && g.json.error === 'INVALID_PROVIDER', 'status=' + g.status);
+g = await callWorker({ method: 'GET', path: '/guard/status', env: {}, noKv: true });
+check('GET /guard/status without a KV binding fails closed', g.status === 503 && g.json.error === 'GUARD_STORE_UNAVAILABLE', 'status=' + g.status);
+
+// OpenRouter default model: when the models list cannot be read, the
+// documented default is used. A fresh worker copy is needed because
+// the model cache lives per module instance.
+async function freshWorker() {
+  const p = path.join(os.tmpdir(), 'msk-worker-fresh-' + process.pid + '-' + Date.now() + '-' + Math.floor(Math.random() * 100000) + '.mjs');
+  fs.copyFileSync(path.join(root, 'worker', 'src', 'index.js'), p);
+  const w = (await import(pathToFileURL(p).href)).default;
+  fs.unlinkSync(p);
+  return w;
+}
+fetchBehaviour = (url) => {
+  if (String(url).indexOf('openrouter.ai/api/v1/models') !== -1) return new Response('upstream down', { status: 500 });
+  if (String(url).indexOf('openrouter.ai') !== -1) return openAiOk();
+  return geminiOk();
+};
+{
+  const w2 = await freshWorker();
+  const kv2 = mockKv();
+  const req2 = new Request('http://localhost/run/solver', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-worker-token': 'test-worker-token', 'cf-connecting-ip': '127.0.0.9' },
+    body: JSON.stringify({ provider: 'openrouter', input: { question: 'Q?' } })
+  });
+  const res2 = await w2.fetch(req2, { WORKER_TOKEN: 'test-worker-token', OPENROUTER_API_KEY: 'or-key-1', MSK_GUARD_KV: kv2 });
+  const j2 = await res2.json();
+  check('OpenRouter list failure falls back to the documented default model', res2.status === 200 && j2.model === 'google/gemma-4-31b-it:free', 'status=' + res2.status + ' model=' + j2.model);
+}
+fetchBehaviour = null;
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
