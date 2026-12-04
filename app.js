@@ -251,6 +251,148 @@
   var TEAM = ['عبد الرحمن', 'أحمد', 'ملك', 'سلمى'];
   var PICKER_TEAM = ['عبد الرحمن', 'أحمد'];
   var ADMIN_NAME = TEAM[0];
+
+  /* ---------- team roles + invite-by-link (brainstorm phase 4) ----------
+   * Roles (decided in the brainstorm): Admin (Abdullrhman — everything,
+   * manages team/roles/PIN resets, enables/disables agents), Approver
+   * (Dr Omar — final approval, decides disputed/مرور cases), Reviewer
+   * (team — review, edit, comment, propose approve/delete with a reason),
+   * Uploader (upload PDFs, add questions via the form, no approve),
+   * Viewer (view the bank + progress only). A role is enforced in the
+   * UI (buttons disabled) AND in the action (guard + toast), so a
+   * keyboard shortcut cannot bypass it. Roles live in reviewersLocal
+   * (per name) and sync via the Firebase /roles sibling node; the
+   * admin's role table in the profile is the place to change them.
+   * Invite-by-link: the admin creates a one-time 6-char code with a
+   * role; the link is site-url/#invite=CODE. Whoever opens it fills
+   * name + PIN in the profile invite form and joins with that role —
+   * no Firebase Console needed. */
+  var ROLES = {
+    admin: { label: 'أدمن', can: ['approve', 'edit', 'delete', 'upload', 'invite', 'agents', 'roles'] },
+    approver: { label: 'معتمِد', can: ['approve', 'edit', 'comment'] },
+    reviewer: { label: 'مراجع', can: ['approve', 'edit', 'delete', 'comment', 'upload'] },
+    uploader: { label: 'رافع', can: ['upload', 'comment'] },
+    viewer: { label: 'مشاهِد', can: ['comment'] }
+  };
+  var ROLE_DEFAULTS = { 'عبد الرحمن': 'admin', 'د. عمر': 'approver', 'أحمد': 'reviewer', 'ملك': 'reviewer', 'سلمى': 'reviewer' };
+  var TEAM_ALL = ['عبد الرحمن', 'أحمد', 'ملك', 'سلمى', 'د. عمر'];
+  function roleOf(name) {
+    var r = reviewersLocal[name];
+    if (r && r.role && ROLES[r.role]) return r.role;
+    return ROLE_DEFAULTS[name] || 'reviewer';
+  }
+  function currentRole() { return reviewer ? roleOf(reviewer) : 'reviewer'; }
+  function canDo(action) { return ROLES[currentRole()].can.indexOf(action) !== -1; }
+  function pushRoleRemote(name, role) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushRole === 'function') { try { s.pushRole(name, role); } catch (e) {} }
+  }
+  function mergeRoles(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.name || !ROLES[e.role]) return;
+      reviewersLocal[e.name] = reviewersLocal[e.name] || {};
+      if (reviewersLocal[e.name].role !== e.role) { reviewersLocal[e.name].role = e.role; changed = true; }
+    });
+    if (changed) { saveReviewersLocal(); renderProfile(); }
+  }
+  function setRole(name, role) {
+    if (!ROLES[role]) return;
+    reviewersLocal[name] = reviewersLocal[name] || {};
+    reviewersLocal[name].role = role;
+    saveReviewersLocal();
+    pushRoleRemote(name, role);
+    logActivity('غيّر دور', name + ' → ' + ROLES[role].label);
+    renderProfile();
+  }
+  var INVITES_KEY = 'msk-review-invites-v1';
+  var invites = {};
+  var pendingInviteCode = '';
+  function loadInvites() {
+    try { var raw = localStorage.getItem(INVITES_KEY); var o = raw ? JSON.parse(raw) : {}; invites = (o && typeof o === 'object') ? o : {}; }
+    catch (e) { invites = {}; }
+  }
+  function saveInvites() {
+    try { localStorage.setItem(INVITES_KEY, JSON.stringify(invites)); } catch (e) { /* storage full/blocked */ }
+  }
+  function pushInviteRemote(entry) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushInvite === 'function') { try { s.pushInvite(entry); } catch (e) {} }
+  }
+  function mergeInvites(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.code || !ROLES[e.role]) return;
+      if (!invites[e.code]) { invites[e.code] = { role: e.role, by: e.by || '', at: e.at || 0, usedBy: e.usedBy || '' }; changed = true; }
+      else if (e.usedBy && !invites[e.code].usedBy) { invites[e.code].usedBy = e.usedBy; changed = true; }
+    });
+    if (changed) saveInvites();
+  }
+  function createInvite(role) {
+    if (!ROLES[role]) role = 'reviewer';
+    var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789', code = '';
+    do { code = ''; for (var i = 0; i < 6; i++) code += chars.charAt(Math.floor(Math.random() * chars.length)); } while (invites[code]);
+    invites[code] = { role: role, by: reviewer || 'الأدمن', at: Date.now(), usedBy: '' };
+    saveInvites();
+    pushInviteRemote({ code: code, role: role, by: invites[code].by, at: invites[code].at, usedBy: '' });
+    logActivity('أنشأ دعوة انضمام', 'دور: ' + ROLES[role].label + ' — كود ' + code);
+    return code;
+  }
+  function inviteLink(code) { return 'https://ahmedhussien123.github.io/msk-review/#invite=' + code; }
+  function joinWithInvite(code, name, pin) {
+    var inv = invites[(code || '').toUpperCase()];
+    if (!inv) return Promise.resolve({ ok: false, error: 'الكود ده مش موجود — تأكد من الرابط.' });
+    if (inv.usedBy) return Promise.resolve({ ok: false, error: 'الكود ده اتستخدم قبل كده — اطلب دعوة جديدة من الأدمن.' });
+    if (!name || !pin || pin.length !== 4) return Promise.resolve({ ok: false, error: 'اكتب اسم و PIN من 4 أرقام.' });
+    return hashPin(pin).then(function (hash) {
+      return getReviewerHash(name).then(function (stored) {
+        if (stored && stored !== hash) return { ok: false, error: 'الاسم ده ليه PIN تاني.' };
+        if (!stored) setReviewerHash(name, hash);
+        reviewersLocal[name] = reviewersLocal[name] || {};
+        reviewersLocal[name].pinHash = hash;
+        reviewersLocal[name].role = inv.role;
+        saveReviewersLocal();
+        inv.usedBy = name;
+        saveInvites();
+        pushInviteRemote({ code: (code || '').toUpperCase(), role: inv.role, by: inv.by, at: inv.at, usedBy: name });
+        reviewer = name;
+        try { localStorage.setItem(REVIEWER_KEY, name); } catch (e) {}
+        writeSession(name, hash);
+        renderMe(); renderProfile();
+        logActivity('انضم بدعوة', name + ' — ' + ROLES[inv.role].label);
+        return { ok: true, role: inv.role };
+      });
+    });
+  }
+  function rolesCardHtml() {
+    var allMembers = TEAM_ALL.slice();
+    Object.keys(reviewersLocal).forEach(function (nm) { if (allMembers.indexOf(nm) === -1) allMembers.push(nm); });
+    var isAdmin = reviewer === ADMIN_NAME;
+    return '<div class="card" style="margin-top:14px"><h3>الفريق والأدوار</h3>' +
+      '<p class="hint">الأدمن يدير كل حاجة، المعتمِد (د. عمر) يعتمد نهائيًا ويحسم المتنازع عليه، المراجع يراجع ويعدّل ويقترح اعتماد/حذف، الرافع يرفع ويضيف بس من غير اعتماد، المشاهِد يشوف البنك والتقدّم بس.</p>' +
+      allMembers.map(function (m) {
+        var r = roleOf(m);
+        var sel = isAdmin
+          ? '<select data-role-for="' + esc(m) + '" aria-label="دور ' + esc(m) + '">' + Object.keys(ROLES).map(function (k) { return '<option value="' + k + '"' + (k === r ? ' selected' : '') + '>' + ROLES[k].label + '</option>'; }).join('') + '</select>'
+          : '<span class="chip plain">' + ROLES[r].label + '</span>';
+        return '<div class="log-row"><span class="log-av" style="background:' + avColor(m) + '">' + esc(m.trim().charAt(0)) + '</span><span class="lg-main"><b>' + esc(m) + '</b></span>' + sel + '</div>';
+      }).join('') + '</div>';
+  }
+  function inviteCardHtml() {
+    var isAdmin = reviewer === ADMIN_NAME;
+    return '<div class="card" style="margin-top:14px"><h3>دعوة عضو جديد</h3>' +
+      (isAdmin
+        ? '<p class="hint">اختار الدور واعمل رابط دعوة — اللي يفتح الرابط يكتب اسمه والـ PIN بتاعه وينضم بالدور ده، من غير ما حد يدخل Firebase Console. الكود بيشتغل مرة واحدة بس.</p>' +
+          '<div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center"><select id="inviteRole" aria-label="دور الدعوة">' + Object.keys(ROLES).map(function (k) { return '<option value="' + k + '">' + ROLES[k].label + '</option>'; }).join('') + '</select>' +
+          '<button class="btn primary small" id="inviteCreateBtn" type="button">إنشاء رابط دعوة</button></div>' +
+          '<p id="inviteOut" class="muted" style="word-break:break-all"></p>'
+        : '<p class="hint">عندك رابط دعوة؟ حط الكود واسمك والـ PIN وانضم.</p>') +
+      '<div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px"><input id="inviteCodeInput" placeholder="كود الدعوة" value="' + esc(pendingInviteCode || '') + '" style="width:130px" dir="ltr"><input id="inviteNameInput" placeholder="اسمك"><input id="invitePinInput" type="password" inputmode="numeric" maxlength="4" placeholder="PIN (4 أرقام)" style="width:130px" dir="ltr"><button class="btn small" id="inviteJoinBtn" type="button">انضم بالدعوة</button></div>' +
+      '<p id="inviteStatus" class="muted"></p></div>';
+  }
+
   var REVIEWER_KEY = 'msk-review-reviewer-v1';
   var REVIEWERS_KEY = 'msk-review-reviewers-v1';
   var ACTIVITY_KEY = 'msk-review-activity-v1';
@@ -847,6 +989,8 @@
       '<div class="rev-summary" style="margin-top:14px">' + ACT_TYPES.map(function (t) { return '<span class="chip ' + t.chip + '">' + t.label + ': ' + counts[t.key] + '</span>'; }).join('') + '</div>' +
       '</div>' +
       adminHtml +
+      rolesCardHtml() +
+      inviteCardHtml() +
       '<div class="grid2" style="margin-top:14px"><div>' +
         '<div class="card"><h3>الأسئلة اللي لمستها</h3><p class="hint">متجمعة حسب نوع اللمسة — دوس على أي سؤال يفتحه في شاشة المراجعة.</p>' +
         (groupsHtml || '<div class="empty">لسه ملمستش أي سؤال — اعتمد أو عدّل أو علّم سؤال وهيظهر هنا</div>') + '</div>' +
@@ -858,6 +1002,23 @@
       '</div></div>';
     $('profChange').addEventListener('click', openNameGate);
     $('profLogout').addEventListener('click', logout);
+    document.querySelectorAll('[data-role-for]').forEach(function (sel) {
+      sel.addEventListener('change', function () { setRole(sel.getAttribute('data-role-for'), sel.value); });
+    });
+    var icb = $('inviteCreateBtn');
+    if (icb) icb.addEventListener('click', function () {
+      var code = createInvite($('inviteRole').value);
+      $('inviteOut').textContent = 'رابط الدعوة (يشتغل مرة واحدة): ' + inviteLink(code);
+    });
+    var ijb = $('inviteJoinBtn');
+    if (ijb) ijb.addEventListener('click', function () {
+      var st = $('inviteStatus');
+      var nm = $('inviteNameInput').value.trim();
+      joinWithInvite($('inviteCodeInput').value.trim(), nm, $('invitePinInput').value.trim()).then(function (res) {
+        if (res.ok) st.textContent = 'أهلاً يا ' + nm + ' — انضممت بدور ' + ROLES[res.role].label + '.';
+        else st.textContent = res.error;
+      });
+    });
     /* Wire the admin section (only in the DOM when the viewer is the admin). */
     var adminGo = $('adminResetGo');
     if (adminGo) {
@@ -976,6 +1137,8 @@
       try { s.onActivity(function (entries) { mergeActivity(entries); }); } catch (e) {}
       try { s.onPinRequests(function (entries) { mergePinReqs(entries); }); } catch (e) {}
       try { if (typeof s.onComments === 'function') s.onComments(function (entries) { mergeComments(entries); }); } catch (e) {}
+      try { if (typeof s.onRoles === 'function') s.onRoles(function (entries) { mergeRoles(entries); }); } catch (e) {}
+      try { if (typeof s.onInvites === 'function') s.onInvites(function (entries) { mergeInvites(entries); }); } catch (e) {}
       return;
     }
     identityTries++;
@@ -1864,6 +2027,7 @@
   /* Question delete (new in piece 1): confirmation + mandatory reason,
    * the question moves to the trash (restorable) instead of vanishing. */
   function openDeleteCurrent() {
+    if (!canDo('delete')) { toast('دورك الحالي (' + ROLES[currentRole()].label + ') مش بيسمح بالحذف.'); return; }
     var list = filteredQuestions();
     if (!list.length) return;
     delTarget = list[currentIndex];
@@ -1914,6 +2078,7 @@
     var b = $('dupBtn'); if (b) b.textContent = dupOpen ? 'إخفاء مجموعة التكرار' : 'عرض مجموعة التكرار';
   }
   function approveCurrent() {
+    if (!canDo('approve')) { toast('دورك الحالي (' + ROLES[currentRole()].label + ') مش بيسمح بالاعتماد.'); return; }
     var list = filteredQuestions();
     if (!list.length) return;
     var q = list[currentIndex];
@@ -2043,10 +2208,10 @@
     }
     card.innerHTML = body +
       '<div class="qactions">' +
-        '<button type="button" id="approveBtn" class="btn primary approve' + (q && q.approved ? ' approved' : '') + '"' + dis + '>' + (q && q.approved ? '✓ معتمدة — اضغط للإلغاء' : '✓ اعتماد') + '</button>' +
+        '<button type="button" id="approveBtn" class="btn primary approve' + (q && q.approved ? ' approved' : '') + '"' + (dis || (!canDo('approve') ? ' disabled' : '')) + '>' + (q && q.approved ? '✓ معتمدة — اضغط للإلغاء' : '✓ اعتماد') + '</button>' +
         '<button type="button" id="answerBtn" class="btn"' + dis + '>' + (showAnswer ? 'إخفاء الإجابة' : 'إظهار الإجابة') + ' <kbd>S</kbd></button>' +
-        '<button type="button" id="editBtn" class="btn"' + dis + '>تعديل <kbd>E</kbd></button>' +
-        '<button type="button" id="delBtn" class="btn danger"' + dis + '>حذف <kbd>Del</kbd></button>' +
+        '<button type="button" id="editBtn" class="btn"' + (dis || (!canDo('edit') ? ' disabled' : '')) + '>تعديل <kbd>E</kbd></button>' +
+        '<button type="button" id="delBtn" class="btn danger"' + (dis || (!canDo('delete') ? ' disabled' : '')) + '>حذف <kbd>Del</kbd></button>' +
         '<button type="button" id="detailsBtn" class="btn"' + dis + '>' + (detailsOpen ? 'إخفاء التفاصيل' : 'عرض التفاصيل وسبب الإجابة') + '</button>' +
         '<button type="button" id="dupBtn" class="btn"' + ((!q || !isActiveDup(q)) ? ' hidden' : '') + '>' + (dupOpen ? 'إخفاء مجموعة التكرار' : 'عرض مجموعة التكرار') + '</button>' +
         '<span class="spacer"></span>' +
@@ -2739,6 +2904,7 @@
   /* ---------- edit question ---------- */
   var editingQid = null;
   function openEdit() {
+    if (!canDo('edit')) { toast('دورك الحالي (' + ROLES[currentRole()].label + ') مش بيسمح بالتعديل.'); return; }
     var list = filteredQuestions();
     if (!list.length) return;
     var q = list[currentIndex];
@@ -3350,6 +3516,7 @@
     toast('تم استيراد ' + qCount(imported.length) + ' من ' + fileName + ' — كلها غير معتمدة.');
   }
   function importPdfQuestions(parsed) {
+    if (!canDo('upload')) { toast('دورك الحالي (' + ROLES[currentRole()].label + ') مش بيسمح بالاستيراد.'); return; }
     var fileName = (parsed[0] && parsed[0].sourceFile) || 'pdf-import.pdf';
     var imported = appendQuestions(parsed.map(function (raw) {
       return normalizeQuestion(raw, raw.source || '', raw.sourceFile || fileName);
@@ -3411,6 +3578,7 @@
     return errors;
   }
   function addManualQuestion() {
+    if (!canDo('upload')) { $('manualStatus').textContent = 'دورك الحالي (' + ROLES[currentRole()].label + ') مش بيسمح بإضافة أسئلة.'; return false; }
     var f = readManualForm();
     var status = $('manualStatus');
     var errors = validateManualForm(f);
@@ -3577,6 +3745,16 @@
     _testMergeActivity: mergeActivity,
     _testMergeComments: mergeComments,
     _testFindDup: findDup,
+    _testSetReviewer: function (name, role) {
+      reviewer = name;
+      reviewersLocal[name] = reviewersLocal[name] || {};
+      if (role) reviewersLocal[name].role = role;
+      saveReviewersLocal();
+      renderAll();
+    },
+    _testCreateInvite: createInvite,
+    _testJoinInvite: joinWithInvite,
+    _testRoleOf: roleOf,
     _testAddComment: addComment,
     // Test hook: log out and clear the session (reviewer, activity,
     // requests) WITHOUT wiping the stored PIN bindings — a real logout
@@ -3612,6 +3790,9 @@
    * session the login gate opens on every entry. */
   loadActivity();
   loadComments();
+  loadInvites();
+  var hm = (window.location.hash || '').match(/#invite=([A-Z0-9]+)/i);
+  if (hm) pendingInviteCode = hm[1].toUpperCase();
   loadPinReqs();
   loadReviewersLocal();
   renderMe();
