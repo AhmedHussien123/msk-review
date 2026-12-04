@@ -1,0 +1,184 @@
+/**
+ * msk-review agent-company worker (Cloudflare Worker skeleton).
+ *
+ * What it does: coordinates the agent company (see docs/agents.md and
+ * agents/agents.json). A caller (the site, or a human running a batch)
+ * POSTs work to /run/:agent with the model API key of the person who
+ * runs the batch. The worker calls the model, enforces the confidence
+ * rule, and returns the decision. It never stores an API key, never
+ * approves or deletes a question, and never writes to the bank itself —
+ * the caller records the decision in the /audit node and updates the
+ * question's pipeline.stage.
+ *
+ * What is NOT live yet (blocked, needs a human with the accounts):
+ * - `wrangler deploy` on a Cloudflare account (see worker/README.md).
+ * - A Gemini API key, supplied per batch by the person running it
+ *   (header x-gemini-key, or the GEMINI_API_KEY secret). Without a key
+ *   every /run call answers 503 NO_API_KEY — by design, no key is
+ *   invented or stored in this repo.
+ *
+ * Phase 5 ships the first 3 agents (extractor, classifier,
+ * source-reviewer). Solver, Skeptic, General Reviewer and Reporter
+ * handlers land in phase 6 (same shape, same contract).
+ */
+
+// Registry copy: the source of truth is agents/agents.json. Keep the
+// stage/job/threshold fields in sync when the registry changes.
+const AGENTS = [
+  { id: 'extractor', stage: 1, job: 'Reads a PDF and outputs raw questions only — stem + options as written. No solving, no classifying, no editing.', permissions: 'read-only', confidenceThreshold: 70, enabled: true },
+  { id: 'classifier', stage: 2, job: "Checks UL vs LL and which of Dr Omar's 15 UL chapters a question belongs to; corrects the chapter or flags it for a human.", permissions: 'suggest', confidenceThreshold: 70, enabled: true },
+  { id: 'source-reviewer', stage: 3, job: 'Records the source type and chapter, links duplicates to a master question, and flags suspicious cases: old curriculum, garbled wording, missing option.', permissions: 'suggest', confidenceThreshold: 70, enabled: true },
+  { id: 'solver', stage: 4, job: 'Solves unanswered questions, compares against the curriculum, and verifies existing answers. Recommends approval, never approves finally.', permissions: 'recommend-approve', confidenceThreshold: 75, enabled: true },
+  { id: 'skeptic', stage: 5, job: 'Challenge stage after the Solver and before the General Reviewer: tries to break the question — two correct answers? Ambiguous wording? An illogical option?', permissions: 'suggest', confidenceThreshold: 70, enabled: true },
+  { id: 'general-reviewer', stage: 6, job: "Muse / زعتر. Reviews all prior agents' work, sends a question back to the stage that erred, and gives the final recommendation to the team / Dr Omar.", permissions: 'recommend-approve', confidenceThreshold: 80, enabled: true },
+  { id: 'reporter', stage: 7, job: 'Writes the per-batch report: how many came in / were accepted / rejected and why, duplicates, suspicious cases, who did what.', permissions: 'read-only', confidenceThreshold: 0, enabled: true }
+];
+
+const PIPELINE_STAGES = ['extracted', 'classified', 'source-checked', 'solved', 'skeptic-checked', 'review', 'reported', 'done'];
+const CONFIDENCE_DEFAULT = 70;
+
+function json(body, status) {
+  return new Response(JSON.stringify(body), { status: status || 200, headers: { 'content-type': 'application/json' } });
+}
+
+function findAgent(id) {
+  return AGENTS.find(function (a) { return a.id === id; }) || null;
+}
+
+/**
+ * Confidence rule (applies to every agent): a decision whose confidence
+ * is below the agent's threshold does not continue down the pipeline —
+ * it goes to a human immediately, with the reason recorded.
+ */
+function applyConfidenceRule(agent, decision) {
+  var threshold = typeof agent.confidenceThreshold === 'number' ? agent.confidenceThreshold : CONFIDENCE_DEFAULT;
+  var conf = typeof decision.confidence === 'number' ? decision.confidence : 0;
+  if (conf < threshold) {
+    return { agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Confidence ' + conf + '% is below the ' + threshold + '% threshold — routed to a human.', confidence: conf, result: decision.result || null };
+  }
+  return { agent: agent.id, stage: agent.stage, decision: decision.decision || 'ok', reason: decision.reason || '', confidence: conf, result: decision.result || null };
+}
+
+/**
+ * Emergency stop: the site owns the per-agent enabled flags
+ * (Firebase /agentFlags, toggled by the admin). The caller sends the
+ * disabled agent ids in the request body; a stopped agent never runs —
+ * its work is routed to a human instead. The worker itself keeps no
+ * mutable flag store in this skeleton.
+ */
+function agentStopped(agent, body) {
+  if (agent.enabled === false) return true;
+  var disabled = (body && Array.isArray(body.disabledAgents)) ? body.disabledAgents : [];
+  return disabled.indexOf(agent.id) !== -1;
+}
+
+async function callGemini(apiKey, prompt) {
+  var res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(apiKey), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+  });
+  if (!res.ok) throw new Error('Gemini request failed with HTTP ' + res.status);
+  var data = await res.json();
+  var text = (((data.candidates || [])[0] || {}).content || {}).parts || [];
+  return text.map(function (p) { return p.text || ''; }).join('');
+}
+
+function parseModelJson(text) {
+  var m = String(text || '').match(/\{[\s\S]*\}/);
+  if (!m) throw new Error('Model did not return JSON');
+  return JSON.parse(m[0]);
+}
+
+const PROMPTS = {
+  extractor: function (input) {
+    return 'You extract raw exam questions from the text below. Output ONLY a JSON object {"questions":[{"stem":"...","options":{"A":"...","B":"...","C":"...","D":"...","E":""}}],"confidence":0-100}. ' +
+      'Rules: copy the stem and options exactly as written; never solve, never classify, never edit wording, never invent an answer or an option. ' +
+      'If a block has no options, skip it. Text:\n' + (input.text || '');
+  },
+  classifier: function (input) {
+    return 'You check the classification of this anatomy question. Output ONLY a JSON object {"limb":"UL or LL","chapter":"one of: Bones, Pectoral Ms, Back Ms, Scapular Ms, Serratus & Arm Ms, Flexors of FA, Extensors of FA, Hand Ms, Joints, Arteries, Veins, Lymphatics, Nerves & Dermatomes, Specials, Surface anatomy & clinical & N injuries","needsHuman":false,"confidence":0-100,"reason":"..."}. ' +
+      'Set needsHuman true when the chapter is genuinely ambiguous. Question:\n' + (input.question || '');
+  },
+  'source-reviewer': function (input) {
+    return 'You review the source and duplicates of this anatomy question. Output ONLY a JSON object {"sourceType":"final/end/mock/self-effort/library/course/unknown","duplicateOf":"qid or empty","flags":["old-curriculum?","garbled-wording?","missing-option?"],"confidence":0-100,"reason":"..."}. ' +
+      'Flag old-curriculum only when the text or source clearly indicates the old curriculum; never guess. ' +
+      'duplicateOf is the qid of the master question when this question asks the same thing, else empty. Question:\n' + JSON.stringify(input.question || input);
+  }
+};
+
+// Solver / Skeptic / General Reviewer / Reporter handlers land in phase 6.
+const PHASE6_AGENTS = ['solver', 'skeptic', 'general-reviewer', 'reporter'];
+
+async function runAgent(agent, body) {
+  if (agentStopped(agent, body)) {
+    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0 }, 423);
+  }
+  if (PHASE6_AGENTS.indexOf(agent.id) !== -1) {
+    return json({ error: 'NOT_IMPLEMENTED_YET', agent: agent.id, detail: 'This agent handler lands in phase 6. The contract is the same as the phase-5 agents.' }, 501);
+  }
+  var apiKey = (body && body.apiKey) || '';
+  if (!apiKey) {
+    return json({ error: 'NO_API_KEY', agent: agent.id, detail: 'No Gemini API key was supplied. The key comes from the person running the batch (request body apiKey) — it is never stored in the repo or in the worker.' }, 503);
+  }
+  var promptFn = PROMPTS[agent.id];
+  if (!promptFn) return json({ error: 'NO_PROMPT', agent: agent.id }, 500);
+  try {
+    var text = await callGemini(apiKey, promptFn(body.input || {}));
+    var parsed = parseModelJson(text);
+    var decision = {
+      decision: parsed.needsHuman ? 'human' : 'ok',
+      reason: parsed.reason || '',
+      confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
+      result: parsed
+    };
+    return json(applyConfidenceRule(agent, decision));
+  } catch (err) {
+    return json({ error: 'MODEL_ERROR', agent: agent.id, detail: String((err && err.message) || err) }, 502);
+  }
+}
+
+function validateAuditEntry(e) {
+  var problems = [];
+  if (!e || typeof e !== 'object') return ['body must be an object'];
+  if (!e.qid) problems.push('qid is required');
+  if (!e.agent || !findAgent(e.agent)) problems.push('agent must be a known agent id');
+  if (['accept', 'reject', 'return', 'human'].indexOf(e.decision) === -1) problems.push('decision must be accept / reject / return / human');
+  if (!e.reason) problems.push('reason is required — every agent decision is recorded with its reason');
+  if (typeof e.confidence !== 'number' || e.confidence < 0 || e.confidence > 100) problems.push('confidence must be a number 0-100');
+  return problems;
+}
+
+export default {
+  async fetch(request) {
+    var url = new URL(request.url);
+    var path = url.pathname;
+
+    if (request.method === 'GET' && (path === '/' || path === '')) {
+      return json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES });
+    }
+    if (request.method === 'GET' && path === '/agents') {
+      return json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT });
+    }
+    if (request.method === 'POST' && path.indexOf('/run/') === 0) {
+      var agentId = decodeURIComponent(path.slice('/run/'.length));
+      var agent = findAgent(agentId);
+      if (!agent) return json({ error: 'UNKNOWN_AGENT', agent: agentId }, 404);
+      var body = {};
+      try { body = await request.json(); } catch (e) { body = {}; }
+      return runAgent(agent, body);
+    }
+    if (request.method === 'POST' && path === '/audit') {
+      var entry = {};
+      try { entry = await request.json(); } catch (e) { entry = {}; }
+      var problems = validateAuditEntry(entry);
+      if (problems.length) return json({ error: 'INVALID_AUDIT_ENTRY', problems: problems }, 400);
+      // The worker is stateless in this skeleton: the caller persists the
+      // entry to the Firebase /audit node (the shared audit log shown in
+      // the site's Agents view). Returning the normalised entry confirms
+      // the shape; a KV/Durable-Object store is a later step if needed.
+      return json({ ok: true, entry: { qid: entry.qid, agent: entry.agent, decision: entry.decision, reason: entry.reason, confidence: entry.confidence, time: entry.time || new Date().toISOString() } });
+    }
+    return json({ error: 'NOT_FOUND', path: path }, 404);
+  }
+};

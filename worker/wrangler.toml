@@ -1,0 +1,7 @@
+name = "msk-review-agents"
+main = "src/index.js"
+compatibility_date = "2026-12-04"
+
+# Free tier is enough for the team's batch sizes. No secrets in this file:
+# the Gemini key is supplied per batch by the person running it, or set as
+# a Worker secret (wrangler secret put GEMINI_API_KEY) by a human.
