@@ -114,16 +114,60 @@ function agentStopped(agent, body) {
   return disabled.indexOf(agent.id) !== -1;
 }
 
-async function callGemini(apiKey, prompt) {
-  var res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(apiKey), {
+/**
+ * Gemini model (verified 2026-12-04 against Google's own models page,
+ * ai.google.dev/gemini-api/docs/models): the old id gemini-2.0-flash was
+ * shut down by Google on 2026-06-01 — every call to it returns 404
+ * "is not found for API version v1beta". gemini-2.5-flash is deprecated
+ * too; the page routes it to gemini-3.5-flash-lite. The page lists as
+ * Stable: gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite and
+ * gemini-3.1-flash-lite. Primary here is gemini-3.5-flash, chosen by the
+ * team from the same page; note the page itself shows no plain
+ * gemini-3.5-flash endpoint (only gemini-3.5-flash-lite), so if the
+ * primary 404s, the call retries once with gemini-3.5-flash-lite —
+ * Google's own replacement for gemini-2.5-flash — which keeps the run
+ * working, and the full error body in the MODEL_ERROR detail proves
+ * which id failed. The REST path stays v1beta generateContent.
+ */
+const GEMINI_MODEL = 'gemini-3.5-flash';
+const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
+
+async function callGeminiWithModel(apiKey, prompt, model) {
+  var res = await fetch(GEMINI_API_BASE + model + ':generateContent?key=' + encodeURIComponent(apiKey), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
   });
-  if (!res.ok) throw new Error('Gemini request failed with HTTP ' + res.status);
-  var data = await res.json();
+  var bodyText = '';
+  try { bodyText = await res.text(); } catch (e) { bodyText = ''; }
+  if (!res.ok) {
+    // Full error body, not just the status: Gemini's body names the
+    // problem (e.g. "models/gemini-2.0-flash is not found for API
+    // version v1beta"), which is the final proof of a retired model id.
+    throw new Error('Gemini request failed with HTTP ' + res.status + ' for model ' + model + ': ' + bodyText.slice(0, 2000));
+  }
+  var data;
+  try { data = JSON.parse(bodyText); } catch (e) {
+    throw new Error('Gemini returned non-JSON for model ' + model + ': ' + bodyText.slice(0, 500));
+  }
   var text = (((data.candidates || [])[0] || {}).content || {}).parts || [];
   return text.map(function (p) { return p.text || ''; }).join('');
+}
+
+async function callGemini(apiKey, prompt) {
+  try {
+    return await callGeminiWithModel(apiKey, prompt, GEMINI_MODEL);
+  } catch (err) {
+    if (String((err && err.message) || '').indexOf('HTTP 404') === -1) throw err;
+    // Primary model id retired/renamed: retry once with the fallback.
+    // If that fails too, keep both full error bodies in the message.
+    try {
+      return await callGeminiWithModel(apiKey, prompt, GEMINI_FALLBACK_MODEL);
+    } catch (fallbackErr) {
+      throw new Error(String((err && err.message) || err) + ' | fallback ' + GEMINI_FALLBACK_MODEL + ' also failed: ' + String((fallbackErr && fallbackErr.message) || fallbackErr));
+    }
+  }
 }
 
 function parseModelJson(text) {

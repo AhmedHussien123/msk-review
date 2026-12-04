@@ -21,6 +21,21 @@ Endpoints:
 | `POST /run/:agent` | Run one agent on one input. Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. |
 | `POST /audit` | Validates one audit-log entry shape (the caller persists it to Firebase `/audit`). |
 
+## Gemini model
+
+The Worker calls `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`.
+The model is `gemini-3.5-flash` (verified 2026-12-04 against Google's
+models page, ai.google.dev/gemini-api/docs/models). The old id
+`gemini-2.0-flash` was shut down by Google on 2026-06-01 and returns 404
+on every call; `gemini-2.5-flash` is deprecated and routes to
+`gemini-3.5-flash-lite`. If the primary id 404s, the Worker retries once
+with `gemini-3.5-flash-lite`. A `MODEL_ERROR` response carries the full
+Gemini error body in `detail`, so the body — which names the missing
+model — is the proof of a retired id. Note: the live docs page lists no
+plain `gemini-3.5-flash` endpoint (only `gemini-3.5-flash-lite`); the
+fallback is what keeps runs working if the primary id turns out to be
+unavailable, and the error body will say so.
+
 ## CORS
 
 The site calls the Worker from the browser, so the Worker answers
@@ -52,10 +67,11 @@ wired to the Worker before the CORS build is live.
 
 ## What is blocked
 
-- The live Worker is the pre-CORS build. The CORS build in this repo
-  goes live only when a human redeploys it (`wrangler deploy` from this
-  repo, or sync / re-point the Cloudflare connection — see the note at
-  the top). Until then the site must not call the Worker.
+- The live Worker must be redeployed after any change under `worker/`
+  (`wrangler deploy` from this repo, or the Cloudflare API — auto-deploy
+  follows the clone repo, not this repo). The CORS build was deployed
+  2026-12-04; until a new build is deployed the same way, the live
+  Worker keeps running the older code.
 - The Gemini key is a human step: set it as a secret
   (`wrangler secret put GEMINI_API_KEY`) or supply it per batch. No key
   exists in this repo, and nothing here invents one.
