@@ -1,5 +1,5 @@
 /**
- * msk-review agent-company worker (Cloudflare Worker skeleton).
+ * msk-review agent-company worker (Cloudflare Worker).
  *
  * What it does: coordinates the agent company (see docs/agents.md and
  * agents/agents.json). A caller (the site, or a human running a batch)
@@ -10,15 +10,45 @@
  * the caller records the decision in the /audit node and updates the
  * question's pipeline.stage.
  *
+ * Multi-provider (Phase 2): the worker can call three providers —
+ * Gemini (native), Groq and OpenRouter (one shared OpenAI-compatible
+ * path). Routing: `body.provider` forces one provider, `body.providers`
+ * gives an order, otherwise the default order is Gemini → Groq →
+ * OpenRouter, failing over to the next provider on 429 / quota / auth
+ * / 5xx. Every /run response reports the provider and model actually
+ * used (trace fields). Groq and OpenRouter keys come from the Worker
+ * secrets env.GROQ_API_KEY / env.OPENROUTER_API_KEY only — the site
+ * never holds them, and no key is ever logged or returned.
+ *
+ * Cross-check: POST /run/:agent with `crosscheck: true` runs the same
+ * agent on two providers (default Gemini + Groq) and returns both
+ * decisions plus an explicit `agree` flag. AGREEMENT IS AGREEMENT
+ * ONLY — it is never correctness, and the response says so in
+ * `crosscheck.agreementNote`. Ground truth is the human-written
+ * answer sources. Nothing in this file presents agreement as proof
+ * of correctness.
+ *
+ * Cost guard (Phase 2, enforced in the Worker, not the UI): per-source
+ * stop + daily request cap, both stored in Cloudflare KV bound as
+ * env.MSK_GUARD_KV (namespace "msk-review-guard"). A stopped provider
+ * is never called, even with a valid token; a provider over its daily
+ * cap is not called either. The guard FAILS CLOSED: if the KV binding
+ * is missing, every provider call is refused with 503
+ * GUARD_STORE_UNAVAILABLE — the worker never falls back to an
+ * in-memory guard, because an isolate-local guard is bypassable and
+ * resets. The only remaining user step is attaching the binding
+ * (see worker/README.md). GET / and GET /agents stay public;
+ * /audit spends nothing.
+ *
  * What is NOT live yet (blocked, needs a human with the accounts):
  * - `wrangler deploy` on a Cloudflare account (see worker/README.md).
- * - A Gemini API key, supplied per batch by the person running it.
- *   Key resolution, in order: request body `apiKey`, the `x-gemini-key`
- *   header, then the `GEMINI_API_KEY` Worker secret (env — set with
- *   `wrangler secret put GEMINI_API_KEY` by a human with the account;
- *   see worker/README.md). Without a key every /run call answers 503
- *   NO_API_KEY — by design, no key is invented or stored in this repo.
- *   The secret is only reachable because fetch takes the env argument.
+ * - API keys, supplied per batch by the person running it or as
+ *   Worker secrets (env — set with `wrangler secret put` by a human
+ *   with the account; see worker/README.md). Without a key for a
+ *   provider, that provider is skipped; with no key anywhere every
+ *   /run call answers 503 NO_API_KEY — by design, no key is invented
+ *   or stored in this repo. Secrets are only reachable because fetch
+ *   takes the env argument.
  *
  * CORS: the site calls this worker from the browser (origin
  * https://ahmedhussien123.github.io), so the worker answers OPTIONS
@@ -123,15 +153,17 @@ function agentStopped(agent, body) {
  * "is not found for API version v1beta". gemini-2.5-flash is deprecated
  * too; the page routes it to gemini-3.5-flash-lite. The page lists as
  * Stable: gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite and
- * gemini-3.1-flash-lite. Primary here is gemini-3.5-flash, chosen by the
- * team from the same page; note the page itself shows no plain
- * gemini-3.5-flash endpoint (only gemini-3.5-flash-lite), so if the
- * primary 404s, the call retries once with gemini-3.5-flash-lite —
- * Google's own replacement for gemini-2.5-flash — which keeps the run
- * working, and the full error body in the MODEL_ERROR detail proves
- * which id failed. The REST path stays v1beta generateContent.
+ * gemini-3.1-flash-lite — there is NO plain gemini-3.5-flash endpoint.
+ * The proof: on 2026-12-04 our own calls to gemini-3.5-flash came back
+ * with a quota error naming model gemini-3.6-flash
+ * (GenerateRequestsPerDayPerProjectPerModel-FreeTier, 20/day) — the
+ * API routes 3.5-flash requests to 3.6-flash. So the primary here is
+ * gemini-3.6-flash, the Stable model Google actually serves and bills
+ * under; the fallback stays gemini-3.5-flash-lite, which has its own
+ * separate 20/day free quota. The REST path stays v1beta
+ * generateContent.
  */
-const GEMINI_MODEL = 'gemini-3.5-flash';
+const GEMINI_MODEL = 'gemini-3.6-flash';
 const GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models/';
 
@@ -172,15 +204,93 @@ async function callGemini(apiKey, prompt) {
   try {
     return await callGeminiWithModel(apiKey, prompt, GEMINI_MODEL);
   } catch (err) {
-    if (String((err && err.message) || '').indexOf('HTTP 404') === -1) throw err;
-    // Primary model id retired/renamed: retry once with the fallback.
-    // If that fails too, keep both full error bodies in the message.
+    var msg = String((err && err.message) || '');
+    // Retry once with the fallback on 404 (retired/renamed id) AND on
+    // 429 (daily quota exhausted): the fallback has its own separate
+    // 20/day free quota, so a 429 on the primary does not mean the
+    // fallback is exhausted too. Any other error is not retried.
+    if (msg.indexOf('HTTP 404') === -1 && msg.indexOf('HTTP 429') === -1) throw err;
     try {
       return await callGeminiWithModel(apiKey, prompt, GEMINI_FALLBACK_MODEL);
     } catch (fallbackErr) {
-      throw new Error(String((err && err.message) || err) + ' | fallback ' + GEMINI_FALLBACK_MODEL + ' also failed: ' + String((fallbackErr && fallbackErr.message) || fallbackErr));
+      throw new Error(msg + ' | fallback ' + GEMINI_FALLBACK_MODEL + ' also failed: ' + String((fallbackErr && fallbackErr.message) || fallbackErr));
     }
   }
+}
+
+/**
+ * OpenAI-compatible path (Phase 2): one call shape covers Groq and
+ * OpenRouter, both of which speak POST /chat/completions with
+ * {model, messages:[{role:'user',content}], temperature}. Temperature
+ * is 0 — agents classify and solve, they do not write creatively.
+ *
+ * Groq (verified 2026-12-04, console.groq.com/docs/rate-limits):
+ * model openai/gpt-oss-120b, free tier 30 RPM / 1,000 RPD / 8,000 TPM /
+ * 200,000 TPD, limits per organization. Key: env.GROQ_API_KEY only.
+ *
+ * OpenRouter (verified 2026-12-04,
+ * openrouter.ai/docs/api_reference/limits): :free models, 20 RPM /
+ * 50 RPD without credits, 1,000 RPD after >= $10 credits. The free
+ * list rotates weekly, so the model is NOT hard-coded: it is read
+ * from GET /api/v1/models (preferred general chat models first, else
+ * the first free model), or taken from body.openrouterModel, with the
+ * documented default below if the list cannot be read. Key:
+ * env.OPENROUTER_API_KEY only.
+ */
+const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
+const GROQ_MODEL = 'openai/gpt-oss-120b';
+const OPENROUTER_API_BASE = 'https://openrouter.ai/api/v1';
+const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
+const OPENROUTER_DEFAULT_MODEL = 'google/gemma-4-31b-it:free'; // verified free on 2026-12-04; the live list is read first
+const OPENROUTER_PREFERRED_FREE = ['google/gemma-4-31b-it:free', 'google/gemma-4-26b-a4b-it:free', 'nvidia/nemotron-3.5-lightning:free'];
+const OPENROUTER_MODEL_CACHE_TTL_MS = 300000; // 5 minutes, per isolate
+var openRouterModelCache = { model: null, at: 0 };
+
+async function callOpenAICompatible(baseUrl, apiKey, model, prompt, providerName) {
+  var res = await fetch(baseUrl + '/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + apiKey },
+    body: JSON.stringify({ model: model, messages: [{ role: 'user', content: prompt }], temperature: 0 })
+  });
+  var bodyText = '';
+  try { bodyText = await res.text(); } catch (e) { bodyText = ''; }
+  if (!res.ok) {
+    throw new Error(providerName + ' request failed with HTTP ' + res.status + ' for model ' + model + ': ' + bodyText.slice(0, 2000));
+  }
+  var data;
+  try { data = JSON.parse(bodyText); } catch (e) {
+    throw new Error(providerName + ' returned non-JSON for model ' + model + ': ' + bodyText.slice(0, 500));
+  }
+  var text = (((data.choices || [])[0] || {}).message || {}).content || '';
+  var u = data.usage || null;
+  var usage = null;
+  if (u && typeof u.prompt_tokens === 'number' && typeof u.completion_tokens === 'number' && typeof u.total_tokens === 'number') {
+    usage = { prompt: u.prompt_tokens, completion: u.completion_tokens, total: u.total_tokens, thoughts: null, cached: null };
+  }
+  return { text: String(text), model: model, usage: usage };
+}
+
+async function fetchOpenRouterFreeModel() {
+  var now = Date.now();
+  if (openRouterModelCache.model && now - openRouterModelCache.at < OPENROUTER_MODEL_CACHE_TTL_MS) return openRouterModelCache.model;
+  var chosen = OPENROUTER_DEFAULT_MODEL;
+  try {
+    var res = await fetch(OPENROUTER_MODELS_URL, { method: 'GET', headers: { 'content-type': 'application/json' } });
+    if (res.ok) {
+      var data = await res.json();
+      var free = ((data && data.data) || []).filter(function (m) {
+        return m && typeof m.id === 'string' && m.id.slice(-5) === ':free' && m.pricing && (m.pricing.prompt === '0' || m.pricing.prompt === 0);
+      }).map(function (m) { return m.id; });
+      var pick = null;
+      for (var i = 0; i < OPENROUTER_PREFERRED_FREE.length; i++) {
+        if (free.indexOf(OPENROUTER_PREFERRED_FREE[i]) !== -1) { pick = OPENROUTER_PREFERRED_FREE[i]; break; }
+      }
+      if (!pick && free.length) pick = free[0];
+      if (pick) chosen = pick;
+    }
+  } catch (e) { chosen = OPENROUTER_DEFAULT_MODEL; }
+  openRouterModelCache = { model: chosen, at: now };
+  return chosen;
 }
 
 function parseModelJson(text) {
@@ -218,9 +328,12 @@ const PROMPTS = {
 };
 
 /**
- * Key resolution, in order: request body apiKey, the x-gemini-key
- * header, then the GEMINI_API_KEY Worker secret (env). A stored secret
- * is only reachable because the fetch handler takes the env argument.
+ * Key resolution. Gemini: request body apiKey, the x-gemini-key
+ * header, then the GEMINI_API_KEY Worker secret (env). Groq and
+ * OpenRouter: the Worker secrets env.GROQ_API_KEY /
+ * env.OPENROUTER_API_KEY only — the site never holds these keys, so
+ * there is no body/header override for them. A stored secret is only
+ * reachable because fetch takes the env argument.
  */
 function resolveApiKey(body, request, env) {
   if (body && body.apiKey) return body.apiKey;
@@ -228,6 +341,14 @@ function resolveApiKey(body, request, env) {
   if (headerKey) return headerKey;
   if (env && env.GEMINI_API_KEY) return env.GEMINI_API_KEY;
   return '';
+}
+
+function resolveProviderKeys(body, request, env) {
+  return {
+    gemini: resolveApiKey(body, request, env),
+    groq: (env && env.GROQ_API_KEY) || '',
+    openrouter: (env && env.OPENROUTER_API_KEY) || ''
+  };
 }
 
 /**
@@ -298,7 +419,240 @@ function checkRateLimit(request) {
   return { ok: true };
 }
 
-async function runAgent(agent, body, apiKey) {
+/**
+ * Cost guard (Phase 2) — enforced in the Worker, never UI-only.
+ *
+ * State lives in Cloudflare KV bound as env.MSK_GUARD_KV (namespace
+ * "msk-review-guard"). Keys, all plain strings, never keys/tokens:
+ * - guard:stopped:<provider> = '1' when that source is stopped.
+ * - guard:count:<provider>:<YYYY-MM-DD> = requests attempted that UTC
+ *   day (incremented before the provider call, so a failed call still
+ *   counts — it still hit the provider).
+ * - guard:cap:<provider> = optional per-provider daily cap override
+ *   (integer as text); absent means the default below.
+ *
+ * Defaults are the free-tier daily request caps (verified 2026-12-04):
+ * Gemini 20/day, Groq 1,000/day, OpenRouter 50/day. All three
+ * providers are free tier, so the cap is a REQUEST cap (spend is $0);
+ * it exists to stop a leaked token burning a whole day's allowance
+ * in one run. Counts are best-effort: KV has no atomic increment, so
+ * two calls in the same instant can both read N and both write N+1.
+ * The cap is a guardrail, not an exact billing meter.
+ *
+ * FAIL CLOSED: if the KV binding is missing, every provider call is
+ * refused with 503 GUARD_STORE_UNAVAILABLE. There is deliberately no
+ * in-memory fallback — an isolate-local guard resets on eviction and
+ * is bypassable, so it would be a false sense of protection.
+ */
+const GUARD_KV_BINDING = 'MSK_GUARD_KV';
+const PROVIDERS = ['gemini', 'groq', 'openrouter'];
+const DAILY_CAPS = { gemini: 20, groq: 1000, openrouter: 50 };
+
+function utcDay() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function guardKv(env) {
+  return (env && env[GUARD_KV_BINDING]) || null;
+}
+
+function guardCountKey(provider, day) {
+  return 'guard:count:' + provider + ':' + day;
+}
+
+// Check one provider before calling it. Returns {ok:true, count, cap,
+// countKey} when the call may proceed, else {ok:false, status, error,
+// detail}. Never throws on a missing store — it reports it.
+async function guardCheck(provider, env) {
+  var kv = guardKv(env);
+  if (!kv) {
+    return { ok: false, status: 503, error: 'GUARD_STORE_UNAVAILABLE', detail: 'The cost guard has no store: the KV binding ' + GUARD_KV_BINDING + ' is not attached to this Worker. Attach the "msk-review-guard" namespace in Cloudflare (Workers > msk-review-agents > Settings > Bindings) and redeploy. Provider calls stay blocked until then.' };
+  }
+  var stopped = await kv.get('guard:stopped:' + provider);
+  if (stopped === '1') {
+    return { ok: false, status: 423, error: 'PROVIDER_STOPPED', detail: 'Provider ' + provider + ' is stopped by the admin (cost guard). It is never called until an admin starts it again with POST /guard/start.' };
+  }
+  var day = utcDay();
+  var countKey = guardCountKey(provider, day);
+  var raw = await kv.get(countKey);
+  var count = parseInt(raw || '0', 10);
+  if (isNaN(count) || count < 0) count = 0;
+  var capRaw = await kv.get('guard:cap:' + provider);
+  var cap = DAILY_CAPS[provider];
+  if (capRaw !== null && capRaw !== undefined && capRaw !== '') {
+    var parsed = parseInt(capRaw, 10);
+    if (!isNaN(parsed) && parsed >= 0) cap = parsed;
+  }
+  if (count >= cap) {
+    return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Provider ' + provider + ' reached its daily cap of ' + cap + ' requests (' + count + ' used today, UTC day ' + day + '). It is not called again until tomorrow, or until an admin raises the cap with POST /guard/cap.' };
+  }
+  return { ok: true, count: count, cap: cap, countKey: countKey };
+}
+
+// Record one attempted call against the daily cap. Called after a
+// successful guardCheck, before the provider call.
+async function guardCount(provider, env, check) {
+  var kv = guardKv(env);
+  await kv.put(check.countKey, String(check.count + 1));
+}
+
+async function guardStatus(env) {
+  var kv = guardKv(env);
+  if (!kv) return null;
+  var day = utcDay();
+  var providers = {};
+  for (var i = 0; i < PROVIDERS.length; i++) {
+    var p = PROVIDERS[i];
+    var stopped = await kv.get('guard:stopped:' + p);
+    var raw = await kv.get(guardCountKey(p, day));
+    var count = parseInt(raw || '0', 10);
+    if (isNaN(count) || count < 0) count = 0;
+    var capRaw = await kv.get('guard:cap:' + p);
+    var cap = DAILY_CAPS[p];
+    if (capRaw !== null && capRaw !== undefined && capRaw !== '') {
+      var parsed = parseInt(capRaw, 10);
+      if (!isNaN(parsed) && parsed >= 0) cap = parsed;
+    }
+    providers[p] = { stopped: stopped === '1', todayCount: count, cap: cap };
+  }
+  return { kv: true, day: day, providers: providers };
+}
+
+/**
+ * Provider routing. `body.provider` forces one provider ('gemini',
+ * 'groq', 'openrouter'); `body.providers` gives an explicit order;
+ * otherwise the default order is Gemini → Groq → OpenRouter. A forced
+ * provider is tried alone; the default order fails over to the next
+ * provider on any failure (429 / quota / auth / 5xx / network).
+ */
+function resolveProviderOrder(body) {
+  if (body && typeof body.provider === 'string' && PROVIDERS.indexOf(body.provider) !== -1) return [body.provider];
+  if (body && Array.isArray(body.providers) && body.providers.length) {
+    var seen = {};
+    var order = [];
+    body.providers.forEach(function (p) {
+      if (PROVIDERS.indexOf(p) !== -1 && !seen[p]) { seen[p] = true; order.push(p); }
+    });
+    if (order.length) return order;
+  }
+  return ['gemini', 'groq', 'openrouter'];
+}
+
+function isValidProvider(p) {
+  return PROVIDERS.indexOf(p) !== -1;
+}
+
+async function callProvider(provider, prompt, keys, opts) {
+  if (provider === 'gemini') {
+    if (!keys.gemini) throw new Error('NO_GEMINI_KEY: no Gemini API key was supplied (body apiKey, x-gemini-key header, or GEMINI_API_KEY secret).');
+    var g = await callGemini(keys.gemini, prompt);
+    return { text: g.text, provider: 'gemini', model: g.model, usage: g.usage };
+  }
+  if (provider === 'groq') {
+    if (!keys.groq) throw new Error('NO_GROQ_KEY: the GROQ_API_KEY Worker secret is not set.');
+    var gr = await callOpenAICompatible(GROQ_API_BASE, keys.groq, GROQ_MODEL, prompt, 'Groq');
+    return { text: gr.text, provider: 'groq', model: gr.model, usage: gr.usage };
+  }
+  if (provider === 'openrouter') {
+    if (!keys.openrouter) throw new Error('NO_OPENROUTER_KEY: the OPENROUTER_API_KEY Worker secret is not set.');
+    var model = (opts && opts.openrouterModel) || await fetchOpenRouterFreeModel();
+    var or = await callOpenAICompatible(OPENROUTER_API_BASE, keys.openrouter, model, prompt, 'OpenRouter');
+    return { text: or.text, provider: 'openrouter', model: or.model, usage: or.usage };
+  }
+  throw new Error('Unknown provider: ' + provider);
+}
+
+/**
+ * Cross-check agreement. The comparison key is the decision-relevant
+ * field of the agent's parsed output — never the free-text reason.
+ * reporter output is free text and is not comparable; anything else
+ * without a key returns null (agreement not computable).
+ *
+ * AGREEMENT IS AGREEMENT ONLY. Two models giving the same answer
+ * proves they agree, never that the answer is correct. Ground truth
+ * is the human-written answer sources. This is stated in every
+ * cross-check response (agreementNote) and must be shown wherever
+ * the UI displays agreement.
+ */
+const AGREEMENT_NOTE = 'Agreement between two models is agreement only — it is NOT proof of correctness. Ground truth is the human-written answer sources.';
+
+function agreementKey(agentId, parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (agentId === 'classifier') return [parsed.limb, parsed.chapter];
+  if (agentId === 'solver') return [parsed.answer];
+  if (agentId === 'source-reviewer') return [parsed.sourceType, parsed.duplicateOf || ''];
+  if (agentId === 'skeptic') return [parsed.verdict];
+  if (agentId === 'extractor') return [Array.isArray(parsed.questions) ? parsed.questions.length : 0];
+  return null;
+}
+
+function agreementEqual(agentId, a, b) {
+  var ka = agreementKey(agentId, a);
+  var kb = agreementKey(agentId, b);
+  if (!ka || !kb) return null;
+  return JSON.stringify(ka) === JSON.stringify(kb);
+}
+
+function makeDecision(agent, parsed) {
+  return {
+    decision: parsed.needsHuman ? 'human' : 'ok',
+    reason: parsed.reason || '',
+    confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
+    result: parsed
+  };
+}
+
+async function runCrosscheck(agent, body, env, request, started) {
+  var serverMs = function () { return Date.now() - started; };
+  var providers = ['gemini', 'groq'];
+  if (body && Array.isArray(body.crosscheckProviders) && body.crosscheckProviders.length) {
+    var filtered = body.crosscheckProviders.filter(isValidProvider).slice(0, 2);
+    if (filtered.length === 2) providers = filtered;
+  }
+  var keys = resolveProviderKeys(body, request, env);
+  var promptFn = PROMPTS[agent.id];
+  var runs = [];
+  for (var i = 0; i < providers.length; i++) {
+    var provider = providers[i];
+    var legStarted = Date.now();
+    if (!keys[provider]) {
+      runs.push({ provider: provider, ok: false, error: 'NO_KEY', detail: 'No API key for provider ' + provider + '.' });
+      continue;
+    }
+    var g = await guardCheck(provider, env);
+    if (!g.ok) {
+      runs.push({ provider: provider, ok: false, error: g.error, detail: g.detail });
+      continue;
+    }
+    await guardCount(provider, env, g);
+    try {
+      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
+      var parsed = parseModelJson(call.text);
+      var ruled = applyConfidenceRule(agent, makeDecision(agent, parsed));
+      runs.push({ provider: provider, model: call.model, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage });
+    } catch (err) {
+      runs.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+    }
+  }
+  var okRuns = runs.filter(function (r) { return r.ok; });
+  var agree = null;
+  if (okRuns.length === 2) agree = agreementEqual(agent.id, okRuns[0].result, okRuns[1].result);
+  var first = okRuns[0] || null;
+  var out;
+  if (first) {
+    out = { agent: agent.id, stage: agent.stage, decision: first.decision, confidence: first.confidence, reason: first.reason, result: first.result };
+  } else {
+    out = { agent: agent.id, stage: agent.stage, decision: 'human', confidence: 0, reason: 'Cross-check produced no successful run — routed to a human.', result: null };
+  }
+  out.provider = 'crosscheck';
+  out.model = null;
+  out.serverMs = serverMs();
+  out.usage = null;
+  out.crosscheck = { agree: agree, providers: providers, runs: runs, agreementNote: AGREEMENT_NOTE };
+  return json(out);
+}
+
+async function runAgent(agent, body, env, request) {
   var started = Date.now();
   var serverMs = function () { return Date.now() - started; };
   if (agentStopped(agent, body)) {
@@ -316,34 +670,54 @@ async function runAgent(agent, body, apiKey) {
     };
     return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'General Reviewer is Muse — the review happens in the Muse loop, not in the worker. Brief prepared.', confidence: 100, result: { brief: brief }, provider: 'gemini', model: null, serverMs: serverMs(), usage: null });
   }
-  if (!apiKey) {
-    return json({ error: 'NO_API_KEY', agent: agent.id, detail: 'No Gemini API key was supplied. Supply one per batch as body apiKey or the x-gemini-key header, or set GEMINI_API_KEY as a Worker secret — it is never stored in the repo.' }, 503);
-  }
   var promptFn = PROMPTS[agent.id];
   if (!promptFn) return json({ error: 'NO_PROMPT', agent: agent.id }, 500);
-  try {
-    var call = await callGemini(apiKey, promptFn(body.input || {}));
-    var parsed = parseModelJson(call.text);
-    var decision = {
-      decision: parsed.needsHuman ? 'human' : 'ok',
-      reason: parsed.reason || '',
-      confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
-      result: parsed
-    };
-    // Run trace (Phase 1 observability): the response carries the
-    // provider, the model actually used (primary or fallback), the
-    // server-side time and the token counts, so the site can log the
-    // full trace without a second call. Additive only — older callers
-    // read the same decision fields as before.
-    var out = applyConfidenceRule(agent, decision);
-    out.provider = 'gemini';
-    out.model = call.model;
-    out.serverMs = serverMs();
-    out.usage = call.usage;
-    return json(out);
-  } catch (err) {
-    return json({ error: 'MODEL_ERROR', agent: agent.id, detail: String((err && err.message) || err) }, 502);
+  if (body && body.crosscheck) return runCrosscheck(agent, body, env, request, started);
+  var keys = resolveProviderKeys(body, request, env);
+  var order = resolveProviderOrder(body);
+  var keyed = order.filter(function (p) { return !!keys[p]; });
+  if (!keyed.length) {
+    return json({ error: 'NO_API_KEY', agent: agent.id, detail: 'No API key for any of the requested providers (' + order.join(', ') + '). Supply a Gemini key per batch as body apiKey or the x-gemini-key header, or set GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY as Worker secrets — keys are never stored in the repo.' }, 503);
   }
+  var attempts = [];
+  for (var i = 0; i < keyed.length; i++) {
+    var provider = keyed[i];
+    var gc = await guardCheck(provider, env);
+    if (!gc.ok) {
+      attempts.push({ provider: provider, ok: false, error: gc.error, detail: gc.detail });
+      continue;
+    }
+    await guardCount(provider, env, gc);
+    try {
+      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
+      var parsed = parseModelJson(call.text);
+      // Run trace (Phase 1 observability): the response carries the
+      // provider, the model actually used (primary or fallback), the
+      // server-side time and the token counts, so the site can log the
+      // full trace without a second call. Additive only — older callers
+      // read the same decision fields as before. `attempts` lists every
+      // provider tried before the one that answered.
+      var out = applyConfidenceRule(agent, makeDecision(agent, parsed));
+      out.provider = call.provider;
+      out.model = call.model;
+      out.serverMs = serverMs();
+      out.usage = call.usage;
+      out.attempts = attempts.concat([{ provider: call.provider, ok: true, model: call.model }]);
+      return json(out);
+    } catch (err) {
+      attempts.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+    }
+  }
+  // Every provider failed. If the guard blocked all of them, report
+  // the guard error (not a model error) — the fix is admin action,
+  // not a retry. Otherwise report all attempts.
+  var guardOnly = attempts.length > 0 && attempts.every(function (a) { return a.error === 'PROVIDER_STOPPED' || a.error === 'DAILY_CAP_REACHED' || a.error === 'GUARD_STORE_UNAVAILABLE'; });
+  if (guardOnly) {
+    var firstGuard = attempts[0];
+    var status = firstGuard.error === 'PROVIDER_STOPPED' ? 423 : firstGuard.error === 'DAILY_CAP_REACHED' ? 429 : 503;
+    return json({ error: firstGuard.error, agent: agent.id, detail: firstGuard.detail, attempts: attempts }, status);
+  }
+  return json({ error: 'MODEL_ERROR', agent: agent.id, detail: attempts.map(function (a) { return a.provider + ': ' + (a.detail || a.error); }).join(' | '), attempts: attempts }, 502);
 }
 
 function validateAuditEntry(e) {
@@ -370,9 +744,9 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'GET' && path === '/agents') {
-      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT });
+      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
       var agentId = decodeURIComponent(path.slice('/run/'.length));
       var agent = findAgent(agentId);
@@ -389,7 +763,7 @@ export default {
           if (!limited.ok) {
             res = json({ error: limited.error, agent: agentId, detail: limited.detail }, limited.status, { 'retry-after': '60' });
           } else {
-            res = await runAgent(agent, body, resolveApiKey(body, request, env));
+            res = await runAgent(agent, body, env, request);
           }
         }
       }
@@ -405,6 +779,48 @@ export default {
         // the site's Agents view). Returning the normalised entry confirms
         // the shape; a KV/Durable-Object store is a later step if needed.
         res = json({ ok: true, entry: { qid: entry.qid, agent: entry.agent, decision: entry.decision, reason: entry.reason, confidence: entry.confidence, time: entry.time || new Date().toISOString() } });
+      }
+    } else if (request.method === 'POST' && (path === '/guard/stop' || path === '/guard/start' || path === '/guard/cap')) {
+      var gbody = {};
+      try { gbody = await request.json(); } catch (e) { gbody = {}; }
+      var gauth = checkRunAuth(request, env);
+      if (!gauth.ok) {
+        res = json({ error: gauth.error, detail: gauth.detail }, gauth.status);
+      } else if (!isValidProvider(gbody.provider)) {
+        res = json({ error: 'INVALID_PROVIDER', detail: 'provider must be one of: ' + PROVIDERS.join(', ') }, 400);
+      } else if (!guardKv(env)) {
+        res = json({ error: 'GUARD_STORE_UNAVAILABLE', detail: 'The cost guard has no store: the KV binding ' + GUARD_KV_BINDING + ' is not attached to this Worker. Attach the "msk-review-guard" namespace in Cloudflare (Workers > msk-review-agents > Settings > Bindings) and redeploy.' }, 503);
+      } else if (path === '/guard/stop') {
+        await guardKv(env).put('guard:stopped:' + gbody.provider, '1');
+        res = json({ ok: true, provider: gbody.provider, stopped: true });
+      } else if (path === '/guard/start') {
+        await guardKv(env).delete('guard:stopped:' + gbody.provider);
+        res = json({ ok: true, provider: gbody.provider, stopped: false });
+      } else {
+        // /guard/cap: body {provider, cap} — cap is an integer >= 0
+        // (0 blocks the provider entirely); cap null clears the
+        // override back to the default.
+        if (gbody.cap === null || gbody.cap === undefined) {
+          await guardKv(env).delete('guard:cap:' + gbody.provider);
+          res = json({ ok: true, provider: gbody.provider, cap: DAILY_CAPS[gbody.provider], override: false });
+        } else if (typeof gbody.cap !== 'number' || Math.floor(gbody.cap) !== gbody.cap || gbody.cap < 0) {
+          res = json({ error: 'INVALID_CAP', detail: 'cap must be an integer >= 0, or null to clear the override.' }, 400);
+        } else {
+          await guardKv(env).put('guard:cap:' + gbody.provider, String(gbody.cap));
+          res = json({ ok: true, provider: gbody.provider, cap: gbody.cap, override: true });
+        }
+      }
+    } else if (request.method === 'GET' && path === '/guard/status') {
+      var sauth = checkRunAuth(request, env);
+      if (!sauth.ok) {
+        res = json({ error: sauth.error, detail: sauth.detail }, sauth.status);
+      } else {
+        var status = await guardStatus(env);
+        if (!status) {
+          res = json({ error: 'GUARD_STORE_UNAVAILABLE', detail: 'The cost guard has no store: the KV binding ' + GUARD_KV_BINDING + ' is not attached to this Worker.' }, 503);
+        } else {
+          res = json(status);
+        }
       }
     } else {
       res = json({ error: 'NOT_FOUND', path: path }, 404);

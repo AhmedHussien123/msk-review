@@ -18,23 +18,117 @@ Endpoints:
 |---|---|
 | `GET /` | Service status + agent list + pipeline stages |
 | `GET /agents` | Full registry (stages, thresholds, permissions) |
-| `POST /run/:agent` | Run one agent on one input. Requires the shared run token (see below). Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. Run trace (Phase 1): every decision response also carries `provider` (`gemini`), `model` (the model actually used — primary or fallback), `serverMs` (server-side time around the model call) and `usage` (`{prompt, completion, total, thoughts, cached}` from Gemini `usageMetadata`, or `null`; `total` is Gemini's own number and may exceed prompt + completion because thinking tokens are counted in it). The general-reviewer returns `model: null`, `usage: null` and a small `serverMs` (no model call). Rate-limited: 30 calls per minute per IP. |
+| `POST /run/:agent` | Run one agent on one input. Requires the shared run token (see below). Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. Run trace (Phase 1): every decision response also carries `provider` (the provider actually used), `model` (the model actually used — primary or fallback), `serverMs` (server-side time around the model call) and `usage` (`{prompt, completion, total, thoughts, cached}` from Gemini `usageMetadata`, or `null`; `total` is Gemini's own number and may exceed prompt + completion because thinking tokens are counted in it). The general-reviewer returns `model: null`, `usage: null` and a small `serverMs` (no model call). Rate-limited: 30 calls per minute per IP. **Multi-provider (Phase 2):** the worker can also call Groq (`openai/gpt-oss-120b`) and OpenRouter (`:free` models) through one OpenAI-compatible path; see below. |
+| `POST /run/:agent` with `crosscheck: true` | Run the same agent on two providers (default Gemini + Groq, or `crosscheckProviders: ["gemini", "groq"]`) and return both decisions plus `crosscheck: {agree: true/false/null, providers, runs, agreementNote}`. **Agreement is agreement only — it is never proof of correctness**; ground truth is the human-written answer sources. |
+| `POST /guard/stop`, `POST /guard/start`, `POST /guard/cap`, `GET /guard/status` | Cost-guard control (Phase 2, token required): stop/start a provider, set a per-provider daily cap override (`{provider, cap}`, `cap: null` clears the override), and read each provider's stopped flag, today's count and cap. See below. |
 | `POST /audit` | Validates one audit-log entry shape (the caller persists it to Firebase `/audit`). |
 
 ## Gemini model
 
 The Worker calls `POST https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`.
-The model is `gemini-3.5-flash` (verified 2026-12-04 against Google's
-models page, ai.google.dev/gemini-api/docs/models). The old id
+The model is `gemini-3.6-flash` (verified 2026-12-04 against Google's
+models page, ai.google.dev/gemini-api/docs/models). The page lists as
+Stable: `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`,
+`gemini-3.1-flash-lite` — there is NO plain `gemini-3.5-flash`
+endpoint. The proof: on 2026-12-04 our own calls to
+`gemini-3.5-flash` came back with a quota error naming model
+`gemini-3.6-flash` (GenerateRequestsPerDayPerProjectPerModel-FreeTier,
+20/day) — the API routes 3.5-flash requests to 3.6-flash. The old id
 `gemini-2.0-flash` was shut down by Google on 2026-06-01 and returns 404
 on every call; `gemini-2.5-flash` is deprecated and routes to
-`gemini-3.5-flash-lite`. If the primary id 404s, the Worker retries once
-with `gemini-3.5-flash-lite`. A `MODEL_ERROR` response carries the full
+`gemini-3.5-flash-lite`. If the primary id 404s OR 429s, the Worker
+retries once with `gemini-3.5-flash-lite`, which has its own separate
+20/day free quota. A `MODEL_ERROR` response carries the full
 Gemini error body in `detail`, so the body — which names the missing
-model — is the proof of a retired id. Note: the live docs page lists no
-plain `gemini-3.5-flash` endpoint (only `gemini-3.5-flash-lite`); the
-fallback is what keeps runs working if the primary id turns out to be
-unavailable, and the error body will say so.
+model — is the proof of a retired id.
+
+## Multi-provider (Phase 2)
+
+One OpenAI-compatible call path covers Groq and OpenRouter
+(`POST <base>/chat/completions`, `temperature: 0`):
+
+| Provider | Base URL | Model | Free tier (verified 2026-12-04) | Key |
+|---|---|---|---|---|
+| Gemini | native `generativelanguage.googleapis.com` | `gemini-3.6-flash` (fallback `gemini-3.5-flash-lite`) | 20 requests/day/model | body `apiKey` / `x-gemini-key` / `GEMINI_API_KEY` secret |
+| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` | 30 RPM / 1,000 RPD / 8,000 TPM / 200,000 TPD, per organization ([rate limits](https://console.groq.com/docs/rate-limits)) | `GROQ_API_KEY` Worker secret only |
+| OpenRouter | `https://openrouter.ai/api/v1` | read from `GET /api/v1/models` (see below) | `:free` models: 20 RPM / 50 RPD without credits, 1,000 RPD after ≥ $10 credits ([limits](https://openrouter.ai/docs/api_reference/limits)) | `OPENROUTER_API_KEY` Worker secret only |
+
+Routing: `body.provider` forces one provider (`gemini`, `groq`,
+`openrouter`); `body.providers` gives an explicit order; otherwise the
+default order is Gemini → Groq → OpenRouter, failing over to the next
+provider on 429 / quota / auth / 5xx / network errors. If a provider
+has no key it is skipped; with no key anywhere the call answers `503
+NO_API_KEY`. Every response reports the provider and model actually
+used, plus `attempts` (every provider tried before the one that
+answered). Groq and OpenRouter keys come from Worker secrets only —
+the site never holds them, and no key is ever logged or returned.
+
+OpenRouter model: the free list rotates weekly, so the model is NOT
+hard-coded. The Worker reads `GET /api/v1/models`, keeps the free
+models (`:free` ids with zero pricing), prefers
+`google/gemma-4-31b-it:free`, then `google/gemma-4-26b-a4b-it:free`,
+then `nvidia/nemotron-3.5-lightning:free`, else the first free model
+(cached 5 minutes per isolate). `body.openrouterModel` overrides it.
+If the list cannot be read, the documented default
+`google/gemma-4-31b-it:free` (verified free on 2026-12-04) is used.
+
+## Cross-check (Phase 2)
+
+`POST /run/:agent` with `crosscheck: true` runs the same agent on two
+providers (default Gemini + Groq; `crosscheckProviders` picks the two)
+and returns both legs plus `crosscheck.agree` (`true` / `false` /
+`null` when a leg failed or the output is not comparable). Agreement
+compares only the decision-relevant field — classifier: limb +
+chapter; solver: answer letter; source-reviewer: source type +
+duplicate; skeptic: verdict; extractor: question count. Reporter
+output is free text and is not comparable (`agree: null`).
+
+**Agreement is agreement only — it is never proof of correctness.**
+Every cross-check response carries
+`crosscheck.agreementNote` saying so, and the site must show it
+wherever agreement is displayed. Ground truth is the human-written
+answer sources.
+
+## Cost guard (Phase 2, enforced in the Worker)
+
+Per-source stop + daily request cap, stored in Cloudflare KV bound as
+`MSK_GUARD_KV` (namespace `"msk-review-guard"`, created 2026-12-04;
+id `63af6cf441ce46358751629fc255e840`). A stopped provider is never
+called, even with a valid token; a provider over its daily cap is not
+called either. Defaults are the free-tier daily request caps:
+Gemini 20/day, Groq 1,000/day, OpenRouter 50/day. All three providers
+are free tier, so the cap is a REQUEST cap (spend is $0). Counts are
+per UTC day and are incremented before the provider call (a failed
+call still counts — it still hit the provider). KV has no atomic
+increment, so concurrent calls can undercount by one; the cap is a
+guardrail, not an exact billing meter.
+
+**Fail closed:** if the KV binding is missing, every provider call is
+refused with `503 GUARD_STORE_UNAVAILABLE`. There is deliberately no
+in-memory fallback — an isolate-local guard resets on eviction and is
+bypassable. `GET /`, `GET /agents` and `/audit` are unaffected, and
+the general-reviewer (no model call) is unaffected.
+
+Control endpoints (all require the `x-worker-token` header, same as
+`/run`):
+
+- `POST /guard/stop` `{provider}` — stop a provider (never called).
+- `POST /guard/start` `{provider}` — start it again.
+- `POST /guard/cap` `{provider, cap}` — set a daily cap override
+  (`cap` integer ≥ 0; `0` blocks the provider entirely; `cap: null`
+  clears the override back to the default).
+- `GET /guard/status` — each provider's stopped flag, today's count
+  and cap.
+
+**One user step remains before this build works live:** attach the KV
+binding to the Worker. The namespace already exists; only the binding
+is missing. In Cloudflare: Workers & Pages → `msk-review-agents` →
+Settings → Bindings → Add binding → KV Namespace → variable name
+`MSK_GUARD_KV` → namespace `msk-review-guard` → Deploy. (Deploying
+with `wrangler deploy` wires it automatically — the binding is
+declared in `worker/wrangler.toml`.) Until the binding is attached,
+the live Worker answers `503 GUARD_STORE_UNAVAILABLE` on every run —
+by design, so nobody mistakes an unguarded worker for a guarded one.
 
 ## Run token + rate limit
 
@@ -122,10 +216,21 @@ wired to the Worker before the CORS build is live.
 - The Gemini key is a human step: set it as a secret
   (`wrangler secret put GEMINI_API_KEY`) or supply it per batch. No key
   exists in this repo, and nothing here invents one.
-- The worker is stateless in this skeleton: the caller (site or batch
+- Phase 2 needs two more secrets the same way:
+  `wrangler secret put GROQ_API_KEY` (a NEW Groq key for MSK, never
+  the Hermes key) and `wrangler secret put OPENROUTER_API_KEY`.
+  Both are already set in the live Worker's dashboard (2026-12-04).
+- Phase 2 also needs the KV binding attached (see the cost-guard
+  section above): the `msk-review-guard` namespace already exists;
+  attach it as variable `MSK_GUARD_KV` in the dashboard, or deploy
+  with `wrangler deploy` (the binding is in `worker/wrangler.toml`).
+  Until then the live Worker refuses every run with
+  `503 GUARD_STORE_UNAVAILABLE` — by design.
+- The worker keeps no question state: the caller (site or batch
   runner) persists audit entries to Firebase `/audit` and updates each
-  question's `pipeline.stage`. A KV/Durable-Object store is a later step
-  if the team wants the worker to remember state.
+  question's `pipeline.stage`. The KV store holds ONLY the cost-guard
+  state (per-provider stops, daily counts, cap overrides) — never
+  questions, decisions, or keys.
 
 ## Local check (no account needed)
 
