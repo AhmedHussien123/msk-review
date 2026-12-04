@@ -1934,6 +1934,11 @@
   var logStatusFilter = 'all';
   var selectedLogAgent = null;
   var logSearchTerm = '';
+  /* ---------- agent card details (agents page) ----------
+   * Which agent cards have their "تفاصيل" expander open. The cards
+   * re-render from scratch on every renderAgents(), so the open state
+   * lives here (not in the DOM) and renderAgentsCards() re-applies it. */
+  var expandedAgentDetails = {};
   function filteredAgentRuns() {
     var q = (logSearchTerm || '').trim();
     return agentRuns.filter(function (r) {
@@ -2163,17 +2168,19 @@
       var en = a.id === 'general-reviewer' ? 'GENERAL REVIEWER · زعتر' : a.nameEn.toUpperCase();
       var running = workerRunning === a.id;
       var lastFailed = s && s.last && s.last.decision !== 'ok';
-      return '<article class="agent' + (selectedLogAgent === a.id ? ' selected' : '') + '" data-agent="' + a.id + '" tabindex="0">' +
+      var detailsOpen = !!expandedAgentDetails[a.id];
+      return '<article class="agent' + (selectedLogAgent === a.id ? ' selected' : '') + (detailsOpen ? ' details-open' : '') + '" data-agent="' + a.id + '" tabindex="0">' +
         '<div class="a-ic">' + (AGENT_ICONS[a.id] || '') + '</div>' +
         '<div class="a-main">' +
           '<div class="a-title"><h4>' + esc(a.name) + '</h4><span class="en">' + esc(en) + '</span><span class="status ' + (on ? 'on' : 'off') + '">' + (on ? 'شغال' : 'متوقف') + '</span></div>' +
-          '<p>' + esc(a.job) + '</p>' +
-          '<div class="agent-meta"><span class="chip ' + permCls + '">' + permLbl + '</span><span class="chip">حد الثقة للقبول: ' + a.confidenceThreshold + '%</span></div>' +
+          '<div class="a-details"><p>' + esc(a.job) + '</p>' +
+          '<div class="agent-meta"><span class="chip ' + permCls + '">' + permLbl + '</span><span class="chip">حد الثقة للقبول: ' + a.confidenceThreshold + '%</span></div></div>' +
+          '<button type="button" class="a-details-toggle" data-agent-details="' + a.id + '" aria-expanded="' + (detailsOpen ? 'true' : 'false') + '">تفاصيل <span class="chev" aria-hidden="true">▾</span></button>' +
         '</div>' +
         '<div class="a-side">' +
           '<div><div class="conf-row"><span>ثقة آخر تشغيل' + (s && s.last ? ' — ' + esc(s.last.qid) : '') + '</span><b' + (lastFailed ? ' style="color:var(--red)"' : '') + '>' + (lastConf != null ? (lastFailed ? 'فشل' : lastConf + '%') : '—') + '</b></div>' +
           '<div class="confbar"><i style="width:' + (lastConf != null ? Math.max(0, Math.min(100, lastConf)) : 0) + '%' + (lastFailed ? ';background:var(--red)' : '') + '"></i></div></div>' +
-          '<div class="a-stats"><span><b>' + (s ? s.n : 0) + '</b> تشغيلات</span><span><b>' + (okPct != null ? okPct + '%' : '—') + '</b> نجاح</span><span><b>' + (avgMs != null ? (avgMs / 1000).toFixed(1) + 's' : '—') + '</b> متوسط الزمن</span></div>' +
+          '<div class="a-details"><div class="a-stats"><span><b>' + (s ? s.n : 0) + '</b> تشغيلات</span><span><b>' + (okPct != null ? okPct + '%' : '—') + '</b> نجاح</span><span><b>' + (avgMs != null ? (avgMs / 1000).toFixed(1) + 's' : '—') + '</b> متوسط الزمن</span></div></div>' +
           '<div class="agent-foot">' +
             '<button type="button" class="btn-run" data-agent-run="' + a.id + '"' + (admin && !running && !pipelineRunning ? '' : ' disabled') + '>' + (running ? '<span class="spin"></span> بيشغّل…' : (lastFailed ? '↻ إعادة تشغيل' : '▶ تشغيل')) + '</button>' +
             '<button type="button" class="btn-stop' + (on ? '' : ' armed') + '" data-agent-toggle="' + a.id + '"' + (admin ? '' : ' disabled') + '>' + (on ? 'إيقاف طارئ' : 'متوقف — دوس للتشغيل') + '</button>' +
@@ -3806,6 +3813,17 @@
     if (b && !b.disabled) { var tid = b.getAttribute('data-agent-toggle'); setAgentEnabled(tid, !isAgentEnabled(tid)); return; }
     var r = closest('[data-agent-run]');
     if (r && !r.disabled) { runAgentOnCurrent(r.getAttribute('data-agent-run')); return; }
+    var dt = closest('[data-agent-details]');
+    if (dt && !dt.disabled) {
+      var did = dt.getAttribute('data-agent-details');
+      expandedAgentDetails[did] = !expandedAgentDetails[did];
+      renderAgentsCards(canDo('agents'));
+      // The card was re-rendered: put focus back on its toggle so
+      // keyboard users stay where they were.
+      var nb = document.querySelector('[data-agent-details="' + did + '"]');
+      if (nb) nb.focus();
+      return;
+    }
     var pv = closest('[data-provider-toggle]');
     if (pv && !pv.disabled) { var pid = pv.getAttribute('data-provider-toggle'); setProviderStopped(pid, !isProviderStopped(pid)); return; }
     var sc = closest('[data-spend-cap-save]');
@@ -3829,6 +3847,9 @@
   var al2 = $('agentsList');
   if (al2) al2.addEventListener('keydown', function (e) {
     if (e.key !== 'Enter' && e.key !== ' ') return;
+    // The "تفاصيل" toggle is a real button: let Enter/Space activate it
+    // natively instead of filtering the log like a card press does.
+    if (e.target && e.target.closest && e.target.closest('[data-agent-details]')) return;
     var card = e.target && e.target.closest ? e.target.closest('.agent[data-agent]') : null;
     if (!card) return;
     e.preventDefault();
