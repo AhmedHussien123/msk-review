@@ -1,1 +1,12 @@
-{"description":"Static MSK Review site — one-question-at-a-time review of MSK questions.","devDependencies":{"jsdom":"^26.0.0"},"name":"msk-review-static-site","private":true,"scripts":{"test":"node tests/smoke.test.js"},"version":"1.0.0"}
+{
+  "description": "Static MSK Review site — one-question-at-a-time review of MSK questions.",
+  "devDependencies": {
+    "jsdom": "^26.0.0"
+  },
+  "name": "msk-review-static-site",
+  "private": true,
+  "scripts": {
+    "test": "node tests/smoke.test.js && node tests/agents.test.js"
+  },
+  "version": "1.0.0"
+}

@@ -1,0 +1,76 @@
+// Agent-company registry + decision-memory validation (no dependencies).
+// Run by `npm test` after the smoke test. Fails loudly on any drift
+// between the registry, the decision memory and the worker skeleton.
+const fs = require('fs');
+const path = require('path');
+const { execSync } = require('child_process');
+
+const root = path.join(__dirname, '..');
+let fails = 0;
+function check(name, ok, extra) {
+  if (ok) console.log('PASS — ' + name);
+  else { fails++; console.log('FAIL — ' + name + (extra ? ' (' + extra + ')' : '')); }
+}
+
+const agents = JSON.parse(fs.readFileSync(path.join(root, 'agents', 'agents.json'), 'utf8'));
+const memory = JSON.parse(fs.readFileSync(path.join(root, 'agents', 'decision-memory.json'), 'utf8'));
+const workerSrc = fs.readFileSync(path.join(root, 'worker', 'src', 'index.js'), 'utf8');
+
+// Registry shape: 7 active agents, stages 1-7 in order, one per stage.
+check('registry has 7 active agents', Array.isArray(agents.agents) && agents.agents.length === 7, String(agents.agents && agents.agents.length));
+const stages = agents.agents.map((a) => a.stage).sort((a, b) => a - b);
+check('agent stages are 1..7 in order', JSON.stringify(stages) === '[1,2,3,4,5,6,7]', stages.join(','));
+const ids = agents.agents.map((a) => a.id);
+check('pipeline order: extractor, classifier, source-reviewer, solver, skeptic, general-reviewer, reporter',
+  JSON.stringify(ids) === JSON.stringify(['extractor', 'classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter']), ids.join(','));
+// Every agent: confidence threshold 0-100, a permission that is never approve/delete.
+agents.agents.forEach((a) => {
+  check('agent ' + a.id + ' has a confidence threshold 0-100', typeof a.confidenceThreshold === 'number' && a.confidenceThreshold >= 0 && a.confidenceThreshold <= 100, String(a.confidenceThreshold));
+  check('agent ' + a.id + ' can never approve or delete', ['read-only', 'suggest', 'edit', 'recommend-approve'].indexOf(a.permissions) !== -1, a.permissions);
+  check('agent ' + a.id + ' has a one-sentence job', typeof a.job === 'string' && a.job.length > 10);
+});
+// Skeptic sits between Solver and General Reviewer.
+check('skeptic is stage 5, after solver (4) and before general-reviewer (6)',
+  agents.agents.find((a) => a.id === 'skeptic').stage === 5 &&
+  agents.agents.find((a) => a.id === 'solver').stage === 4 &&
+  agents.agents.find((a) => a.id === 'general-reviewer').stage === 6);
+// General Reviewer is Muse / زعتر.
+check('general-reviewer model is Muse', agents.agents.find((a) => a.id === 'general-reviewer').model === 'Muse');
+// Deferred agents: exactly the 3 the user deferred, each with an unblock condition.
+check('3 deferred agents', Array.isArray(agents.deferred) && agents.deferred.length === 3, String(agents.deferred && agents.deferred.length));
+agents.deferred.forEach((d) => {
+  check('deferred agent ' + d.id + ' has an unblock condition', typeof d.blockedBy === 'string' && d.blockedBy.length > 5, d.blockedBy);
+});
+check('deferred agents are reviewer-agent, terminology, difficulty',
+  JSON.stringify(agents.deferred.map((d) => d.id).sort()) === JSON.stringify(['difficulty', 'reviewer-agent', 'terminology']));
+// No API keys anywhere in the registry.
+check('registry contains no API key', !JSON.stringify(agents).toLowerCase().includes('api_key') || !/api[_-]?key["']?\s*:\s*"[^"]+"/i.test(JSON.stringify(agents)), '');
+// Decision memory: every rule has an id, a source, a date and a reason.
+check('decision memory has rules', Array.isArray(memory.rules) && memory.rules.length >= 1, String(memory.rules && memory.rules.length));
+memory.rules.forEach((r) => {
+  check('rule ' + r.id + ' has rule text + source + date + reason',
+    typeof r.rule === 'string' && r.rule.length > 10 && typeof r.source === 'string' && r.source.length > 0 &&
+    /^\d{4}-\d{2}-\d{2}$/.test(r.date || '') && typeof r.reason === 'string' && r.reason.length > 5, r.id);
+  check('rule ' + r.id + ' applies to known agents only',
+    Array.isArray(r.appliesTo) && r.appliesTo.every((x) => ids.indexOf(x) !== -1), (r.appliesTo || []).join(','));
+});
+check('decision memory records the mechanical-extraction rejection',
+  memory.rules.some((r) => r.rule.indexOf('Mechanical PDF extraction') !== -1 || r.rule.indexOf('regex') !== -1));
+check('decision memory records that final approval is human',
+  memory.rules.some((r) => r.rule.indexOf('Final approval') !== -1 && r.rule.indexOf('human') !== -1));
+// Worker skeleton: parses, mentions the first 3 agents, enforces the
+// confidence rule and the emergency stop, and never contains a key.
+try {
+  execSync('node --check ' + path.join(root, 'worker', 'src', 'index.js'), { stdio: 'pipe' });
+  check('worker/src/index.js parses', true);
+} catch (e) {
+  check('worker/src/index.js parses', false, String(e.message).slice(0, 120));
+}
+check('worker handles the phase-5 agents', ['extractor', 'classifier', 'source-reviewer'].every((id) => workerSrc.includes("'" + id + "'") || workerSrc.includes('"' + id + '"')));
+check('worker enforces the confidence rule', workerSrc.includes('applyConfidenceRule') && workerSrc.includes('confidenceThreshold'));
+check('worker enforces the emergency stop', workerSrc.includes('agentStopped') && workerSrc.includes('disabledAgents'));
+check('worker validates audit entries (reason required)', workerSrc.includes('validateAuditEntry') && workerSrc.includes('reason is required'));
+check('worker contains no API key literal', !/sk-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{10,}/.test(workerSrc));
+
+console.log('TOTAL: agents checks, ' + fails + ' failed');
+process.exit(fails ? 1 : 0);
