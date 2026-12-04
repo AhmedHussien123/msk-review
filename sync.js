@@ -165,6 +165,29 @@
           }));
         });
       },
+      pushRole: function (name, role) {
+        return fbDb.set(fbDb.ref(db, 'roles/' + encodeURIComponent(name)), { role: role, updatedAt: fbDb.serverTimestamp() });
+      },
+      onRoles: function (cb) {
+        fbDb.onValue(fbDb.ref(db, 'roles'), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) { return { name: decodeURIComponent(k), role: (val[k] || {}).role }; }));
+        });
+      },
+      pushInvite: function (entry) {
+        var r = fbDb.push(fbDb.ref(db, 'invites'));
+        return fbDb.set(r, entry).then(function () { return r.key; });
+      },
+      onInvites: function (cb) {
+        fbDb.onValue(fbDb.query(fbDb.ref(db, 'invites'), fbDb.limitToLast(100)), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) {
+            var e = val[k] || {};
+            e.id = k;
+            return e;
+          }));
+        });
+      },
       onActivity: function (cb) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'activity'), fbDb.limitToLast(200)), function (snap) {
           var val = snap.val() || {};

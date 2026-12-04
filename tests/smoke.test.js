@@ -1174,6 +1174,31 @@ async function loadPage(port, seedStorage, opts) {
     $13('manualDupConfirm').checked = true;
     click13($13('manualAddBtn'));
     check('confirmed near-duplicate is added after the human says it is not a dup', $13('manualStatus').textContent.indexOf('تمت الإضافة') !== -1 && total13() === '87', $13('manualStatus').textContent + ' total=' + total13());
+    // 26. Team roles + invite-by-link (brainstorm phase 4).
+    const dom14 = await loadPage(port, {}, { skipGate: true });
+    const w14 = dom14.window; const d14 = w14.document;
+    errors = errors.concat(dom14._errors);
+    const $14 = (id) => d14.getElementById(id);
+    const click14 = (el) => el.dispatchEvent(new w14.MouseEvent('click', { bubbles: true, cancelable: true }));
+    w14.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    click14($14('meBtn')); // profile opens from the me button (no profile nav item)
+    check('roles table exists on the profile, Dr Omar is approver', $14('profileBody').textContent.indexOf('الفريق والأدوار') !== -1 && $14('profileBody').textContent.indexOf('د. عمر') !== -1 && $14('profileBody').textContent.indexOf('معتمِد') !== -1, $14('profileBody').textContent.slice(0, 120));
+    check('default roles: admin is admin, Ahmed is reviewer', w14.MSK_APP._testRoleOf('عبد الرحمن') === 'admin' && w14.MSK_APP._testRoleOf('أحمد') === 'reviewer' && w14.MSK_APP._testRoleOf('د. عمر') === 'approver');
+    $14('inviteRole').value = 'reviewer';
+    click14($14('inviteCreateBtn'));
+    const inviteText = $14('inviteOut').textContent;
+    const inviteCode = (inviteText.match(/#invite=([A-Z0-9]+)/) || [])[1];
+    check('admin can create an invite link with a code', !!inviteCode && inviteText.indexOf('https://ahmedhussien123.github.io/msk-review/#invite=') !== -1, inviteText);
+    const joinRes = await w14.MSK_APP._testJoinInvite(inviteCode, 'عضو جديد', '5678');
+    check('joining with the invite works and assigns the invite role', joinRes.ok === true && joinRes.role === 'reviewer' && w14.MSK_APP._testRoleOf('عضو جديد') === 'reviewer', JSON.stringify(joinRes));
+    const joinAgain = await w14.MSK_APP._testJoinInvite(inviteCode, 'عضو تاني', '1234');
+    check('an invite code works only once', joinAgain.ok === false, JSON.stringify(joinAgain));
+    // Role enforcement on the review screen.
+    w14.MSK_APP._testSetReviewer('مختبِر', 'uploader');
+    click14(d14.querySelector('[data-view="review"]'));
+    check('uploader cannot approve or delete (buttons disabled)', $14('approveBtn').disabled === true && $14('delBtn').disabled === true);
+    w14.MSK_APP._testSetReviewer('أحمد', 'reviewer');
+    check('reviewer can approve (button enabled)', $14('approveBtn').disabled === false);
     w3.docx = undefined;
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
