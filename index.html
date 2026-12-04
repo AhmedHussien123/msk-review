@@ -264,6 +264,39 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
           </div>
         </div>
         <div class="card">
+          <h3>إضافة سؤال يدويًا</h3>
+          <p class="hint">اكتب السؤال بنفسك — الفورم مش هيقبل سؤال ناقص: لازم نص السؤال + 4 اختيارات على الأقل + الإجابة الصحيحة + المصدر + الشابتر. ولو السؤال مكرر حرفيًا أو شبه مطابق لسؤال موجود، هيوقفك قبل الإضافة.</p>
+          <div class="manual-form">
+            <label>نص السؤال:
+              <textarea id="manualQ" rows="3" style="width:100%" dir="ltr" placeholder="Question text…"></textarea>
+            </label>
+            <div class="add-file-row">
+              <label>a) <input id="manualOptA" type="text" dir="ltr"></label>
+              <label>b) <input id="manualOptB" type="text" dir="ltr"></label>
+              <label>c) <input id="manualOptC" type="text" dir="ltr"></label>
+              <label>d) <input id="manualOptD" type="text" dir="ltr"></label>
+              <label>e) اختياري <input id="manualOptE" type="text" dir="ltr"></label>
+            </div>
+            <div class="add-file-row">
+              <label>الإجابة الصحيحة:
+                <select id="manualCorrect">
+                  <option value="">— اختار —</option>
+                  <option value="A">a</option>
+                  <option value="B">b</option>
+                  <option value="C">c</option>
+                  <option value="D">d</option>
+                  <option value="E">e</option>
+                </select>
+              </label>
+              <label>المصدر: <input id="manualSource" type="text" placeholder="مثال: Mock 2024 / Final 2023"></label>
+              <label>الشابتر: <select id="manualChapter"></select></label>
+            </div>
+            <label id="manualDupConfirmRow" hidden><input type="checkbox" id="manualDupConfirm"> السؤال شبه سؤال موجود، بس دي مش تكرار — دي معلومة مختلفة / زاوية مختلفة، أضِفها برضه.</label>
+            <p id="manualStatus" class="muted"></p>
+            <button id="manualAddBtn" type="button" class="btn primary">إضافة السؤال كمسودة</button>
+          </div>
+        </div>
+        <div class="card">
           <div class="files-head">
             <h3>الملفات اللي في السبيس</h3>
             <button id="filesToggleBtn" type="button" class="btn small" aria-expanded="false">عرض الملفات</button>
