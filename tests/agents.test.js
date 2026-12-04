@@ -72,6 +72,9 @@ check('worker routes the general-reviewer brief to Muse (no model call)', worker
 check('worker enforces the confidence rule', workerSrc.includes('applyConfidenceRule') && workerSrc.includes('confidenceThreshold'));
 check('worker reads the GEMINI_API_KEY secret from env (fetch takes env)', workerSrc.includes('async fetch(request, env)') && workerSrc.includes('env.GEMINI_API_KEY'));
 check('worker supports the x-gemini-key header', workerSrc.includes("x-gemini-key"));
+check('worker calls gemini-3.5-flash, never the retired gemini-2.0-flash', workerSrc.includes("GEMINI_MODEL = 'gemini-3.5-flash'") && !/GEMINI_(FALLBACK_)?MODEL = 'gemini-2\.0-flash'/.test(workerSrc));
+check('worker retries a 404 model with gemini-3.5-flash-lite', workerSrc.includes('gemini-3.5-flash-lite') && workerSrc.indexOf('HTTP 404') !== -1);
+check('worker MODEL_ERROR carries the full Gemini error body', workerSrc.includes('bodyText') && workerSrc.indexOf('Gemini request failed with HTTP') !== -1);
 check('worker answers CORS preflight (OPTIONS) for the site origin', workerSrc.includes("request.method === 'OPTIONS'") && workerSrc.includes('Access-Control-Allow-Origin'));
 check('worker CORS is restricted to the site origin, never *', workerSrc.includes('https://ahmedhussien123.github.io') && workerSrc.indexOf("'Access-Control-Allow-Origin': '*'") === -1 && workerSrc.indexOf('"Access-Control-Allow-Origin": "*"') === -1);
 check('worker enforces the emergency stop', workerSrc.includes('agentStopped') && workerSrc.includes('disabledAgents'));

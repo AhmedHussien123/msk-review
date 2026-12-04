@@ -23,10 +23,20 @@ function check(name, ok, extra) {
 }
 
 const seenKeys = [];
+const seenUrls = [];
+let fetchBehaviour = null; // optional (url) => Response, set by individual checks
 const realFetch = globalThis.fetch;
-globalThis.fetch = async (url) => {
-  seenKeys.push(new URL(url).searchParams.get('key'));
+function geminiOk() {
   return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"answer":"A","reason":"curriculum supports it","confidence":90}' }] } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+}
+function gemini404(model) {
+  return new Response(JSON.stringify({ error: { code: 404, message: 'models/' + model + ' is not found for API version v1beta, or is not supported for generateContent', status: 'NOT_FOUND' } }), { status: 404, headers: { 'content-type': 'application/json' } });
+}
+globalThis.fetch = async (url) => {
+  seenUrls.push(String(url));
+  seenKeys.push(new URL(url).searchParams.get('key'));
+  if (fetchBehaviour) return fetchBehaviour(url);
+  return geminiOk();
 };
 
 async function runSolver({ env = {}, headers = {}, body = {} } = {}) {
@@ -101,6 +111,36 @@ c = await callWorker({ method: 'GET', path: '/nope', origin: SITE_ORIGIN });
 check('404 from the site origin still carries the CORS header', c.status === 404 && c.headers.get('access-control-allow-origin') === SITE_ORIGIN, 'status=' + c.status);
 c = await callWorker({ method: 'POST', path: '/run/solver', origin: SITE_ORIGIN, body: { input: { question: 'Q?' } } });
 check('503 NO_API_KEY from the site origin still carries the CORS header', c.status === 503 && c.json && c.json.error === 'NO_API_KEY' && c.headers.get('access-control-allow-origin') === SITE_ORIGIN, 'status=' + c.status);
+
+// 7. Gemini model: primary is gemini-3.5-flash (never the retired
+// gemini-2.0-flash); a 404 falls back to gemini-3.5-flash-lite; the full
+// Gemini error body surfaces in MODEL_ERROR, not just the status.
+seenUrls.length = 0;
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('Gemini is called with gemini-3.5-flash, not gemini-2.0-flash', seenUrls[0].indexOf('models/gemini-3.5-flash:generateContent') !== -1 && seenUrls[0].indexOf('gemini-2.0-flash') === -1, String(seenUrls[0]));
+
+// 404 on the primary retries once with the fallback and still succeeds.
+fetchBehaviour = (url) => String(url).indexOf('gemini-3.5-flash:generateContent') !== -1 ? gemini404('gemini-3.5-flash') : geminiOk();
+seenUrls.length = 0;
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('404 on the primary model retries with gemini-3.5-flash-lite and succeeds', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+check('fallback URL was actually called', seenUrls.some((u) => u.indexOf('models/gemini-3.5-flash-lite:generateContent') !== -1), seenUrls.join(' | '));
+fetchBehaviour = null;
+
+// 404 on both models: MODEL_ERROR 502 whose detail carries the full
+// Gemini error body (model name + message), not just the status.
+fetchBehaviour = (url) => gemini404(String(url).indexOf('gemini-3.5-flash-lite') !== -1 ? 'gemini-3.5-flash-lite' : 'gemini-3.5-flash');
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('404 on both models returns 502 MODEL_ERROR', r.status === 502 && r.json.error === 'MODEL_ERROR', 'status=' + r.status);
+check('MODEL_ERROR detail carries the full Gemini error body', (r.json.detail || '').indexOf('models/gemini-3.5-flash is not found') !== -1 && (r.json.detail || '').indexOf('gemini-3.5-flash-lite') !== -1, String(r.json.detail).slice(0, 200));
+fetchBehaviour = null;
+
+// A non-404 error (e.g. 400 bad key) is not retried: one call, full body shown.
+let badKeyCalls = 0;
+fetchBehaviour = () => { badKeyCalls++; return new Response(JSON.stringify({ error: { code: 400, message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT' } }), { status: 400, headers: { 'content-type': 'application/json' } }); };
+r = await runSolver({ env: { GEMINI_API_KEY: 'bad-key' }, body: { input: { question: 'Q?' } } });
+check('400 from Gemini is not retried and surfaces the full body', badKeyCalls === 1 && r.status === 502 && (r.json.detail || '').indexOf('API key not valid') !== -1, 'calls=' + badKeyCalls + ' status=' + r.status);
+fetchBehaviour = null;
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
