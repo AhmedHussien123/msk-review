@@ -66,7 +66,9 @@ try {
 } catch (e) {
   check('worker/src/index.js parses', false, String(e.message).slice(0, 120));
 }
-check('worker handles the phase-5 agents', ['extractor', 'classifier', 'source-reviewer'].every((id) => workerSrc.includes("'" + id + "'") || workerSrc.includes('"' + id + '"')));
+check('worker handles all 7 agents', ['extractor', 'classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter'].every((id) => workerSrc.includes("'" + id + "'") || workerSrc.includes('"' + id + '"') || workerSrc.includes(id)));
+check('worker has no NOT_IMPLEMENTED_YET gate left', !workerSrc.includes('NOT_IMPLEMENTED_YET'));
+check('worker routes the general-reviewer brief to Muse (no model call)', workerSrc.includes('General Reviewer is Muse') && workerSrc.includes('general-reviewer'));
 check('worker enforces the confidence rule', workerSrc.includes('applyConfidenceRule') && workerSrc.includes('confidenceThreshold'));
 check('worker enforces the emergency stop', workerSrc.includes('agentStopped') && workerSrc.includes('disabledAgents'));
 check('worker validates audit entries (reason required)', workerSrc.includes('validateAuditEntry') && workerSrc.includes('reason is required'));

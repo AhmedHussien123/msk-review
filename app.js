@@ -1139,6 +1139,8 @@
       try { if (typeof s.onComments === 'function') s.onComments(function (entries) { mergeComments(entries); }); } catch (e) {}
       try { if (typeof s.onRoles === 'function') s.onRoles(function (entries) { mergeRoles(entries); }); } catch (e) {}
       try { if (typeof s.onInvites === 'function') s.onInvites(function (entries) { mergeInvites(entries); }); } catch (e) {}
+      try { if (typeof s.onAgentFlags === 'function') s.onAgentFlags(function (entries) { mergeAgentFlags(entries); }); } catch (e) {}
+      try { if (typeof s.onAudit === 'function') s.onAudit(function (entries) { mergeAudit(entries); }); } catch (e) {}
       return;
     }
     identityTries++;
@@ -1336,6 +1338,187 @@
     }).join('');
   }
 
+
+  /* ---------- agent company UI: pipeline board, agents view, audit log (brainstorm phase 6) ----------
+   * The site side of the agent company (docs/agents.md). The registry
+   * below is an embedded copy of agents/agents.json (the worker's source
+   * of truth) — keep stage/job/threshold in sync when the registry
+   * changes. Per-question pipeline state lives on the question itself
+   * (q.pipeline = {stage, agent, confidence, ts}) and is part of /bank,
+   * so it syncs with the bank. The audit log is a Firebase sibling node
+   * /audit (never inside /bank): every agent decision with its reason.
+   * The emergency stop is a per-agent enabled flag (Firebase
+   * /agentFlags), toggled by the admin only; a stopped agent's work is
+   * routed to a human, the rest of the pipeline keeps running. */
+  var AGENTS_UI = [
+    { id: 'extractor', name: 'المستخرج', nameEn: 'Extractor', stage: 1, job: 'يقرأ الـ PDF ويطلع الأسئلة الخام بس — من غير حل ولا تصنيف ولا تعديل.', permissions: 'read-only', confidenceThreshold: 70 },
+    { id: 'classifier', name: 'فاحص التصنيف', nameEn: 'Classification checker', stage: 2, job: 'يتأكد أن السؤال UL ولا LL وأي شابتر من الـ 15 — يصحح أو يعلّم «محتاج قرار بشري».', permissions: 'suggest', confidenceThreshold: 70 },
+    { id: 'source-reviewer', name: 'مراجع المصدر والتكرار', nameEn: 'Source/Duplicate reviewer', stage: 3, job: 'يسجل نوع المصدر، يربط التكرار بأصله، ويعلّم المشبوه: منهج قديم؟ صياغة مشوهة؟ اختيار ناقص؟', permissions: 'suggest', confidenceThreshold: 70 },
+    { id: 'solver', name: 'الحلّال', nameEn: 'Solver', stage: 4, job: 'يحل الأسئلة اللي من غير إجابة ويتحقق من الإجابات الموجودة مقابل المنهج — يوصّي بالاعتماد، ولا يعتمد أبدًا.', permissions: 'recommend-approve', confidenceThreshold: 75 },
+    { id: 'skeptic', name: 'المشكك', nameEn: 'Skeptic', stage: 5, job: 'بعد الحلّال وقبل المراجع العام: يحاول يكسر السؤال — إجابتين صح؟ صياغة ملتبسة؟ اختيار مش منطقي؟', permissions: 'suggest', confidenceThreshold: 70 },
+    { id: 'general-reviewer', name: 'المراجع العام', nameEn: 'General Reviewer', stage: 6, job: 'Muse / زعتر — يراجع شغل كل الوكلاء اللي قبله، ويرجّع الغلط لصاحبه، والتوصية النهائية للفريق ود. عمر.', permissions: 'recommend-approve', confidenceThreshold: 80 },
+    { id: 'reporter', name: 'المُبلِّغ', nameEn: 'Reporter', stage: 7, job: 'يكتب تقرير كل دفعة: كام دخل واتقبل واترفض وليه، التكرارات، المشبوه، مين عمل إيه.', permissions: 'read-only', confidenceThreshold: 0 }
+  ];
+  var PIPELINE_STAGES = [
+    { id: 'extracted', label: 'استخراج' },
+    { id: 'classified', label: 'تصنيف' },
+    { id: 'source-checked', label: 'مصدر وتكرار' },
+    { id: 'solved', label: 'حل' },
+    { id: 'skeptic-checked', label: 'مشكك' },
+    { id: 'review', label: 'مراجعة عامة' },
+    { id: 'reported', label: 'تقرير' },
+    { id: 'done', label: 'تم' }
+  ];
+  var PIPELINE_LABEL = {};
+  PIPELINE_STAGES.forEach(function (s) { PIPELINE_LABEL[s.id] = s.label; });
+  var AGENT_FLAGS_KEY = 'msk-review-agents-v1';
+  var AUDIT_KEY = 'msk-review-audit-v1';
+  var AUDIT_MAX = 200;
+  var agentFlags = {};
+  var audit = [];
+  function loadAgentFlags() {
+    try { var raw = localStorage.getItem(AGENT_FLAGS_KEY); var o = raw ? JSON.parse(raw) : {}; agentFlags = (o && typeof o === 'object') ? o : {}; }
+    catch (e) { agentFlags = {}; }
+  }
+  function saveAgentFlags() {
+    try { localStorage.setItem(AGENT_FLAGS_KEY, JSON.stringify(agentFlags)); } catch (e) { /* storage full/blocked */ }
+  }
+  function isAgentEnabled(id) { return agentFlags[id] !== false; }
+  function pushAgentFlagRemote(id, enabled) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushAgentFlag === 'function') { try { s.pushAgentFlag(id, enabled); } catch (e) {} }
+  }
+  function mergeAgentFlags(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.id || typeof e.enabled !== 'boolean') return;
+      if (agentFlags[e.id] !== e.enabled) { agentFlags[e.id] = e.enabled; changed = true; }
+    });
+    if (changed) { saveAgentFlags(); renderAgents(); }
+  }
+  function setAgentEnabled(id, enabled) {
+    if (!canDo('agents')) { toast('إيقاف/تشغيل الوكلاء للأدمن بس.'); return false; }
+    var a = AGENTS_UI.find(function (x) { return x.id === id; });
+    if (!a) return false;
+    agentFlags[id] = !!enabled;
+    saveAgentFlags();
+    pushAgentFlagRemote(id, !!enabled);
+    logActivity(enabled ? 'شغّل وكيل' : 'أوقف وكيل (طوارئ)', a.name + ' — ' + (enabled ? 'رجع للخط' : 'شغله بيتحول للبشري لحد ما يتصلح'));
+    renderAgents();
+    return true;
+  }
+  function loadAudit() {
+    try { var raw = localStorage.getItem(AUDIT_KEY); var a = raw ? JSON.parse(raw) : []; audit = Array.isArray(a) ? a : []; }
+    catch (e) { audit = []; }
+  }
+  function saveAudit() {
+    try { localStorage.setItem(AUDIT_KEY, JSON.stringify(audit.slice(0, AUDIT_MAX))); } catch (e) { /* storage full/blocked */ }
+  }
+  function pushAuditRemote(entry) {
+    var s = window.MSK_SYNC;
+    if (s && typeof s.pushAudit === 'function') { try { s.pushAudit(entry); } catch (e) {} }
+  }
+  function logAudit(entry) {
+    // Every agent decision is recorded WITH its reason — an entry without
+    // a reason, a valid decision, or a 0-100 confidence is refused.
+    if (!entry || !entry.qid) return false;
+    var known = AGENTS_UI.some(function (x) { return x.id === entry.agent; });
+    if (!known) return false;
+    if (['accept', 'reject', 'return', 'human'].indexOf(entry.decision) === -1) return false;
+    if (!entry.reason || !String(entry.reason).trim()) return false;
+    if (typeof entry.confidence !== 'number' || entry.confidence < 0 || entry.confidence > 100) return false;
+    var row = {
+      id: 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      qid: entry.qid, agent: entry.agent, decision: entry.decision,
+      reason: String(entry.reason).trim(), confidence: entry.confidence,
+      time: nowTime(), ts: Date.now()
+    };
+    audit.unshift(row);
+    if (audit.length > AUDIT_MAX) audit.length = AUDIT_MAX;
+    saveAudit();
+    pushAuditRemote(row);
+    renderAgents();
+    return true;
+  }
+  function mergeAudit(entries) {
+    if (!Array.isArray(entries)) return;
+    var changed = false;
+    entries.forEach(function (e) {
+      if (!e || !e.qid || !e.agent || !e.reason) return;
+      var dup = null;
+      audit.forEach(function (a) { if (a.id === e.id || (a.ts === e.ts && a.qid === e.qid && a.agent === e.agent && a.reason === e.reason)) dup = a; });
+      if (dup) {
+        if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
+        return;
+      }
+      audit.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), qid: e.qid, agent: e.agent, decision: e.decision || 'human', reason: e.reason, confidence: typeof e.confidence === 'number' ? e.confidence : 0, time: e.time || '', ts: e.ts || 0 });
+      changed = true;
+    });
+    if (changed) {
+      audit.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+      if (audit.length > AUDIT_MAX) audit.length = AUDIT_MAX;
+      saveAudit();
+      renderAgents();
+    }
+    backfillAudit();
+  }
+  function backfillAudit() {
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.pushAudit !== 'function') return;
+    audit.forEach(function (a) {
+      if (a.id && a.id.charAt(0) === 'u') {
+        try { s.pushAudit({ qid: a.qid, agent: a.agent, decision: a.decision, reason: a.reason, confidence: a.confidence, time: a.time, ts: a.ts }); } catch (e) {}
+      }
+    });
+  }
+  function setPipeline(qid, stage, agent, confidence) {
+    var q = state.questions.find(function (x) { return x.qid === qid; });
+    if (!q || !PIPELINE_LABEL[stage]) return false;
+    q.pipeline = { stage: stage, agent: agent || '', confidence: typeof confidence === 'number' ? confidence : 0, ts: Date.now() };
+    saveState();
+    renderPipeline();
+    return true;
+  }
+  function renderPipeline() {
+    var box = $('pipelineBoard');
+    if (!box) return;
+    var counts = {};
+    var notStarted = 0;
+    state.questions.forEach(function (q) {
+      var st = q.pipeline && q.pipeline.stage;
+      if (st && PIPELINE_LABEL[st]) counts[st] = (counts[st] || 0) + 1;
+      else notStarted++;
+    });
+    box.innerHTML = PIPELINE_STAGES.map(function (s) {
+      return '<span class="chip plain">' + s.label + ' · ' + (counts[s.id] || 0) + '</span>';
+    }).join(' ') + (notStarted ? ' <span class="chip amber">لسه ما دخلتش الخط · ' + notStarted + '</span>' : '');
+  }
+  var AUDIT_DECISION_LABEL = { accept: 'قبل', reject: 'رفض', return: 'رجّع', human: 'للبشري' };
+  function renderAgents() {
+    var list = $('agentsList');
+    if (list) {
+      var admin = canDo('agents');
+      list.innerHTML = AGENTS_UI.map(function (a) {
+        var on = isAgentEnabled(a.id);
+        return '<div class="log-row"><span class="log-av" style="background:' + (on ? '#177245' : '#b3372c') + '">' + a.stage + '</span>' +
+          '<span class="lg-main"><b>' + esc(a.name) + '</b> <span style="color:var(--ink2)">(' + esc(a.nameEn) + ')</span> — ' + esc(a.job) +
+          '<span class="lg-detail">ثقة دنيا: ' + a.confidenceThreshold + '% · صلاحية: ' + esc(a.permissions) + (on ? '' : ' · <b>موقوف (طوارئ)</b>') + '</span></span>' +
+          '<button type="button" class="btn small" data-agent-toggle="' + a.id + '"' + (admin ? '' : ' disabled') + '>' + (on ? '⏸ إيقاف' : '▶ تشغيل') + '</button></div>';
+      }).join('') +
+      '<p class="hint" style="margin-top:8px">زرار الطوارئ للأدمن بس: إيقاف وكيل بيحوّل شغله للبشري من غير ما يوقف باقي الخط، وبيتسجّل في سجل المراجعين. الـ Worker نفسه لسه مش منشور (محتاج حساب Cloudflare + مفتاح Gemini من إنسان — شوف worker/README.md).</p>';
+    }
+    var log = $('auditLog');
+    if (log) {
+      log.innerHTML = audit.length ? audit.map(function (a) {
+        var ag = AGENTS_UI.find(function (x) { return x.id === a.agent; });
+        return '<div class="log-row"><span class="log-av" style="background:' + avColor(a.agent) + '">' + esc((ag ? ag.name : a.agent).trim().charAt(0)) + '</span>' +
+          '<span class="lg-main"><b>' + esc(ag ? ag.name : a.agent) + '</b> — ' + esc(AUDIT_DECISION_LABEL[a.decision] || a.decision) + ' <span class="mono" dir="ltr">' + esc(a.qid) + '</span> · ثقة ' + a.confidence + '%' +
+          '<span class="lg-detail">' + esc(a.reason) + '</span></span>' +
+          '<span class="lg-time">' + esc(a.time) + '</span></div>';
+      }).join('') : '<div class="empty">لسه مفيش قرارات وكلاء متسجلة — كل قرار هيتسجل هنا بسببه وثقته.</div>';
+    }
+  }
   /* ---------- automatic local backup snapshots ----------
    * Before any destructive action (reset / backup import / snapshot
    * restore) a snapshot of the CURRENT bank is forced, and every save
@@ -1895,6 +2078,7 @@
       });
     }
     renderReviewerProgress();
+    renderPipeline();
     // Chapter bars: ready / total per chapter, in Dr Omar's chapter order.
     var groups = {};
     state.questions.forEach(function (q) {
@@ -1974,7 +2158,7 @@
     var si = $('searchInput');
     if (si && si.value !== searchTerm) si.value = searchTerm;
   }
-  var VIEW_TITLES = { dashboard: 'لوحة المتابعة', review: 'مراجعة الأسئلة', duplicates: 'مجموعات التكرار', report: 'تقرير التعديلات', import: 'استيراد PDF', trash: 'سلة المهملات', guide: 'ابدأ من هنا', profile: 'بروفايل المراجع' };
+  var VIEW_TITLES = { dashboard: 'لوحة المتابعة', review: 'مراجعة الأسئلة', duplicates: 'مجموعات التكرار', report: 'تقرير التعديلات', import: 'استيراد PDF', trash: 'سلة المهملات', guide: 'ابدأ من هنا', profile: 'بروفايل المراجع', agents: 'شركة الوكلاء' };
   /* ---------- Focus mode (mobile review) ---------- */
   // One question filling the screen, a big approve button, filters behind
   // a single button. Default: ON on small screens, OFF on desktop; the
@@ -2012,6 +2196,7 @@
     if (view === 'dashboard') renderDashboard();
     if (view === 'duplicates') renderDupView();
     if (view === 'profile') renderProfile();
+    if (view === 'agents') renderAgents();
     applyFocusMode();
   }
   function jumpToQid(qid) {
@@ -2731,6 +2916,13 @@
       case 'fixFromEdit': openEdit(); break;
       case 'fixFromDup': { var cq = filteredQuestions()[currentIndex]; if (cq && isActiveDup(cq)) { dupHighlightGid = cq.duplicateGroup; showView('duplicates'); renderAll(); } break; }
     }
+  });
+  var al = $('agentsList');
+  if (al) al.addEventListener('click', function (e) {
+    var b = e.target && e.target.closest ? e.target.closest('[data-agent-toggle]') : null;
+    if (!b || b.disabled) return;
+    var id = b.getAttribute('data-agent-toggle');
+    setAgentEnabled(id, !isAgentEnabled(id));
   });
   $('firstUnapprovedBtn').addEventListener('click', function () {
     // Go to the first unapproved question in the whole bank (not just
@@ -3482,6 +3674,7 @@
     q.lastEditedBy = q.lastEditedBy || '';
     q.dupDecidedBy = q.dupDecidedBy || '';
     q.heldOut = !!q.heldOut;
+    q.pipeline = q.pipeline || null;
     q.limb = (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL';
     q.approved = false; // imported questions always start unapproved (manual approval only)
     q.approvedBy = '';
@@ -3755,6 +3948,11 @@
     _testCreateInvite: createInvite,
     _testJoinInvite: joinWithInvite,
     _testRoleOf: roleOf,
+    _testSetPipeline: setPipeline,
+    _testLogAudit: logAudit,
+    _testSetAgentEnabled: setAgentEnabled,
+    _testIsAgentEnabled: isAgentEnabled,
+    _testAgentsList: function () { return AGENTS_UI; },
     _testAddComment: addComment,
     // Test hook: log out and clear the session (reviewer, activity,
     // requests) WITHOUT wiping the stored PIN bindings — a real logout
@@ -3791,6 +3989,8 @@
   loadActivity();
   loadComments();
   loadInvites();
+  loadAgentFlags();
+  loadAudit();
   var hm = (window.location.hash || '').match(/#invite=([A-Z0-9]+)/i);
   if (hm) pendingInviteCode = hm[1].toUpperCase();
   loadPinReqs();
