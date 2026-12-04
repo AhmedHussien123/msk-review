@@ -12,11 +12,21 @@
  *   /reviewers/{name}: { pinHash: <SHA-256 hex of the 4-digit PIN>, updatedAt }
  *   /activity/{pushKey}: { by, what, detail, time, ts, type, qid }
  *   /pinResetRequests/{pushKey}: { name, time, ts, resolved }
+ *   /agent-runs/{pushKey}: { time, ts, agent, qid, decision, confidence,
+ *     reason, provider, model, serverMs, usage } — admin-only by the
+ *     rules (admin UID in /admins); never any key or token.
  * Rules (saved in the Firebase console, NOT in this repo):
  *   {".read": true, ".write": "auth != null && newData.exists()"}
  * — anyone can read; only signed-in (anonymous) users can write; a write
  * of null (a delete) is rejected, so "delete" in the app always means
  * "move to trash", never a real delete.
+ * The run log is the exception: /agent-runs is readable/writable only
+ * when auth != null && root.child('admins').child(auth.uid).exists()
+ * (rules applied in the console; the /admins node itself is closed to
+ * client reads/writes). The admin signs in below with a real Firebase
+ * Auth account (email/password) so auth.uid is that stable UID — the
+ * anonymous sign-in gives every visitor an auth, so it cannot tell
+ * the admin apart.
  *
  * Writes are last-writer-wins on the whole /bank object. The Firebase SDK
  * queues writes made while offline and sends them on reconnect.
@@ -88,31 +98,64 @@
       return;
     }
 
-    // --- anonymous sign-in (required for writes by the RTDB rules) ---
-    var user;
+    // --- sign-in: keep a persisted real (email) admin session if there
+    // is one; otherwise sign in anonymously (required for writes by the
+    // RTDB rules). Signing in anonymously unconditionally would clobber
+    // a persisted admin session on every reload and the stable admin
+    // UID would be lost, so wait for the first auth-state event (with
+    // a short timeout) before deciding. ---
+    var user = null;
     try {
-      var cred = await fbAuth.signInAnonymously(auth);
-      user = cred.user;
-    } catch (e) {
-      var code = (e && e.code) || '';
-      if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
-        setStatus({
-          mode: 'error',
-          message: 'تسجيل الدخول المجهول (Anonymous) غير مفعّل في Firebase — فعّله من Firebase Console > Authentication > Sign-in method > Anonymous، ثم أعد تحميل الصفحة. حتى ذلك الحين، التغييرات محفوظة محليًا فقط.'
-        });
-      } else {
-        setStatus({ mode: 'local-only', message: 'تعذر تسجيل الدخول للمزامنة (' + code + ') — تعمل محليًا فقط.' });
+      user = await new Promise(function (resolve) {
+        var done = false;
+        var unsub = null;
+        try {
+          unsub = fbAuth.onAuthStateChanged(auth, function (u) {
+            if (done) return; done = true;
+            try { if (unsub) unsub(); } catch (e) {}
+            resolve(u);
+          });
+        } catch (e) { resolve(auth.currentUser || null); return; }
+        setTimeout(function () {
+          if (done) return; done = true;
+          try { if (unsub) unsub(); } catch (e) {}
+          resolve(auth.currentUser || null);
+        }, 2000);
+      });
+    } catch (e) { user = auth.currentUser || null; }
+    if (!user) {
+      try {
+        var cred = await fbAuth.signInAnonymously(auth);
+        user = cred.user;
+      } catch (e) {
+        var code = (e && e.code) || '';
+        if (code === 'auth/operation-not-allowed' || code === 'auth/admin-restricted-operation') {
+          setStatus({
+            mode: 'error',
+            message: 'تسجيل الدخول المجهول (Anonymous) غير مفعّل في Firebase — فعّله من Firebase Console > Authentication > Sign-in method > Anonymous، ثم أعد تحميل الصفحة. حتى ذلك الحين، التغييرات محفوظة محليًا فقط.'
+          });
+        } else {
+          setStatus({ mode: 'local-only', message: 'تعذر تسجيل الدخول للمزامنة (' + code + ') — تعمل محليًا فقط.' });
+        }
+        return;
       }
-      return;
     }
 
     var uid = user.uid;
+    var adminAuth = !user.isAnonymous;
+    var adminEmail = (!user.isAnonymous && user.email) || null;
     var bankRef = fbDb.ref(db, BANK_PATH);
 
     // Expose the push hook app.js calls (debounced) after every local change.
     window.MSK_SYNC = {
       uid: uid,
       ready: true,
+      // Admin identity: true only when signed in with a real Firebase
+      // Auth account (email/password) via signInAdmin() below — the
+      // anonymous sign-in above gives every visitor an auth, so it
+      // cannot identify the admin. Updated on sign-in/sign-out.
+      adminAuth: adminAuth,
+      adminEmail: adminEmail,
       pushBank: function (bank) {
         var payload = {
           questions: bank.questions || [],
@@ -240,6 +283,60 @@
       },
       resolvePinRequest: function (key) {
         return fbDb.update(fbDb.ref(db, 'pinResetRequests/' + key), { resolved: true });
+      },
+      // --- agent run log (Phase 1): admin-only by the rules ---
+      // pushAgentRun writes one run entry (never any key or token —
+      // app.js only passes response fields). onAgentRuns subscribes
+      // (limit 100); a denied read surfaces PERMISSION_DENIED to the
+      // error callback instead of breaking the page.
+      pushAgentRun: function (entry) {
+        var r = fbDb.push(fbDb.ref(db, 'agent-runs'));
+        return fbDb.set(r, entry).then(function () { return r.key; });
+      },
+      onAgentRuns: function (cb, onError) {
+        fbDb.onValue(fbDb.query(fbDb.ref(db, 'agent-runs'), fbDb.limitToLast(100)), function (snap) {
+          var val = snap.val() || {};
+          cb(Object.keys(val).map(function (k) {
+            var e = val[k] || {};
+            e.id = k;
+            return e;
+          }));
+        }, function (err) { if (typeof onError === 'function') onError(err); });
+      },
+      // Admin sign-in with a real Firebase Auth account (email +
+      // password): auth.uid becomes the stable UID the /agent-runs
+      // rules check against /admins. The anonymous session is replaced
+      // (its UID was ephemeral). The app is notified via
+      // onAdminAuthChanged so it can (re-)subscribe to /agent-runs.
+      signInAdmin: function (email, password) {
+        return fbAuth.signInWithEmailAndPassword(auth, email, password).then(function (cred) {
+          uid = cred.user.uid;
+          adminAuth = true;
+          adminEmail = cred.user.email || email;
+          window.MSK_SYNC.uid = uid;
+          window.MSK_SYNC.adminAuth = true;
+          window.MSK_SYNC.adminEmail = adminEmail;
+          var a = app();
+          if (a && typeof a.onAdminAuthChanged === 'function') { try { a.onAdminAuthChanged(); } catch (e) {} }
+          return true;
+        });
+      },
+      // Sign out of the admin account and back to anonymous sign-in,
+      // so normal reviewing keeps working with a fresh anonymous UID.
+      signOutAdmin: function () {
+        return fbAuth.signOut(auth).then(function () {
+          return fbAuth.signInAnonymously(auth);
+        }).then(function (cred) {
+          uid = cred.user.uid;
+          adminAuth = false;
+          adminEmail = null;
+          window.MSK_SYNC.uid = uid;
+          window.MSK_SYNC.adminAuth = false;
+          window.MSK_SYNC.adminEmail = null;
+          var a = app();
+          if (a && typeof a.onAdminAuthChanged === 'function') { try { a.onAdminAuthChanged(); } catch (e) {} }
+          return true;
+        });
       }
     };
 

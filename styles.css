@@ -196,6 +196,25 @@
       /* ---------- Reviewers log ---------- */
       .log-row{ display:flex; gap:11px; padding:10px 0; border-bottom:1px dashed var(--line); align-items:flex-start; }
       .log-row:last-child{ border-bottom:0; }
+      /* A hidden nav button must really disappear: .nav button sets
+       * display:flex, which beats the UA [hidden] rule. Same for the
+       * dashboard shortcut to the admin-only agents view. */
+      .nav button[hidden], [data-goto="agents"][hidden]{ display:none; }
+
+      /* ---------- agent health header + run log (Phase 1) ---------- */
+      .health{ display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:10px 12px; border:1px solid var(--line); border-radius:11px; margin-bottom:12px; }
+      .health .hint{ margin:0; flex:1; min-width:200px; }
+      .health-dot{ flex:none; width:10px; height:10px; border-radius:50%; background:var(--ink3); }
+      .health-ok{ border-color:var(--green); }
+      .health-ok .health-dot{ background:var(--green); }
+      .health-error{ border-color:var(--red); }
+      .health-error .health-dot{ background:var(--red); }
+      .health-checking .health-dot{ background:var(--amber); }
+      .run-row{ border-bottom:1px dashed var(--line); padding:8px 0; }
+      .run-row:last-child{ border-bottom:0; }
+      .run-row summary{ cursor:pointer; font-size:13.5px; }
+      .run-detail{ color:var(--ink2); font-size:12.5px; padding-top:4px; }
+      .run-detail .lg-detail{ margin-top:2px; }
       .log-av{ flex:none; width:32px; height:32px; border-radius:50%; display:grid; place-items:center; color:#fff; font-weight:700; font-size:13.5px; }
       .log-row .lg-main{ flex:1; min-width:0; font-size:13.5px; }
       .log-row .lg-detail{ display:block; color:var(--ink2); font-size:12.5px; }
