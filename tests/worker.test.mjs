@@ -27,6 +27,9 @@ const seenUrls = [];
 let fetchBehaviour = null; // optional (url) => Response, set by individual checks
 const realFetch = globalThis.fetch;
 function geminiOk() {
+  return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"answer":"A","reason":"curriculum supports it","confidence":90}' }] } }], usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 45, totalTokenCount: 165 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+}
+function geminiOkNoUsage() {
   return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"answer":"A","reason":"curriculum supports it","confidence":90}' }] } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 function gemini404(model) {
@@ -57,6 +60,18 @@ let r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input:
 check('env GEMINI_API_KEY works with no body key', r.status === 200 && r.json.decision === 'ok' && r.json.confidence === 90, 'status=' + r.status);
 check('env key is the one sent to Gemini', seenKeys[0] === 'env-key-123', String(seenKeys[0]));
 
+// 1b. Run trace (Phase 1): the /run response carries provider, the
+// model actually used, server-side time, and token counts from Gemini
+// usageMetadata — so the site can log the full trace.
+check('run response carries provider gemini', r.json.provider === 'gemini', String(r.json.provider));
+check('run response carries the model actually used', r.json.model === 'gemini-3.5-flash', String(r.json.model));
+check('run response carries serverMs as a number', typeof r.json.serverMs === 'number' && r.json.serverMs >= 0, String(r.json.serverMs));
+check('run response maps usageMetadata to prompt/completion/total', r.json.usage && r.json.usage.prompt === 120 && r.json.usage.completion === 45 && r.json.usage.total === 165, JSON.stringify(r.json.usage));
+fetchBehaviour = () => geminiOkNoUsage();
+r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('run response carries usage null when Gemini omits usageMetadata', r.status === 200 && r.json.usage === null, JSON.stringify(r.json.usage));
+fetchBehaviour = null;
+
 // 2. header key works with no body key and no env.
 seenKeys.length = 0;
 r = await runSolver({ headers: { 'x-gemini-key': 'header-key-456' }, body: { input: { question: 'Q?' } } });
@@ -80,6 +95,8 @@ check('no key means no Gemini call', seenKeys.length === 0, String(seenKeys.leng
 const briefReq = new Request('http://localhost/run/general-reviewer', { method: 'POST', headers: { 'content-type': 'application/json', 'x-worker-token': 'test-worker-token', 'cf-connecting-ip': '127.0.0.2' }, body: JSON.stringify({ input: { question: {}, decisions: [] } }) });
 const briefRes = await worker.fetch(briefReq, { WORKER_TOKEN: 'test-worker-token' });
 check('general-reviewer works with no Gemini key (worker token still required)', briefRes.status === 200, 'status=' + briefRes.status);
+const briefJson = await briefRes.json();
+check('general-reviewer trace: provider gemini, model null, usage null, serverMs present', briefJson.provider === 'gemini' && briefJson.model === null && briefJson.usage === null && typeof briefJson.serverMs === 'number' && briefJson.serverMs >= 0, JSON.stringify({ provider: briefJson.provider, model: briefJson.model, usage: briefJson.usage, serverMs: briefJson.serverMs }));
 
 // 6. CORS: the site origin gets the allow headers on every response
 // (including preflight and errors); any other origin gets none.
@@ -133,6 +150,7 @@ fetchBehaviour = (url) => String(url).indexOf('gemini-3.5-flash:generateContent'
 seenUrls.length = 0;
 r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
 check('404 on the primary model retries with gemini-3.5-flash-lite and succeeds', r.status === 200 && r.json.decision === 'ok', 'status=' + r.status);
+check('fallback run reports the fallback model actually used', r.json.model === 'gemini-3.5-flash-lite', String(r.json.model));
 check('fallback URL was actually called', seenUrls.some((u) => u.indexOf('models/gemini-3.5-flash-lite:generateContent') !== -1), seenUrls.join(' | '));
 fetchBehaviour = null;
 

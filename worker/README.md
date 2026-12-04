@@ -18,7 +18,7 @@ Endpoints:
 |---|---|
 | `GET /` | Service status + agent list + pipeline stages |
 | `GET /agents` | Full registry (stages, thresholds, permissions) |
-| `POST /run/:agent` | Run one agent on one input. Requires the shared run token (see below). Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. Rate-limited: 30 calls per minute per IP. |
+| `POST /run/:agent` | Run one agent on one input. Requires the shared run token (see below). Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. Run trace (Phase 1): every decision response also carries `provider` (`gemini`), `model` (the model actually used — primary or fallback), `serverMs` (server-side time around the model call) and `usage` (`{prompt, completion, total}` from Gemini `usageMetadata`, or `null`). The general-reviewer returns `model: null`, `usage: null` and a small `serverMs` (no model call). Rate-limited: 30 calls per minute per IP. |
 | `POST /audit` | Validates one audit-log entry shape (the caller persists it to Firebase `/audit`). |
 
 ## Gemini model

@@ -154,7 +154,14 @@ async function callGeminiWithModel(apiKey, prompt, model) {
     throw new Error('Gemini returned non-JSON for model ' + model + ': ' + bodyText.slice(0, 500));
   }
   var text = (((data.candidates || [])[0] || {}).content || {}).parts || [];
-  return text.map(function (p) { return p.text || ''; }).join('');
+  // Token counts only, never the key: usageMetadata carries counts,
+  // and the run log records counts, never credentials.
+  var um = data.usageMetadata || null;
+  var usage = null;
+  if (um && typeof um.promptTokenCount === 'number' && typeof um.candidatesTokenCount === 'number' && typeof um.totalTokenCount === 'number') {
+    usage = { prompt: um.promptTokenCount, completion: um.candidatesTokenCount, total: um.totalTokenCount };
+  }
+  return { text: text.map(function (p) { return p.text || ''; }).join(''), model: model, usage: usage };
 }
 
 async function callGemini(apiKey, prompt) {
@@ -288,8 +295,10 @@ function checkRateLimit(request) {
 }
 
 async function runAgent(agent, body, apiKey) {
+  var started = Date.now();
+  var serverMs = function () { return Date.now() - started; };
   if (agentStopped(agent, body)) {
-    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0 }, 423);
+    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0, provider: 'gemini', model: null, serverMs: serverMs(), usage: null }, 423);
   }
   // General Reviewer is Muse — the review happens in the Muse loop,
   // not in the worker. The worker prepares the brief (question + all
@@ -301,7 +310,7 @@ async function runAgent(agent, body, apiKey) {
       priorDecisions: (body && body.input && body.input.decisions) || [],
       decisionMemoryNote: 'Consult agents/decision-memory.json rules before recommending. Final approval is human (team + Dr Omar).'
     };
-    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'General Reviewer is Muse — the review happens in the Muse loop, not in the worker. Brief prepared.', confidence: 100, result: { brief: brief } });
+    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'General Reviewer is Muse — the review happens in the Muse loop, not in the worker. Brief prepared.', confidence: 100, result: { brief: brief }, provider: 'gemini', model: null, serverMs: serverMs(), usage: null });
   }
   if (!apiKey) {
     return json({ error: 'NO_API_KEY', agent: agent.id, detail: 'No Gemini API key was supplied. Supply one per batch as body apiKey or the x-gemini-key header, or set GEMINI_API_KEY as a Worker secret — it is never stored in the repo.' }, 503);
@@ -309,15 +318,25 @@ async function runAgent(agent, body, apiKey) {
   var promptFn = PROMPTS[agent.id];
   if (!promptFn) return json({ error: 'NO_PROMPT', agent: agent.id }, 500);
   try {
-    var text = await callGemini(apiKey, promptFn(body.input || {}));
-    var parsed = parseModelJson(text);
+    var call = await callGemini(apiKey, promptFn(body.input || {}));
+    var parsed = parseModelJson(call.text);
     var decision = {
       decision: parsed.needsHuman ? 'human' : 'ok',
       reason: parsed.reason || '',
       confidence: typeof parsed.confidence === 'number' ? parsed.confidence : 0,
       result: parsed
     };
-    return json(applyConfidenceRule(agent, decision));
+    // Run trace (Phase 1 observability): the response carries the
+    // provider, the model actually used (primary or fallback), the
+    // server-side time and the token counts, so the site can log the
+    // full trace without a second call. Additive only — older callers
+    // read the same decision fields as before.
+    var out = applyConfidenceRule(agent, decision);
+    out.provider = 'gemini';
+    out.model = call.model;
+    out.serverMs = serverMs();
+    out.usage = call.usage;
+    return json(out);
   } catch (err) {
     return json({ error: 'MODEL_ERROR', agent: agent.id, detail: String((err && err.message) || err) }, 502);
   }
