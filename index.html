@@ -34,11 +34,12 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
         </div>
       </div>
     </div>
+    <button class="menu-toggle" id="menuToggle" type="button" aria-expanded="false" aria-controls="sideNav"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>القايمة</button>
     <nav class="nav" id="sideNav" aria-label="التنقل">
       <button data-view="dashboard" class="active" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>لوحة المتابعة</button>
       <button data-view="review" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>مراجعة الأسئلة<span class="badge" id="navPending" hidden></span></button>
       <button data-view="duplicates" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>مجموعات التكرار<span class="badge" id="navDup" hidden></span></button>
-      <button data-view="agents" type="button">شركة الوكلاء</button>
+      <button data-view="agents" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="5" y="8" width="14" height="10" rx="2.5"/><path d="M12 8V4.5M8.5 13h.01M15.5 13h.01M9.5 16h5"/></svg>شركة الوكلاء</button>
       <button data-view="report" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>تقرير التعديلات</button>
       <button data-view="import" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/></svg>استيراد PDF</button>
       <button data-view="trash" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>سلة المهملات<span class="badge" id="navTrash" hidden></span></button>
@@ -77,7 +78,7 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
         <div class="stats">
           <div class="stat hero">
             <div class="lbl">جاهز للتصدير إلى Word</div>
-            <div class="num"><span id="readyNum">0</span> <span style="font-size:17px; color:#a9c2dd">من <span id="totalNum">0</span></span></div>
+            <div class="num"><span id="readyNum">0</span> <span style="font-size:17px; color:#A8D8CF">من <span id="totalNum">0</span></span></div>
             <div class="progress"><i id="progressBar" style="width:0%"></i></div>
             <div class="sub" id="progressText" style="color:#c8d9ec"></div>
           </div>
@@ -253,17 +254,126 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
            app.js, and showView('agents') redirects non-admins away.
            UI hiding is presentation only — the real protection of the
            run log is the Firebase rules on /agent-runs (admin UID). -->
+      <!-- ===== Agents (شركة الوكلاء — تصميم فحمي وتركوازي) ===== -->
       <section class="view" id="view-agents">
-        <div class="card">
-          <h3>شركة الوكلاء</h3>
-          <p class="hint">الوكلاء السبعة بالترتيب — كل وكيل يحط درجة ثقة على شغله، ولو أقل من الحد السؤال يروح للبشري على طول. الاعتماد النهائي بشري دايمًا (الفريق + د. عمر)، ولا وكيل يعتمد أو يحذف.</p>
-          <div class="health health-unknown" id="workerHealth">
-            <span class="health-dot" aria-hidden="true"></span>
-            <span id="workerStatus" class="hint">لم يتم فحص اتصال الـ Worker بعد.</span>
-            <button class="btn small" id="workerCheckBtn" type="button">فحص اتصال الـ Worker</button>
+        <div class="ag-head">
+          <div>
+            <h2>شركة <em>الوكلاء</em></h2>
+            <p>سبعة وكلاء يشتغلوا على بنك الأسئلة بالترتيب، وكل وكيل يحط درجة ثقة على شغله. الاعتماد النهائي بشري دايمًا — الفريق + د. عمر.</p>
           </div>
-          <div id="agentsList"></div>
+          <div class="head-actions">
+            <button class="btn" id="workerCheckBtn" type="button">فحص الاتصال</button>
+            <button class="btn primary" id="pipelineRunBtn" type="button" data-pipeline-run>▶ تشغيل خط الإنتاج كله</button>
+          </div>
         </div>
+        <div class="health health-unknown" id="workerHealth">
+          <span class="health-dot" aria-hidden="true"></span>
+          <span id="workerStatus" class="hint">لم يتم فحص اتصال الـ Worker بعد.</span>
+        </div>
+        <section class="statband" id="agentsStats" aria-label="مؤشرات رئيسية"></section>
+        <section class="card token-panel" aria-label="رمز التشغيل">
+          <div class="panel-head"><h3>رمز التشغيل</h3><span class="ph-sub mono">x-worker-token</span><div class="ph-end"><span class="badge badge-red" id="tokenState">مش متظبط — أي تشغيل هيرجع 401</span></div></div>
+          <div class="token-body">
+            <div class="token-row">
+              <input class="token-input mono" type="password" id="workerTokenInput" placeholder="الصق رمز الـ Worker هنا…" aria-label="رمز التشغيل x-worker-token" autocomplete="off" dir="ltr">
+              <button class="btn primary" type="button" data-worker-token-save>حفظ الرمز</button>
+              <button class="btn" type="button" data-worker-token-clear>مسح</button>
+            </div>
+            <p class="token-note">من غير الرمز ده الأدمن مش هيشغّل أي وكيل من الموقع — الـ Worker بيرفض أي طلب مش شايله (<span class="mono">401 UNAUTHORIZED</span>). الرمز بيتبعت في هيدر <span class="mono">x-worker-token</span> مع كل تشغيلة، وبيفضل على الجهاز ده بس: مش بيتحفظ في الريبو، ومش بيظهر في سجل التشغيل أبدًا.</p>
+          </div>
+        </section>
+        <div class="alert" id="agentsAlert429" role="alert" hidden>
+          <div class="ic">⚠</div>
+          <div>
+            <h3 id="agentsAlert429Title">تشغيل واحد فشل — تجاوز حد الطلبات</h3>
+            <p id="agentsAlert429Text">مش عطل في المفتاح: حد Gemini المجاني 5 طلبات في الدقيقة، والوكلاء اتشغّلوا ورا بعض في نفس اللحظة فآخر واحد اترفض (HTTP 429). الحل الدائم: تشغيل متباعد واحد ورا التاني، أو موزّع تاني (Groq) في المرحلة التانية.</p>
+          </div>
+          <span class="badge badge-red tag">429 — تجاوز الحد</span>
+        </div>
+        <div class="content-grid">
+          <div>
+            <section class="card" aria-label="خط الإنتاج">
+              <div class="panel-head"><h3>خط الإنتاج</h3><span class="ph-sub">ترتيب مرور السؤال على الوكلاء — من الاستخراج لحد التقرير</span></div>
+              <div class="pipe-body">
+                <div class="pipe-track" id="agentsPipeline"></div>
+                <div class="pipe-note" id="agentsPipelineNote"></div>
+              </div>
+            </section>
+            <section class="card sec-gap" aria-label="الوكلاء">
+              <div class="panel-head"><h3>الوكلاء السبعة</h3><span class="ph-sub">دوس على أي وكيل عشان تفلتر سجل التشغيل بتاعه تحت</span></div>
+              <div class="agents" id="agentsList"></div>
+            </section>
+          </div>
+          <aside class="aside">
+            <div class="card">
+              <div class="panel-head"><h3>صحة النظام</h3></div>
+              <div class="health-body" id="agentsHealth"></div>
+            </div>
+            <div class="card">
+              <div class="health-body" style="gap:8px">
+                <h4 style="margin:0;font-size:13.5px;font-weight:800">اختصارات لوحة المفاتيح</h4>
+                <div class="kbd-hint"><kbd>/</kbd> بحث في سجل التشغيل &nbsp;·&nbsp; <kbd>Esc</kbd> مسح الفلاتر والبحث &nbsp;·&nbsp; <kbd>Enter</kbd> على أي كارت وكيل بيفلتر سجله</div>
+                <div class="kbd-hint">الشريط العلوي من أي شاشة: <kbd>W</kbd> تصدير Word &nbsp;·&nbsp; <kbd>Ctrl+Z</kbd> تراجع عن آخر إجراء</div>
+                <div class="kbd-hint">وفي المراجعة: <kbd>A</kbd> اعتماد · <kbd>S</kbd> إجابة · <kbd>E</kbd> تعديل · <kbd>M</kbd> مرور · <kbd>Del</kbd>/<kbd>T</kbd> حذف · <kbd>N</kbd>/<kbd>←</kbd> التالي · <kbd>P</kbd>/<kbd>→</kbd> السابق — القايمة الكاملة في لوحة المتابعة وشاشة المراجعة</div>
+              </div>
+            </div>
+          </aside>
+        </div>
+        <section class="card log-sec" aria-label="حالات الخطأ والتحميل">
+          <div class="panel-head"><h3>حالات الخطأ والتحميل</h3><span class="ph-sub">كل رد ممكن ييجي من الـ Worker وشكله في الواجهة — مفيش خطأ بيعدّي من غير تفسير وخطوة جاية</span></div>
+          <div class="err-grid">
+            <div class="err-card">
+              <div class="ec-top"><span class="badge badge-red">فشل — 401</span><span class="ec-code mono">UNAUTHORIZED</span></div>
+              <h4>الرمز غلط أو مش متبعت</h4>
+              <p>الـ Worker رفض الطلب: رمز التشغيل اللي في المتصفح مش مطابق للسر اللي عنده، أو مش متظبط أصلًا فوق.</p>
+              <p class="ec-act">الخطوة الجاية: راجع رمز التشغيل في اللوحة اللي فوق واحفظه من جديد.</p>
+            </div>
+            <div class="err-card">
+              <div class="ec-top"><span class="badge badge-red">فشل — 503</span><span class="ec-code mono">WORKER_TOKEN_NOT_SET</span></div>
+              <h4>الـ Worker نفسه معندوش الرمز</h4>
+              <p>سر <span class="mono">WORKER_TOKEN</span> مش متظبط في إعدادات الـ Worker، فهو قافل على نفسه ويرفض أي تشغيل لحد ما يتظبط.</p>
+              <p class="ec-act">الخطوة الجاية: الأدمن يظبط السر في Cloudflare وينشر الـ Worker من جديد.</p>
+            </div>
+            <div class="err-card">
+              <div class="ec-top"><span class="badge badge-red">فشل — 503</span><span class="ec-code mono">NO_API_KEY</span></div>
+              <h4>مفتاح المزوّد مش متظبط</h4>
+              <p>الـ Worker وصل بس مفتاح المزوّد (زي <span class="mono">GEMINI_API_KEY</span>) مش موجود في أسراره، فمفيش نموذج يرد.</p>
+              <p class="ec-act">الخطوة الجاية: إضافة المفتاح في أسرار الـ Worker — المفاتيح عمرها ما بتتحط في الموقع ولا في السجل.</p>
+            </div>
+            <div class="err-card">
+              <div class="ec-top"><span class="badge badge-amber">فشل — شبكة</span><span class="ec-code mono">NETWORK / CORS</span></div>
+              <h4>مفيش رد وصل أصلًا</h4>
+              <p>الطلب موصلش أو الرد اتقطع: الـ Worker واقع، أو الاتصال فصل، أو المتصفح منع الرد (CORS). مفيش كود حالة لأنه مفيش رد.</p>
+              <p class="ec-act">الخطوة الجاية: دوس «فحص الاتصال» فوق — لو لسه فاشل، المشكلة بره الموقع.</p>
+            </div>
+            <div class="err-card">
+              <div class="ec-top"><span class="badge badge-green">تحميل</span><span class="ec-code mono">RUNNING</span></div>
+              <h4>التشغيلة شغالة دلوقتي</h4>
+              <p>أثناء ما الوكيل شغال، زراره بيقفل وبيعرض حالة التحميل بدل ما يفضل قابل للدوس وتتكرر التشغيلة.</p>
+              <p class="ec-act" style="display:flex;align-items:center;gap:8px"><button class="btn-run" disabled style="flex:0 1 auto;padding:6px 14px"><span class="spin"></span> بيشغّل الوكيل…</button><span>كده شكله وهو شغال</span></p>
+            </div>
+          </div>
+        </section>
+        <section class="card log-sec" aria-label="سجل التشغيل">
+          <div class="panel-head">
+            <h3>سجل التشغيل</h3><span class="ph-sub">كل تشغيلة بنتيجتها وثقتها ومزوّدها ونموذجها وتكلفتها — والتوكنز راجعة من الـ Worker لكل تشغيلة. من غير أي مفتاح أو رمز أبدًا. اتفاق وكيلين مش دليل صحة: المرجع المعتمد هو مصادر الإجابات البشرية (الفريق + د. عمر).</span>
+            <div class="ph-end">
+              <label class="searchbox">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-4.6-4.6"/></svg>
+                <input type="search" id="logSearch" placeholder="ابحث باسم وكيل أو سؤال…" aria-label="بحث في سجل التشغيل">
+              </label>
+              <div class="filters" role="group" aria-label="فلترة السجل">
+                <button class="fbtn active" type="button" data-log-filter="all">الكل</button>
+                <button class="fbtn" type="button" data-log-filter="ok">ناجح</button>
+                <button class="fbtn" type="button" data-log-filter="fail">فاشل</button>
+              </div>
+              <button class="btn small" type="button" data-log-csv>⬇ تصدير CSV</button>
+            </div>
+          </div>
+          <div class="run-grid run-head" aria-hidden="true"><span>الوقت</span><span>الوكيل</span><span>السؤال</span><span>الحالة</span><span>الثقة</span><span>الزمن</span><span>المزوّد</span><span>النموذج</span><span>التوكنز</span><span>التكلفة</span></div>
+          <div id="agentRunsLog"></div>
+          <div class="log-foot" id="logFoot"></div>
+        </section>
         <div class="card">
           <h3>دخول الأدمن (Firebase)</h3>
           <p class="hint">عشان سجل التشغيل المشترك يتزامن، الأدمن يسجّل دخول بحساب Firebase حقيقي (إيميل + كلمة سر) — القواعد بتسمح بالقراءة والكتابة للأدمن بس (لازم تتطبق من الكونسول أولًا). المراجعين العاديين بيكملوا بالدخول المجهول والـ PIN زي ما هم. كلمة السر بتتمسح بعد كل محاولة ومبتتحفظش.</p>
@@ -274,11 +384,6 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
             <button class="btn small" id="adminSignOutBtn" type="button" hidden>تسجيل خروج</button>
           </div>
           <div id="adminAuthStatus" class="hint" style="margin-top:8px">دخول مجهول — سجل التشغيل المشترك مش هيتزامن إلا بعد تسجيل دخول الأدمن.</div>
-        </div>
-        <div class="card">
-          <h3>سجل التشغيل</h3>
-          <p class="hint">كل تشغيل وكيل — ناجح أو فاشل — بوقته ونتيجته وثقته والتوكنز. اتفاق وكيلين مش دليل صحة: المرجع المعتمد هو مصادر الإجابات البشرية (الفريق + د. عمر). السجل ده مش بيسجّل أي مفتاح أو رمز أبدًا.</p>
-          <div id="agentRunsLog"></div>
         </div>
         <div class="card">
           <h3>سجل المراجعة</h3>
@@ -439,12 +544,14 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
             <div><kbd>A</kbd><span class="desc"><b>اعتماد</b> — اعتماد السؤال الحالي (لو مفيش مشاكل مفتوحة)</span></div>
             <div><kbd>S</kbd><span class="desc"><b>إظهار / إخفاء الإجابة</b> — إظهار الإجابة الصحيحة والشرح أو إخفاؤهما</span></div>
             <div><kbd>E</kbd><span class="desc"><b>تعديل</b> — فتح نافذة تعديل السؤال الحالي</span></div>
-            <div><kbd>Del</kbd><span class="desc"><b>حذف</b> — نقل السؤال الحالي لسلة المهملات (بيطلب تأكيد وسبب الحذف، والسبب بيظهر في السلة)</span></div>
+            <div><kbd>Del</kbd><kbd>T</kbd><span class="desc"><b>حذف</b> — نقل السؤال الحالي لسلة المهملات (بيطلب تأكيد وسبب الحذف، والسبب بيظهر في السلة)</span></div>
             <div><kbd>←</kbd><kbd>N</kbd><span class="desc"><b>التالي</b> — الانتقال للسؤال اللي بعده في القائمة</span></div>
             <div><kbd>→</kbd><kbd>P</kbd><span class="desc"><b>السابق</b> — الرجوع للسؤال اللي قبله في القائمة</span></div>
             <div><kbd>M</kbd><span class="desc"><b>علامة مرور ★</b> — حطّ أو شيل علامة المرور عن السؤال الحالي</span></div>
             <div><kbd>W</kbd><span class="desc"><b>تصدير Word</b> — فتح معاينة تصدير ملفي الأسئلة والإجابات</span></div>
-            <div><kbd>T</kbd><span class="desc"><b>الوضع الليلي / الفاتح</b> — تبديل مظهر الموقع</span></div>
+            <div><kbd>/</kbd><span class="desc"><b>بحث في سجل التشغيل</b> — في شاشة الوكلاء، بينقّل التركيز لبحث السجل</span></div>
+            <div><kbd>Esc</kbd><span class="desc"><b>مسح فلاتر سجل التشغيل</b> — في شاشة الوكلاء، بيمسح البحث والفلترة بالوكيل وبالحالة</span></div>
+            <div><kbd>Ctrl</kbd>+<kbd>Z</kbd><span class="desc"><b>تراجع</b> — تراجع عن آخر إجراء (اعتماد، حذف، تعديل…)</span></div>
           </div>
         </div>
       </section>

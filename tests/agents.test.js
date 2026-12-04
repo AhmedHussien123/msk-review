@@ -125,5 +125,26 @@ const recEnd = appSrc.indexOf('\n  function ', recStart + 10);
 const recBody = recStart !== -1 ? appSrc.slice(recStart, recEnd === -1 ? recStart + 2000 : recEnd) : '';
 check('run log entry builder never touches the worker token', recBody.length > 100 && recBody.indexOf('getWorkerToken') === -1 && recBody.indexOf('WORKER_TOKEN') === -1, String(recBody.length));
 
+// Agents redesign (charcoal + teal): the approved preview, ported as design.
+const stylesSrc = fs.readFileSync(path.join(root, 'styles.css'), 'utf8');
+check('agents page has a token panel (x-worker-token, admin-only, state badge)', htmlSrc.includes('workerTokenInput') && htmlSrc.includes('x-worker-token') && htmlSrc.includes('tokenState') && appSrc.includes('data-worker-token-clear'));
+check('run log shows provider, model, tokens and cost columns', htmlSrc.includes('run-head') && htmlSrc.includes('التكلفة') && htmlSrc.includes('المزوّد') && htmlSrc.includes('النموذج') && appSrc.includes('runCostText'));
+check('run cost is recorded per run and shown with 4 decimals ($0.0000 free plan)', appSrc.includes('costUsd') && appSrc.includes("toFixed(4)") && appSrc.includes("'$' + runCostUsd(r)"));
+check('agents page has the error-states panel (401 / 503 / network / loading)', htmlSrc.includes('WORKER_TOKEN_NOT_SET') && htmlSrc.includes('NO_API_KEY') && htmlSrc.includes('UNAUTHORIZED') && htmlSrc.includes('NETWORK / CORS') && htmlSrc.includes('RUNNING'));
+check('per-source stop exists and gates runs site-side', appSrc.includes('isProviderStopped') && appSrc.includes('setProviderStopped') && appSrc.includes('data-provider-toggle') && appSrc.includes('PROVIDER_STOP_KEY') && appSrc.includes("isProviderStopped('gemini')"));
+check('daily spend cap exists and gates runs site-side', appSrc.includes('getSpendCap') && appSrc.includes('setSpendCap') && appSrc.includes('spendCapBlocks') && appSrc.includes('todaySpendUsd') && appSrc.includes('data-spend-cap-save') && appSrc.includes('SPEND_CAP_KEY'));
+check('spaced pipeline runner exists (13s gaps, respects the 5/min limit)', appSrc.includes('runPipelineOnCurrent') && appSrc.includes('13000') && appSrc.includes('data-pipeline-run') && appSrc.includes('pipelineRunning'));
+check('stat band carries the honest red 0-source line next to the approved count', appSrc.includes('ليهم مصدر إجابة مسجل') && appSrc.includes('renderAgentsStats'));
+check('agents grid is 4+3 with a full-width Phase 2 placeholder', stylesSrc.includes('#view-agents .agents') && stylesSrc.includes('repeat(4,minmax(0,1fr))') && stylesSrc.includes('grid-column:1/-1'));
+check('collapsed mobile menu exists (menu button + hidden nav until opened)', htmlSrc.includes('menuToggle') && stylesSrc.includes('.menu-toggle') && stylesSrc.includes('.sidebar:not(.open)') && appSrc.includes("classList.toggle('open')"));
+check('full shortcuts: T deletes in review, / focuses log search, Esc clears log filters', appSrc.includes("act === 't'") && appSrc.includes("clickBtn('delBtn')") && appSrc.includes("e.key === '/'") && appSrc.includes('clearLogFilters') && htmlSrc.includes('<kbd>Del</kbd><kbd>T</kbd>'));
+check('theme toggle has no keyboard shortcut any more (T is delete)', !appSrc.includes("act === 't') { e.preventDefault(); $('themeBtn')"));
+check('guide no longer lists T as the theme toggle', !htmlSrc.includes('الوضع الليلي / الفاتح'));
+check('no preview chrome ships (no design-preview bar, no non-admin simulate button)', !htmlSrc.includes('gateBtn') && !htmlSrc.includes('معاينة تصميم') && !htmlSrc.includes('محاكاة: شوفها كغير أدمن'));
+check('no preview demo data ships (no Ibrahim IBR- questions in the bank)', !htmlSrc.includes('IBR-') && !appSrc.includes('IBR-'));
+check('agents page has live stat band, pipeline panel, health aside, 429 alert and log filters', htmlSrc.includes('agentsStats') && htmlSrc.includes('agentsPipeline') && htmlSrc.includes('agentsHealth') && htmlSrc.includes('agentsAlert429') && htmlSrc.includes('logSearch') && htmlSrc.includes('logFoot') && htmlSrc.includes('pipelineRunBtn'));
+check('charcoal + teal theme is in place (dark bg #0F1113, teal accents)', stylesSrc.includes('--bg:#0F1113') && stylesSrc.includes('#2FE0C5') && stylesSrc.includes('#15C2A8'));
+check('pinned test theme values are untouched (dark --card, --text, --topbar-bg; light --topbar-bg)', stylesSrc.includes('--card:#1a212a') && stylesSrc.includes('--text:#e9eef3') && stylesSrc.includes('--topbar-bg:#0b1a26') && stylesSrc.includes('--topbar-bg:#dbe9f3'));
+
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);

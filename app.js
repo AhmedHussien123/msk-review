@@ -460,7 +460,7 @@
   var forgotPick = '';
   var lastForgotName = '';
 
-  var AV_COLORS = ['#1d5fa8', '#177245', '#9a6206', '#b3372c', '#0e7490', '#16406b'];
+  var AV_COLORS = ['#0E8C7A', '#0E9B63', '#9A6B00', '#D93A2B', '#0E7C90', '#07856E'];
   function avColor(name) {
     var h = 0; name = String(name || '');
     for (var i = 0; i < name.length; i++) h += name.charCodeAt(i);
@@ -1487,6 +1487,51 @@
    * is NOT written to the audit log: the worker's decision ('ok' /
    * 'human') is not an accept/reject/return verdict, and recording it
    * as one would mislabel the question. */
+  /* ---------- per-source stop + daily spend cap (agents page) ----------
+   * UI-only toggles are NOT enforcement: these flags are checked in
+   * runAgentOnCurrent() (and the spaced pipeline runner) before any
+   * fetch, so a stopped source or a blown daily cap blocks the run
+   * from the site. The Worker itself has no per-source stop or spend
+   * cap yet — that enforcement belongs in the Worker (Phase 2 cost
+   * guard); until then this is the site-side gate. Cost is $0.0000
+   * on the free plan (runs carry costUsd only when a paid provider
+   * returns one), so the cap never blocks today — the hook is real
+   * for the day a paid provider is wired in. */
+  var PROVIDER_STOP_KEY = 'msk-review-provider-stopped-v1';
+  var SPEND_CAP_KEY = 'msk-review-spend-cap-v1';
+  var providerStopped = {};
+  try { var _ps = localStorage.getItem(PROVIDER_STOP_KEY); providerStopped = _ps ? JSON.parse(_ps) : {}; if (!providerStopped || typeof providerStopped !== 'object') providerStopped = {}; }
+  catch (e) { providerStopped = {}; }
+  function isProviderStopped(id) { return providerStopped[id] === true; }
+  function setProviderStopped(id, stopped) {
+    if (!canDo('agents')) { toast('إيقاف المصادر للأدمن بس.'); return false; }
+    providerStopped[id] = !!stopped;
+    try { localStorage.setItem(PROVIDER_STOP_KEY, JSON.stringify(providerStopped)); } catch (e) { /* storage full/blocked */ }
+    logActivity(stopped ? 'أوقف مصدر' : 'شغّل مصدر', id + ' — ' + (stopped ? 'مفيش تشغيلات جديدة هتروحله لحد ما ترجّعه' : 'رجع للشغل'));
+    renderAgents();
+    return true;
+  }
+  function runCostUsd(r) { return (r && typeof r.costUsd === 'number') ? r.costUsd : 0; }
+  function getSpendCap() {
+    try { var v = parseFloat(localStorage.getItem(SPEND_CAP_KEY)); return (isNaN(v) || v < 0) ? 0 : v; }
+    catch (e) { return 0; }
+  }
+  function setSpendCap(v) {
+    if (!canDo('agents')) { toast('حد الإنفاق للأدمن بس.'); return false; }
+    var n = parseFloat(v);
+    if (isNaN(n) || n < 0) { toast('اكتب الحد اليومي بالأرقام الأول — مثال: 1.0000'); return false; }
+    try { localStorage.setItem(SPEND_CAP_KEY, String(n)); } catch (e) { /* storage full/blocked */ }
+    toast('اتظبط حد الإنفاق اليومي على $' + n.toFixed(4) + ' — التشغيل هيقف تلقائيًا أول ما إنفاق اليوم يعدّيه.');
+    renderAgents();
+    return true;
+  }
+  function todaySpendUsd() {
+    var start = new Date(); start.setHours(0, 0, 0, 0);
+    var t = start.getTime(); var s = 0;
+    agentRuns.forEach(function (r) { if ((r.ts || 0) >= t) s += runCostUsd(r); });
+    return s;
+  }
+  function spendCapBlocks() { var cap = getSpendCap(); return cap > 0 && todaySpendUsd() >= cap; }
   function workerFetch() {
     if (typeof window !== 'undefined' && typeof window.fetch === 'function') return window.fetch;
     if (typeof fetch === 'function') return fetch;
@@ -1548,6 +1593,8 @@
     if (!a) return Promise.resolve(false);
     if (!canDo('agents')) { toast('تشغيل الوكلاء للأدمن بس.'); return Promise.resolve(false); }
     if (!isAgentEnabled(agentId)) { toast('الوكيل موقوف (طوارئ) — شغّله الأول.'); return Promise.resolve(false); }
+    if (isProviderStopped('gemini')) { toast('مصدر Gemini موقوف — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
+    if (spendCapBlocks()) { toast('حد الإنفاق اليومي اتعدّى ($' + getSpendCap().toFixed(4) + ') — التشغيل واقف لحد بكره.'); return Promise.resolve(false); }
     if (workerRunning) { toast('في وكيل شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
     var list = filteredQuestions();
     var q = list[currentIndex] || null;
@@ -1606,6 +1653,37 @@
       renderAgents();
       return false;
     });
+  }
+  /* ---------- spaced pipeline run (agents page) ----------
+   * Runs the 7 agents on the current question one after another with
+   * a 13s gap between starts — the Gemini free tier allows 5
+   * generate_content requests/min/model, so firing all 7 at once
+   * 429s the last one (that is exactly what happened to the Reporter
+   * on ARM-001). Skips emergency-stopped agents; stops the chain if
+   * the Gemini source is stopped or the daily spend cap is hit. */
+  var pipelineRunning = false;
+  function runPipelineOnCurrent() {
+    if (!canDo('agents')) { toast('تشغيل الوكلاء للأدمن بس.'); return Promise.resolve(false); }
+    if (pipelineRunning) { toast('خط الإنتاج شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
+    if (isProviderStopped('gemini')) { toast('مصدر Gemini موقوف — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
+    if (spendCapBlocks()) { toast('حد الإنفاق اليومي اتعدّى ($' + getSpendCap().toFixed(4) + ') — التشغيل واقف لحد بكره.'); return Promise.resolve(false); }
+    var ids = AGENTS_UI.filter(function (a) { return isAgentEnabled(a.id); }).map(function (a) { return a.id; });
+    if (!ids.length) { toast('كل الوكلاء موقوفين — شغّل واحد على الأقل الأول.'); return Promise.resolve(false); }
+    pipelineRunning = true;
+    renderAgents();
+    var i = 0; var lastStart = 0;
+    function next() {
+      if (i >= ids.length) { pipelineRunning = false; renderAgents(); toast('اكتملت جولة خط الإنتاج.'); return; }
+      if (isProviderStopped('gemini') || spendCapBlocks()) { pipelineRunning = false; renderAgents(); toast('اتوقف خط الإنتاج — المصدر موقوف أو حد الإنفاق اتعدّى.'); return; }
+      var wait = Math.max(0, 13000 - (Date.now() - lastStart));
+      setTimeout(function () {
+        lastStart = Date.now();
+        var id = ids[i++];
+        runAgentOnCurrent(id).then(function () { next(); }, function () { next(); });
+      }, wait);
+    }
+    next();
+    return Promise.resolve(true);
   }
   function loadAudit() {
     try { var raw = localStorage.getItem(AUDIT_KEY); var a = raw ? JSON.parse(raw) : []; audit = Array.isArray(a) ? a : []; }
@@ -1730,6 +1808,7 @@
       provider: (outcome && outcome.provider) || null,
       model: (outcome && outcome.model) || null,
       serverMs: typeof (outcome && outcome.serverMs) === 'number' ? outcome.serverMs : null,
+      costUsd: typeof (outcome && outcome.costUsd) === 'number' ? outcome.costUsd : 0,
       usage: usage
     };
     agentRuns.unshift(row);
@@ -1750,7 +1829,7 @@
         if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
         return;
       }
-      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, usage: e.usage || null });
+      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null });
       changed = true;
     });
     if (changed) {
@@ -1829,50 +1908,105 @@
   }
   var AUDIT_DECISION_LABEL = { accept: 'قبل', reject: 'رفض', return: 'رجّع', human: 'للبشري' };
   var AGENT_RUN_DECISION_LABEL = { ok: 'نجح', error: 'فشل', human: 'للبشري' };
+  /* ---------- run-log filters (agents page) ----------
+   * The log is filtered by re-rendering from agentRuns (not by hiding
+   * rows): status (all/ok/fail), agent (card click), search text.
+   * '/' focuses the search, Esc clears all three. */
+  var logStatusFilter = 'all';
+  var selectedLogAgent = null;
+  var logSearchTerm = '';
+  function filteredAgentRuns() {
+    var q = (logSearchTerm || '').trim();
+    return agentRuns.filter(function (r) {
+      if (logStatusFilter === 'ok' && r.decision !== 'ok') return false;
+      if (logStatusFilter === 'fail' && r.decision === 'ok') return false;
+      if (selectedLogAgent && r.agent !== selectedLogAgent) return false;
+      if (q) {
+        var ag = AGENTS_UI.find(function (x) { return x.id === r.agent; });
+        var hay = ((ag ? ag.name : r.agent) + ' ' + (r.qid || '') + ' ' + (r.reason || '') + ' ' + (r.provider || '') + ' ' + (r.model || '')).toLowerCase();
+        if (hay.indexOf(q.toLowerCase()) === -1) return false;
+      }
+      return true;
+    });
+  }
+  function runCostText(r) {
+    if (!r.provider) return '—';
+    return '$' + runCostUsd(r).toFixed(4);
+  }
+  function applyLogFilters() { renderAgents(); }
+  function clearLogFilters() {
+    logStatusFilter = 'all'; selectedLogAgent = null; logSearchTerm = '';
+    var ls = $('logSearch'); if (ls) ls.value = '';
+    renderAgents();
+  }
+  function exportLogCsv() {
+    var rows = filteredAgentRuns();
+    var lines = ['الوقت,الوكيل,السؤال,الحالة,الثقة,الزمن,المزوّد,النموذج,التوكنز,التكلفة'];
+    rows.forEach(function (r) {
+      var ag = AGENTS_UI.find(function (x) { return x.id === r.agent; });
+      var cells = [r.time, ag ? ag.name : r.agent, r.qid, AGENT_RUN_DECISION_LABEL[r.decision] || r.decision, (r.confidence || 0) + '%', (typeof r.serverMs === 'number' ? r.serverMs + 'ms' : '—'), r.provider || '—', r.model || '—', (r.usage && r.usage.total != null ? r.usage.total : '—'), runCostText(r)];
+      lines.push(cells.map(function (v) { return '"' + String(v).replace(/"/g, '""') + '"'; }).join(','));
+    });
+    try {
+      var blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url; a.download = 'agent-runs-log.csv';
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 500);
+      toast('اتنزّل ملف سجل التشغيل CSV — ' + rows.length + ' تشغيلات');
+    } catch (e) { toast('تعذر تنزيل الـ CSV في المتصفح ده.'); }
+  }
   function agentRunsHtml() {
-    return agentRuns.map(function (r) {
+    var rows = filteredAgentRuns();
+    if (!rows.length) return '';
+    return rows.map(function (r) {
       var ag = AGENTS_UI.find(function (x) { return x.id === r.agent; });
       var u = r.usage || {};
       var tokens = r.usage
         ? 'توكنز: ' + (u.total != null ? u.total : '—') + ' (دخل ' + (u.prompt != null ? u.prompt : '—') + ' · مخرجات ' + (u.completion != null ? u.completion : '—') + ' · تفكير ' + (u.thoughts != null ? u.thoughts : '—') + (u.cached != null ? ' · مخزّن ' + u.cached : '') + ')'
         : 'التوكنز مش متاحة للتشغيل ده';
-      return '<details class="run-row"><summary><b>' + esc(ag ? ag.name : r.agent) + '</b> — ' + esc(AGENT_RUN_DECISION_LABEL[r.decision] || r.decision) + ' <span class="mono" dir="ltr">' + esc(r.qid) + '</span> · ثقة ' + r.confidence + '%' + (typeof r.serverMs === 'number' ? ' · ' + r.serverMs + 'ms' : '') + ' · <span style="color:var(--ink3)">' + esc(r.time) + '</span></summary>' +
+      var statusTxt = AGENT_RUN_DECISION_LABEL[r.decision] || r.decision;
+      if (r.decision === 'error' && /429/.test(r.reason || '')) statusTxt = 'فشل — 429';
+      var badgeCls = r.decision === 'ok' ? 'ok' : r.decision === 'human' ? 'warn' : 'fail';
+      var conf = Math.max(0, Math.min(100, r.confidence || 0));
+      return '<details class="run-row"><summary class="run-grid">' +
+        '<span class="mono">' + esc(r.time) + '</span>' +
+        '<span><b>' + esc(ag ? ag.name : r.agent) + '</b></span>' +
+        '<span class="qid mono">' + esc(r.qid) + '</span>' +
+        '<span><span class="badge ' + badgeCls + '">' + esc(statusTxt) + '</span></span>' +
+        '<span><span class="confcell"><span class="confbar"><i style="width:' + conf + '%' + (r.decision === 'error' ? ';background:var(--red)' : '') + '"></i></span><b>' + conf + '%</b></span></span>' +
+        '<span class="mono">' + (typeof r.serverMs === 'number' ? r.serverMs + 'ms' : '—') + '</span>' +
+        '<span>' + esc(r.provider || '—') + '</span>' +
+        '<span class="mono" style="font-size:12px">' + esc(r.model || '—') + '</span>' +
+        '<span class="mono">' + (u.total != null ? u.total : '—') + '</span>' +
+        '<span class="mono">' + runCostText(r) + '</span>' +
+        '</summary>' +
         '<div class="run-detail">' + esc(r.reason || 'من غير سبب مكتوب') +
         '<span class="lg-detail">المزوّد: ' + esc(r.provider || '—') + ' · النموذج: ' + esc(r.model || '—') + ' · ' + tokens + '</span></div></details>';
     }).join('');
   }
+  var AGENT_ICONS = {
+    extractor: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h5M10 16h5"/></svg>',
+    classifier: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 5.5 9.5 4l10 2v13l-10-2-5.5 1.5z"/><path d="M9.5 4v13M19.5 6v13"/></svg>',
+    'source-reviewer': '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3.5" y="3.5" width="12" height="12" rx="2.5"/><path d="M8.5 20.5h12v-12"/></svg>',
+    solver: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 0 0-3.5 10.9c.7.5 1 1.2 1.2 2.1h4.6c.2-.9.5-1.6 1.2-2.1A6 6 0 0 0 12 3Z"/></svg>',
+    skeptic: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-4.6-4.6M9.5 9.2c.3-1 1.3-1.7 2.4-1.5 1.2.2 2 1.2 1.8 2.3-.1.9-.8 1.4-1.7 1.9v.6M12 15.8h.01"/></svg>',
+    'general-reviewer': '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3.5 5 6v5.5c0 4.4 2.9 7.4 7 9 4.1-1.6 7-4.6 7-9V6z"/><path d="m9 11.8 2.2 2.2L15.5 9.5"/></svg>',
+    reporter: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 4h14v16H5z"/><path d="M8.5 8.5h7M8.5 12h7M8.5 15.5h4"/></svg>'
+  };
   function renderAgents() {
     var ws = $('workerStatus');
     if (ws) ws.textContent = workerStatus.text;
     if (!workerStatusChecked) { workerStatusChecked = true; checkWorkerStatus(); }
-    var list = $('agentsList');
-    if (list) {
-      var admin = canDo('agents');
-      list.innerHTML = AGENTS_UI.map(function (a) {
-        var on = isAgentEnabled(a.id);
-        return '<div class="log-row"><span class="log-av" style="background:' + (on ? '#177245' : '#b3372c') + '">' + a.stage + '</span>' +
-          '<span class="lg-main"><b>' + esc(a.name) + '</b> <span style="color:var(--ink2)">(' + esc(a.nameEn) + ')</span> — ' + esc(a.job) +
-          '<span class="lg-detail">ثقة دنيا: ' + a.confidenceThreshold + '% · صلاحية: ' + esc(a.permissions) + (on ? '' : ' · <b>موقوف (طوارئ)</b>') + '</span></span>' +
-          '<button type="button" class="btn small" data-agent-run="' + a.id + '"' + (admin ? '' : ' disabled') + '>▶ تشغيل</button>' +
-          '<button type="button" class="btn small" data-agent-toggle="' + a.id + '"' + (admin ? '' : ' disabled') + '>' + (on ? '⏸ إيقاف' : '▶ تشغيل') + '</button></div>';
-      }).join('') +
-      '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">' +
-      '<input type="password" id="workerTokenInput" placeholder="رمز تشغيل الوكلاء" value="' + esc(getWorkerToken()) + '" style="flex:1;min-width:180px"' + (admin ? '' : ' disabled') + '>' +
-      '<button type="button" class="btn small" data-worker-token-save' + (admin ? '' : ' disabled') + '>حفظ الرمز</button>' +
-      (getWorkerToken() ? '<span class="chip green">الرمز متسجل على الجهاز ده ✓</span>' : '') +
-      '</div>' +
-      '<p class="hint">الرمز بيتاخد من الأدمن (secret اسمه WORKER_TOKEN في Cloudflare) وبيتحفظ على الجهاز ده بس — مش بيتسجل في الريبو ولا بيتبعت لحد.</p>' +
-      '<p class="hint" style="margin-top:8px">زرار الطوارئ للأدمن بس: إيقاف وكيل بيحوّل شغله للبشري من غير ما يوقف باقي الخط، وبيتسجّل في سجل المراجعين. الـ Worker منشور على ' + WORKER_URL + ' — زر «تشغيل» (للأدمن بس) بيبعت السؤال الحالي للوكيل، والنتيجة بتظهر فوق وبتتسجل في خط الإنتاج. لو المفتاح مش متظبط، الـ Worker بيرجع NO_API_KEY وبيظهر هنا بدل ما يفشل في صمت.</p>';
-    }
-    var runs = $('agentRunsLog');
-    if (runs) {
-      var runsBody = agentRuns.length
-        ? agentRunsHtml()
-        : '<div class="empty">لسه مفيش تشغيلات متسجلة — كل تشغيل وكيل هيتسجل هنا بنتيجته وثقته والتوكنز.</div>';
-      runs.innerHTML = agentRunsUnavailable
-        ? '<div class="empty">سجل التشغيل المشترك غير متاح — قواعد Firebase بتسمح للأدمن بس، أو تسجيل دخول الأدمن لسه مش مفعّل. المعروض هنا نسخة الجهاز بس.</div>' + runsBody
-        : runsBody;
-    }
+    var admin = canDo('agents');
+    renderAgentsStats();
+    renderAgentsToken(admin);
+    renderAgentsAlert();
+    renderAgentsPipeline();
+    renderAgentsCards(admin);
+    renderAgentsHealth(admin);
+    renderAgentsLog();
     var aas = $('adminAuthStatus');
     if (aas) {
       var s = window.MSK_SYNC;
@@ -1896,6 +2030,247 @@
           '<span class="lg-time">' + esc(a.time) + '</span></div>';
       }).join('') : '<div class="empty">لسه مفيش قرارات وكلاء متسجلة — كل قرار هيتسجل هنا بسببه وثقته.</div>';
     }
+  }
+  /* Stat band: 5 live cards. The approved card carries the honest red
+   * line — how many of the approved questions actually have a recorded
+   * answer source (0/85 on the live bank). */
+  function renderAgentsStats() {
+    var box = $('agentsStats');
+    if (!box) return;
+    var qs = moduleQuestions();
+    var total = qs.length;
+    var approved = qs.filter(function (q) { return q.approved; }).length;
+    var sourced = qs.filter(function (q) { return hasAnswerSource(q); }).length;
+    var files = {};
+    qs.forEach(function (q) { if (q.file) files[q.file] = true; });
+    var fileCount = Object.keys(files).length;
+    var okRuns = agentRuns.filter(function (r) { return r.decision === 'ok'; });
+    var failRuns = agentRuns.filter(function (r) { return r.decision !== 'ok'; });
+    var confs = okRuns.map(function (r) { return r.confidence || 0; });
+    var avgConf = confs.length ? (confs.reduce(function (a, b) { return a + b; }, 0) / confs.length) : null;
+    var times = agentRuns.filter(function (r) { return typeof r.serverMs === 'number'; }).map(function (r) { return r.serverMs; });
+    var avgMs = times.length ? (times.reduce(function (a, b) { return a + b; }, 0) / times.length) : null;
+    var latestQid = agentRuns.length ? agentRuns[0].qid : null;
+    function stat(label, num, sub) {
+      return '<div class="stat"><div class="s-label">' + label + '</div><div class="s-num">' + num + '</div><div class="s-sub">' + sub + '</div></div>';
+    }
+    box.innerHTML =
+      stat('أسئلة في البنك', total, 'من ' + fileCount + ' ملف مرفوع لحد دلوقتي') +
+      stat('معتمد نهائيًا', approved + '<small> / ' + total + '</small>',
+        '<b>' + (total ? Math.round(approved / total * 1000) / 10 : 0) + '%</b> معتمد — ' + (sourced < total
+          ? '<span class="bad">لكن ' + sourced + ' من ' + total + ' ليهم مصدر إجابة مسجل</span>، فالبنك لسه مش جاهز للنشر'
+          : '<span>كل الأسئلة ليها مصدر إجابة مسجل ✓</span>')) +
+      stat('تشغيلات مسجلة', agentRuns.length,
+        agentRuns.length ? ('على <span class="mono">' + esc(latestQid || '') + '</span> — ' + okRuns.length + ' نجاح و<span class="bad">' + failRuns.length + ' فشل</span>') : 'لسه مفيش تشغيلات') +
+      stat('متوسط ثقة الناجح', avgConf != null ? avgConf.toFixed(1) + '<small>%</small>' : '—',
+        confs.length ? ('أعلى: ' + Math.max.apply(null, confs) + '% — أدنى: ' + Math.min.apply(null, confs) + '%') : 'لسه مفيش تشغيلات ناجحة') +
+      stat('متوسط زمن التشغيل', avgMs != null ? (avgMs / 1000).toFixed(1) + '<small>s</small>' : '—',
+        times.length ? ('أسرع ' + (Math.min.apply(null, times) / 1000).toFixed(1) + ' ث — أبطأ ' + (Math.max.apply(null, times) / 1000).toFixed(1) + ' ث (من غير صف التسليم البشري)') : 'لسه مفيش تشغيلات موثّقة بزمن');
+  }
+  function renderAgentsToken(admin) {
+    var st = $('tokenState');
+    var has = !!getWorkerToken();
+    if (st) {
+      st.textContent = has ? 'متظبط — جاهز للتشغيل' : 'مش متظبط — أي تشغيل هيرجع 401';
+      st.className = 'badge ' + (has ? 'badge-green' : 'badge-red');
+    }
+    var inp = $('workerTokenInput');
+    if (inp && document.activeElement !== inp) inp.value = getWorkerToken();
+    if (inp) inp.disabled = !admin;
+    document.querySelectorAll('[data-worker-token-save],[data-worker-token-clear]').forEach(function (b) { b.disabled = !admin; });
+    var prb = $('pipelineRunBtn');
+    if (prb) { prb.disabled = !admin || pipelineRunning; prb.textContent = pipelineRunning ? '⏳ بيشغّل خط الإنتاج…' : '▶ تشغيل خط الإنتاج كله'; }
+  }
+  /* The 429 alert shows only when a rate-limited run actually exists
+   * in the log — it is live state, not a hardcoded banner. */
+  function renderAgentsAlert() {
+    var box = $('agentsAlert429');
+    if (!box) return;
+    var r429 = null;
+    agentRuns.forEach(function (r) { if (!r429 && r.decision === 'error' && /429|RATE_LIMITED|طلبات كتير/.test(r.reason || '')) r429 = r; });
+    box.hidden = !r429;
+    if (r429) {
+      var ag = AGENTS_UI.find(function (x) { return x.id === r429.agent; });
+      var t = $('agentsAlert429Title');
+      if (t) t.textContent = 'تشغيل واحد فشل — ' + (ag ? ag.name : r429.agent) + ' على ' + r429.qid;
+    }
+  }
+  /* Pipeline: one step per agent, state from its latest run. */
+  function renderAgentsPipeline() {
+    var box = $('agentsPipeline');
+    if (!box) return;
+    var latestQid = agentRuns.length ? agentRuns[0].qid : null;
+    var latestByAgent = {};
+    agentRuns.forEach(function (r) { if (!latestByAgent[r.agent]) latestByAgent[r.agent] = r; });
+    box.innerHTML = AGENTS_UI.map(function (a, i) {
+      var last = latestByAgent[a.id];
+      var cls = last ? (last.decision === 'ok' ? 'done' : 'fail') : '';
+      var ball = last ? (last.decision === 'ok' ? '✓' : '✕') : String(i + 1);
+      var lbl = a.nameEn + (last && last.decision === 'error' && /429/.test(last.reason || '') ? ' — 429' : '');
+      return '<div class="step ' + cls + '"><div class="ball">' + ball + '</div><span class="num">' + ('0' + (i + 1)).slice(-2) + '</span><b>' + esc(a.name) + '</b><span class="lbl">' + esc(lbl) + '</span></div>';
+    }).join('');
+    var note = $('agentsPipelineNote');
+    if (note) {
+      if (!latestQid) { note.textContent = 'لسه مفيش جولة — شغّل أي وكيل من الكروت تحت، أو شغّل خط الإنتاج كله على السؤال الحالي.'; return; }
+      var qRuns = agentRuns.filter(function (r) { return r.qid === latestQid; });
+      var done = qRuns.filter(function (r) { return r.decision === 'ok'; }).length;
+      var failed = qRuns.filter(function (r) { return r.decision !== 'ok'; }).map(function (r) { var ag = AGENTS_UI.find(function (x) { return x.id === r.agent; }); return ag ? ag.name : r.agent; });
+      note.innerHTML = 'آخر جولة كاملة: <b>' + done + ' من 7</b> خلّصوا بنجاح على <span class="mono">' + esc(latestQid) + '</span>. ' +
+        (failed.length ? ('اللي وقفوا: ' + failed.map(esc).join('، ') + ' — إعادة تشغيلهم لوحدهم بعد 20 ثانية بتكمل الجولة.') : 'كل الوكلاء خلّصوا بنجاح.');
+    }
+  }
+  /* Agent cards: 4+3 grid (the 7 agents, then the Phase 2 placeholder
+   * spanning the full width). Clicking a card filters the run log to
+   * that agent; the run/stop buttons are wired by delegation. */
+  function renderAgentsCards(admin) {
+    var list = $('agentsList');
+    if (!list) return;
+    var perAgent = {};
+    agentRuns.forEach(function (r) {
+      var s = perAgent[r.agent] || (perAgent[r.agent] = { n: 0, ok: 0, ms: [], last: null });
+      s.n++; if (r.decision === 'ok') s.ok++;
+      if (typeof r.serverMs === 'number') s.ms.push(r.serverMs);
+      if (!s.last) s.last = r;
+    });
+    list.innerHTML = AGENTS_UI.map(function (a) {
+      var on = isAgentEnabled(a.id);
+      var s = perAgent[a.id];
+      var lastConf = s && s.last ? (s.last.confidence || 0) : null;
+      var avgMs = s && s.ms.length ? Math.round(s.ms.reduce(function (x, y) { return x + y; }, 0) / s.ms.length) : null;
+      var okPct = s && s.n ? Math.round(s.ok / s.n * 100) : null;
+      var permCls = a.permissions === 'read-only' ? 'perm-read' : a.permissions === 'suggest' ? 'perm-suggest' : 'perm-rec';
+      var permLbl = a.permissions === 'read-only' ? 'قراءة فقط' : a.permissions === 'suggest' ? 'اقتراح فقط' : 'توصية بالاعتماد';
+      var en = a.id === 'general-reviewer' ? 'GENERAL REVIEWER · زعتر' : a.nameEn.toUpperCase();
+      var running = workerRunning === a.id;
+      var lastFailed = s && s.last && s.last.decision !== 'ok';
+      return '<article class="agent' + (selectedLogAgent === a.id ? ' selected' : '') + '" data-agent="' + a.id + '" tabindex="0">' +
+        '<div class="a-ic">' + (AGENT_ICONS[a.id] || '') + '</div>' +
+        '<div class="a-main">' +
+          '<div class="a-title"><h4>' + esc(a.name) + '</h4><span class="en">' + esc(en) + '</span><span class="status ' + (on ? 'on' : 'off') + '">' + (on ? 'شغال' : 'متوقف') + '</span></div>' +
+          '<p>' + esc(a.job) + '</p>' +
+          '<div class="agent-meta"><span class="chip ' + permCls + '">' + permLbl + '</span><span class="chip">حد الثقة للقبول: ' + a.confidenceThreshold + '%</span></div>' +
+        '</div>' +
+        '<div class="a-side">' +
+          '<div><div class="conf-row"><span>ثقة آخر تشغيل' + (s && s.last ? ' — ' + esc(s.last.qid) : '') + '</span><b' + (lastFailed ? ' style="color:var(--red)"' : '') + '>' + (lastConf != null ? (lastFailed ? 'فشل' : lastConf + '%') : '—') + '</b></div>' +
+          '<div class="confbar"><i style="width:' + (lastConf != null ? Math.max(0, Math.min(100, lastConf)) : 0) + '%' + (lastFailed ? ';background:var(--red)' : '') + '"></i></div></div>' +
+          '<div class="a-stats"><span><b>' + (s ? s.n : 0) + '</b> تشغيلات</span><span><b>' + (okPct != null ? okPct + '%' : '—') + '</b> نجاح</span><span><b>' + (avgMs != null ? (avgMs / 1000).toFixed(1) + 's' : '—') + '</b> متوسط الزمن</span></div>' +
+          '<div class="agent-foot">' +
+            '<button type="button" class="btn-run" data-agent-run="' + a.id + '"' + (admin && !running && !pipelineRunning ? '' : ' disabled') + '>' + (running ? '<span class="spin"></span> بيشغّل…' : (lastFailed ? '↻ إعادة تشغيل' : '▶ تشغيل')) + '</button>' +
+            '<button type="button" class="btn-stop' + (on ? '' : ' armed') + '" data-agent-toggle="' + a.id + '"' + (admin ? '' : ' disabled') + '>' + (on ? 'إيقاف طارئ' : 'متوقف — دوس للتشغيل') + '</button>' +
+          '</div>' +
+        '</div>' +
+      '</article>';
+    }).join('') +
+    '<article class="agent phase2">' +
+      '<div class="a-ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></div>' +
+      '<div class="a-main">' +
+        '<div class="a-title"><h4 style="color:var(--ink2)">المرحلة التانية</h4><span class="en">PHASE 2 — MULTI-PROVIDER</span></div>' +
+        '<p>مزوّدين إضافيين مجانيين عشان الحمل يتوزع وحد الـ 5 طلبات/دقيقة ما يوقفش الشغل: Groq بمفتاح جديد خاص بـ MSK، و OpenRouter بالنماذج المجانية — مع مقارنة بين النماذج، واتفاق نموذجين معناه اتفاق بس مش صحة: المرجع هو مصادر الإجابات البشرية.</p>' +
+        '<div class="agent-meta"><span class="chip">Groq — gpt-oss-120b</span><span class="chip">OpenRouter :free</span><span class="chip">Gemini — أساسي</span></div>' +
+      '</div>' +
+    '</article>';
+  }
+  /* Health aside: live provider/model, rate limit, token breakdown of
+   * the latest usage-bearing run, per-source stop, spend cap, rules. */
+  function renderAgentsHealth(admin) {
+    var box = $('agentsHealth');
+    if (!box) return;
+    var capInput = $('spendCapInput');
+    var capDraft = capInput ? capInput.value : null;
+    var capFocused = !!(capInput && document.activeElement === capInput);
+    var lastRun = agentRuns.length ? agentRuns[0] : null;
+    var lastWithUsage = null;
+    agentRuns.forEach(function (r) { if (!lastWithUsage && r.usage && typeof r.usage.total === 'number') lastWithUsage = r; });
+    var lastMinute = 0;
+    var now = Date.now();
+    agentRuns.forEach(function (r) { if ((r.ts || 0) > now - 60000) lastMinute++; });
+    var cap = getSpendCap();
+    var spent = todaySpendUsd();
+    var capPct = cap > 0 ? Math.min(100, Math.round(spent / cap * 100)) : 0;
+    var rulesApplied = agentRunsSubscribed;
+    var tokHtml;
+    if (lastWithUsage) {
+      var u = lastWithUsage.usage;
+      var total = u.total || 0;
+      var ag = AGENTS_UI.find(function (x) { return x.id === lastWithUsage.agent; });
+      var sum = (u.prompt || 0) + (u.completion || 0) + (u.thoughts || 0);
+      tokHtml = '<div style="font-size:12px;color:var(--ink3)">' + esc(ag ? ag.name : lastWithUsage.agent) + ' على ' + esc(lastWithUsage.qid) + ' — المجموع <span class="mono">' + total + '</span></div>' +
+        tokRow('المدخلات', u.prompt, 'var(--blue)') +
+        tokRow('المخرجات', u.completion, 'var(--green)') +
+        tokRow('التفكير', u.thoughts, 'var(--gold)') +
+        '<div class="meter-note">' + (u.prompt != null ? u.prompt : '—') + ' + ' + (u.completion != null ? u.completion : '—') + ' + ' + (u.thoughts != null ? u.thoughts : '—') + ' = ' + total + (sum === total ? ' بالظبط' : '') + ' — توكنز التفكير بتتسجل لوحدها من PR #34.</div>';
+    } else {
+      tokHtml = '<div class="meter-note">لسه مفيش تشغيلة موثّقة بالتوكنز — التوكنز بترجع من الـ Worker مع كل تشغيلة (PR #34).</div>';
+    }
+    box.innerHTML =
+      '<div>' +
+        '<div class="h-row"><b>المزوّد الحالي</b><span>Gemini — الأساسي</span></div>' +
+        '<div class="h-row" style="margin-top:6px"><b>النموذج</b><span class="mono">' + esc((lastRun && lastRun.model) || 'gemini-3.5-flash') + '</span></div>' +
+        '<div class="h-row" style="margin-top:6px"><b>الخادم</b><span>Cloudflare Worker</span></div>' +
+      '</div>' +
+      '<div class="health-div">' +
+        '<h4>حد الطلبات — الخطة المجانية</h4>' +
+        '<div class="h-row"><span>طلبات في الدقيقة لكل نموذج</span><b class="mono">5 / min</b></div>' +
+        '<div class="meter"><i style="width:' + Math.min(100, lastMinute / 5 * 100) + '%"></i></div>' +
+        '<div class="meter-note">' + (lastMinute ? ('في آخر دقيقة: ' + lastMinute + ' من 5 طلبات.') : 'لسه مفيش طلبات في آخر دقيقة.') + ' التشغيل المتسلسل بفاصل 13 ثانية بيحافظ على الحد — 7 وكلاء ياخدوا ~91 ثانية.</div>' +
+      '</div>' +
+      '<div class="health-div">' +
+        '<h4>تفصيلة توكنز آخر تشغيل موثّق</h4>' + tokHtml +
+      '</div>' +
+      '<div class="health-div">' +
+        '<h4>المزوّدين — إيقاف لكل مصدر</h4>' +
+        '<div class="prov-row"><div class="prov-main"><b>Gemini</b><span>الأساسي — شغال دلوقتي</span></div>' +
+          (isProviderStopped('gemini') ? '<span class="badge fail">متوقف</span>' : '<span class="badge ok">شغال</span>') +
+          '<button type="button" class="btn-stop' + (isProviderStopped('gemini') ? ' armed' : '') + '" data-provider-toggle="gemini"' + (admin ? '' : ' disabled') + '>' + (isProviderStopped('gemini') ? 'متوقف — دوس للتشغيل' : 'إيقاف المصدر') + '</button></div>' +
+        '<div class="prov-row"><div class="prov-main"><b>Groq</b><span>مرحلة تانية — مفتاح جديد خاص بـ MSK، لسه مش مربوط</span></div><span class="badge warn">مش مربوط</span><button type="button" class="btn-stop" disabled title="بيتفعل لما المصدر يتربط في المرحلة التانية">إيقاف المصدر</button></div>' +
+        '<div class="prov-row"><div class="prov-main"><b>OpenRouter</b><span>مرحلة تانية — نماذج :free، لسه مش مربوط</span></div><span class="badge warn">مش مربوط</span><button type="button" class="btn-stop" disabled title="بيتفعل لما المصدر يتربط في المرحلة التانية">إيقاف المصدر</button></div>' +
+        '<div class="meter-note">إيقاف المصدر بيمنع أي تشغيلة جديدة عليه فورًا — وده غير إيقاف وكيل بعينه من كارته.</div>' +
+      '</div>' +
+      '<div class="health-div">' +
+        '<h4>حد الإنفاق اليومي</h4>' +
+        '<div class="h-row"><span>إنفاق النهارده</span><b class="mono">$' + spent.toFixed(4) + '</b></div>' +
+        '<div class="meter"><i style="width:' + capPct + '%"></i></div>' +
+        '<div class="cap-row"><label for="spendCapInput">الحد اليومي ($)</label><input class="cap-input mono" id="spendCapInput" type="number" min="0" step="0.0001" placeholder="مثال: 1.0000" value="' + (capFocused && capDraft != null ? esc(capDraft) : (cap > 0 ? cap.toFixed(4) : '')) + '"' + (admin ? '' : ' disabled') + '><button type="button" class="btn small" data-spend-cap-save' + (admin ? '' : ' disabled') + '>تظبيط الحد</button></div>' +
+        '<div class="meter-note">الخطة المجانية إنفاقها صفر لحد دلوقتي. أول ما مزوّد مدفوع يتربط، تكلفة كل تشغيلة بتتحسب بـ 4 أرقام عشرية وتظهر في السجل، والتشغيل بيقف تلقائيًا أول ما إنفاق اليوم يعدّي الحد ده.</div>' +
+      '</div>' +
+      '<div class="health-div">' +
+        '<h4>حماية السجل</h4>' +
+        '<div class="h-row"><span>قراءة وكتابة سجل التشغيل</span><b>أدمن فقط</b></div>' +
+        '<div class="h-row" style="margin-top:6px"><span>دخول الأدمن</span><b>إيميل + كلمة سر</b></div>' +
+        '<div class="h-row" style="margin-top:6px"><span>حالة القواعد</span><b style="color:var(--amber)">' + (rulesApplied ? 'مطبقة — القراءة للأدمن بس' : 'لسه ما اتطبقتش') + '</b></div>' +
+        '<div class="meter-note">لحد ما قواعد Firebase تتطبق، السجل المشترك مفتوح زي باقي البنك — والنسخة المحلية هي الشغالة فعليًا دلوقتي.</div>' +
+      '</div>';
+    function tokRow(nm, val, color) {
+      var pct = total ? Math.round((val || 0) / total * 100) : 0;
+      return '<div class="tok-row"><span class="nm">' + nm + '</span><div class="bar"><i style="width:' + pct + '%;background:' + color + '"></i></div><b class="mono">' + (val != null ? val : '—') + '</b></div>';
+    }
+    if (capFocused) { var ni = $('spendCapInput'); if (ni) ni.focus(); }
+  }
+  function renderAgentsLog() {
+    var runs = $('agentRunsLog');
+    if (!runs) return;
+    var body = agentRunsHtml();
+    if (!agentRuns.length) {
+      runs.innerHTML = '<div class="empty">لسه مفيش تشغيلات متسجلة — كل تشغيل وكيل هيتسجل هنا بنتيجته وثقته والتوكنز.</div>';
+    } else if (!body) {
+      runs.innerHTML = '<div class="empty">مفيش تشغيلات مطابقة للفلتر الحالي — غيّر الفلتر أو امسحه بـ Esc.</div>';
+    } else {
+      runs.innerHTML = (agentRunsUnavailable
+        ? '<div class="empty">سجل التشغيل المشترك غير متاح — قواعد Firebase بتسمح للأدمن بس، أو تسجيل دخول الأدمن لسه مش مفعّل. المعروض هنا نسخة الجهاز بس.</div>'
+        : '') + body;
+    }
+    var foot = $('logFoot');
+    if (foot) {
+      var shown = filteredAgentRuns().length;
+      var ag = selectedLogAgent ? AGENTS_UI.find(function (x) { return x.id === selectedLogAgent; }) : null;
+      foot.textContent = 'بيعرض ' + shown + ' من ' + agentRuns.length + ' تشغيلات' +
+        (ag ? ' — وكيل: ' + ag.name : '') +
+        (logSearchTerm ? ' — بحث: «' + logSearchTerm + '»' : '') +
+        ' — صف «المراجع العام» بزمن — ده تسليم للمراجعة البشرية مش زمن نموذج، ومش محسوب في متوسط الزمن. التكلفة $0.0000 لكل التشغيلات لأن الخطة مجانية، وبتتحسب بـ 4 أرقام عشرية أول ما مزوّد مدفوع يتربط. السجل المحلي على الجهاز ده دلوقتي، والمشترك بيتزامن بعد دخول الأدمن بالإيميل وتطبيق القواعد.';
+    }
+    document.querySelectorAll('[data-log-filter]').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-log-filter') === logStatusFilter);
+    });
   }
 
   /* ---------- module template + EGU launch (brainstorm phase 7) ----------
@@ -1931,7 +2306,7 @@
     if (!box) return;
     box.innerHTML = MODULES_UI.map(function (m) {
       var count = countsForModule(m.id).total;
-      return '<div class="log-row"><span class="log-av" style="background:' + (m.status === 'active' ? '#177245' : '#9a6206') + '">' + esc(m.id.charAt(0)) + '</span>' +
+      return '<div class="log-row"><span class="log-av" style="background:' + (m.status === 'active' ? '#0E9B63' : '#9A6B00') + '">' + esc(m.id.charAt(0)) + '</span>' +
         '<span class="lg-main"><b>' + esc(m.name) + '</b> — ' + (m.status === 'active' ? 'نشط' : 'قريبًا') + ' · ' + count + ' سؤال' +
         '<span class="lg-detail">' + (m.chapters.length ? m.chapters.length + ' شابتر' : esc(m.note || 'الشباتر لسه مش معروفة.')) + '</span></span>' +
         (m.id === currentModule ? '<span class="chip green">الحالي</span>' : '<button type="button" class="btn small" data-module-switch="' + m.id + '">فتح</button>') + '</div>';
@@ -2664,6 +3039,9 @@
     document.querySelectorAll('[data-view]').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-view') === view); });
     var t = $('viewTitle'); if (t) t.textContent = VIEW_TITLES[view] || 'لوحة المتابعة';
     var ms = $('moreSheet'); if (ms) ms.hidden = true;
+    var sb = document.querySelector('.sidebar');
+    if (sb) sb.classList.remove('open');
+    var mt = $('menuToggle'); if (mt) mt.setAttribute('aria-expanded', 'false');
     window.scrollTo(0, 0);
     if (view === 'review') renderCard();
     if (view === 'dashboard') renderDashboard();
@@ -2870,11 +3248,11 @@
         '<button type="button" id="approveBtn" class="btn primary approve' + (q && q.approved ? ' approved' : '') + '"' + (dis || (!canDo('approve') ? ' disabled' : '')) + '>' + (q && q.approved ? '✓ معتمدة — اضغط للإلغاء' : '✓ اعتماد') + '</button>' +
         '<button type="button" id="answerBtn" class="btn"' + dis + '>' + (showAnswer ? 'إخفاء الإجابة' : 'إظهار الإجابة') + ' <kbd>S</kbd></button>' +
         '<button type="button" id="editBtn" class="btn"' + (dis || (!canDo('edit') ? ' disabled' : '')) + '>تعديل <kbd>E</kbd></button>' +
-        '<button type="button" id="delBtn" class="btn danger"' + (dis || (!canDo('delete') ? ' disabled' : '')) + '>حذف <kbd>Del</kbd></button>' +
+        '<button type="button" id="delBtn" class="btn danger"' + (dis || (!canDo('delete') ? ' disabled' : '')) + '>حذف <kbd>Del / T</kbd></button>' +
         '<button type="button" id="detailsBtn" class="btn"' + dis + '>' + (detailsOpen ? 'إخفاء التفاصيل' : 'عرض التفاصيل وسبب الإجابة') + '</button>' +
         '<button type="button" id="dupBtn" class="btn"' + ((!q || !isActiveDup(q)) ? ' hidden' : '') + '>' + (dupOpen ? 'إخفاء مجموعة التكرار' : 'عرض مجموعة التكرار') + '</button>' +
         '<span class="spacer"></span>' +
-        '<span class="kbd-hint"><span id="positionLabel">' + (q ? 'سؤال ' + (currentIndex + 1) + ' من ' + list.length : '') + '</span> · <kbd>A</kbd> اعتماد · <kbd>S</kbd> إجابة · <kbd>E</kbd> تعديل · <kbd>Del</kbd> حذف</span>' +
+        '<span class="kbd-hint"><span id="positionLabel">' + (q ? 'سؤال ' + (currentIndex + 1) + ' من ' + list.length : '') + '</span> · <kbd>A</kbd> اعتماد · <kbd>S</kbd> إجابة · <kbd>E</kbd> تعديل · <kbd>Del / T</kbd> حذف</span>' +
         '<button type="button" id="prevBtn" class="btn"' + dis + '>→ السابق</button>' +
         '<button type="button" id="nextBtn" class="btn"' + dis + '>التالي ←</button>' +
       '</div>';
@@ -3392,14 +3770,51 @@
       case 'fixFromDup': { var cq = filteredQuestions()[currentIndex]; if (cq && isActiveDup(cq)) { dupHighlightGid = cq.duplicateGroup; showView('duplicates'); renderAll(); } break; }
     }
   });
-  var al = $('agentsList');
-  if (al) al.addEventListener('click', function (e) {
-    var ts = e.target && e.target.closest ? e.target.closest('[data-worker-token-save]') : null;
+  /* Agents view: one delegated listener for every control — token,
+   * agent run/stop, provider stop, spend cap, pipeline, log filters,
+   * CSV export — plus card-click log filtering. */
+  var av = $('view-agents');
+  if (av) av.addEventListener('click', function (e) {
+    var t = e.target && e.target.closest ? e.target : null;
+    if (!t) return;
+    function closest(sel) { return t.closest ? t.closest(sel) : null; }
+    var ts = closest('[data-worker-token-save]');
     if (ts && !ts.disabled) { var inp = $('workerTokenInput'); var v = inp ? inp.value.trim() : ''; setWorkerToken(v); toast(v ? 'اتحفظ رمز تشغيل الوكلاء على الجهاز ده.' : 'اتمسح رمز تشغيل الوكلاء.'); renderAgents(); return; }
-    var b = e.target && e.target.closest ? e.target.closest('[data-agent-toggle]') : null;
+    var tc = closest('[data-worker-token-clear]');
+    if (tc && !tc.disabled) { var inp2 = $('workerTokenInput'); if (inp2) inp2.value = ''; setWorkerToken(''); toast('اتمسح رمز تشغيل الوكلاء.'); renderAgents(); return; }
+    var b = closest('[data-agent-toggle]');
     if (b && !b.disabled) { var tid = b.getAttribute('data-agent-toggle'); setAgentEnabled(tid, !isAgentEnabled(tid)); return; }
-    var r = e.target && e.target.closest ? e.target.closest('[data-agent-run]') : null;
-    if (r && !r.disabled) { runAgentOnCurrent(r.getAttribute('data-agent-run')); }
+    var r = closest('[data-agent-run]');
+    if (r && !r.disabled) { runAgentOnCurrent(r.getAttribute('data-agent-run')); return; }
+    var pv = closest('[data-provider-toggle]');
+    if (pv && !pv.disabled) { var pid = pv.getAttribute('data-provider-toggle'); setProviderStopped(pid, !isProviderStopped(pid)); return; }
+    var sc = closest('[data-spend-cap-save]');
+    if (sc && !sc.disabled) { var ci = $('spendCapInput'); setSpendCap(ci ? ci.value : ''); return; }
+    var pr = closest('[data-pipeline-run]');
+    if (pr && !pr.disabled) { runPipelineOnCurrent(); return; }
+    var lf = closest('[data-log-filter]');
+    if (lf) { logStatusFilter = lf.getAttribute('data-log-filter'); applyLogFilters(); return; }
+    var csv = closest('[data-log-csv]');
+    if (csv) { exportLogCsv(); return; }
+    var card = closest('.agent[data-agent]');
+    if (card) {
+      var aid = card.getAttribute('data-agent');
+      selectedLogAgent = selectedLogAgent === aid ? null : aid;
+      applyLogFilters();
+      try { var lr = $('agentRunsLog'); if (lr && selectedLogAgent) lr.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch (err) {}
+    }
+  });
+  var ls2 = $('logSearch');
+  if (ls2) ls2.addEventListener('input', function () { logSearchTerm = ls2.value; applyLogFilters(); });
+  var al2 = $('agentsList');
+  if (al2) al2.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var card = e.target && e.target.closest ? e.target.closest('.agent[data-agent]') : null;
+    if (!card) return;
+    e.preventDefault();
+    var aid = card.getAttribute('data-agent');
+    selectedLogAgent = selectedLogAgent === aid ? null : aid;
+    applyLogFilters();
   });
   var wcb = $('workerCheckBtn');
   if (wcb) wcb.addEventListener('click', function () { workerStatusChecked = true; checkWorkerStatus(); });
@@ -3480,6 +3895,13 @@
         $('nameOverlay').hidden = true; return;
       }
       if (!$('forgotOverlay').hidden) { e.preventDefault(); closeForgotToLogin(); return; }
+      // Agents view: Esc clears the run-log filters (search / agent /
+      // status) instead of doing nothing when no modal is open.
+      if (currentView === 'agents' && (logSearchTerm || selectedLogAgent || logStatusFilter !== 'all')) {
+        e.preventDefault();
+        if (typing && e.target && e.target.blur) e.target.blur();
+        clearLogFilters(); return;
+      }
     }
     // Name gate: nothing (not even Ctrl+Z) works before login — except
     // in tests, where window.MSK_SKIP_LOGIN_GATE bypasses the gate.
@@ -3497,7 +3919,8 @@
     // (where e.key for the A key is "ش", not "a").
     var act = (e.key || '').toLowerCase();
     if (e.code && e.code.indexOf('Key') === 0) act = e.code.slice(3).toLowerCase();
-    if (act === 't') { e.preventDefault(); $('themeBtn').click(); return; }   // theme
+    // '/' focuses the run-log search on the agents view (not while typing).
+    if (e.key === '/' && currentView === 'agents') { e.preventDefault(); var ls = $('logSearch'); if (ls) ls.focus(); return; }
     if (act === 'w') { e.preventDefault(); openWordPreview(); return; }       // Word export
     if (currentView !== 'review') return;
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.preventDefault();
@@ -3509,7 +3932,7 @@
     else if (act === 'a') { clickBtn('approveBtn'); }
     else if (act === 's') { clickBtn('answerBtn'); }
     else if (act === 'e') { clickBtn('editBtn'); }
-    else if (e.key === 'Delete') { clickBtn('delBtn'); }
+    else if (e.key === 'Delete' || act === 't') { clickBtn('delBtn'); }   // delete (Del or T)
     else if (act === 'm') { clickBtn('mururBtn'); }
   });
 
@@ -4429,6 +4852,15 @@
     applyTheme(cur === 'dark' ? 'light' : 'dark');
   });
 
+  /* ---------- collapsed mobile menu ---------- */
+  var mt = $('menuToggle');
+  if (mt) mt.addEventListener('click', function () {
+    var sb = document.querySelector('.sidebar');
+    if (!sb) return;
+    var open = sb.classList.toggle('open');
+    mt.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+
   /* ---------- init ---------- */
   initTheme();
   renderAll();
@@ -4494,6 +4926,13 @@
     _testWorkerUrl: function () { return WORKER_URL; },
     _testCheckWorker: checkWorkerStatus,
     _testRunAgent: runAgentOnCurrent,
+    _testRunPipeline: runPipelineOnCurrent,
+    _testIsProviderStopped: isProviderStopped,
+    _testSetProviderStopped: setProviderStopped,
+    _testGetSpendCap: getSpendCap,
+    _testSetSpendCap: setSpendCap,
+    _testTodaySpendUsd: todaySpendUsd,
+    _testSpendCapBlocks: spendCapBlocks,
     _testWorkerStatus: function () { return workerStatus; },
     _testAgentsList: function () { return AGENTS_UI; },
     _testCounts: counts,
