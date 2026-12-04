@@ -1876,6 +1876,25 @@
    * only changes the Firebase identity. The password is cleared after
    * every attempt and is never stored or logged. */
   function setAdminAuthStatus(text) { var aas = $('adminAuthStatus'); if (aas) aas.textContent = text; }
+  /* A failed admin sign-in must leave its specific reason visible.
+   * renderAgents() rewrites #adminAuthStatus on every render, so a
+   * plain setAdminAuthStatus() in the failure path is wiped at once
+   * by the generic "anonymous sign-in" line. Keep the last error
+   * plus its time; renderAgents() shows it (while fresh) instead of
+   * the generic line. Cleared on a new attempt or a successful
+   * sign-in, so a stale reason never outlives the attempt. */
+  var lastAdminAuthError = '';
+  var lastAdminAuthErrorAt = 0;
+  var ADMIN_AUTH_ERROR_TTL_MS = 60000;
+  function setAdminAuthError(text) {
+    lastAdminAuthError = text;
+    lastAdminAuthErrorAt = Date.now();
+    setAdminAuthStatus(text);
+  }
+  function clearAdminAuthError() { lastAdminAuthError = ''; lastAdminAuthErrorAt = 0; }
+  function freshAdminAuthError() {
+    return (lastAdminAuthError && (Date.now() - lastAdminAuthErrorAt) < ADMIN_AUTH_ERROR_TTL_MS) ? lastAdminAuthError : '';
+  }
   function adminAuthErrorText(err) {
     var code = (err && err.code) || '';
     if (code === 'auth/operation-not-allowed') return 'تسجيل دخول الأدمن بالإيميل لسه مش مفعّل في Firebase — فعّله من Authentication > Sign-in method > Email/Password، وبعدين حاول تاني.';
@@ -2013,7 +2032,8 @@
       if (s && s.adminAuth) {
         aas.textContent = 'مسجّل دخول أدمن: ' + (s.adminEmail || '') + ' — سجل التشغيل المشترك بيتزامن.';
       } else if (s && s.ready) {
-        aas.textContent = 'دخول مجهول — سجل التشغيل المشترك مش هيتزامن إلا بعد تسجيل دخول الأدمن.';
+        var recentErr = freshAdminAuthError();
+        aas.textContent = recentErr || 'دخول مجهول — سجل التشغيل المشترك مش هيتزامن إلا بعد تسجيل دخول الأدمن.';
       } else {
         aas.textContent = 'المزامنة مش متاحة دلوقتي (محلي بس) — تسجيل دخول الأدمن محتاج اتصال.';
       }
@@ -3825,17 +3845,19 @@
     var email = em ? em.value.trim() : ''; var pass = pw ? pw.value : '';
     if (!s || typeof s.signInAdmin !== 'function') { setAdminAuthStatus('المزامنة مش متاحة دلوقتي — تسجيل دخول الأدمن محتاج اتصال.'); return; }
     if (!email || !pass) { setAdminAuthStatus('اكتب إيميل الأدمن وكلمة السر الأول.'); return; }
+    clearAdminAuthError();
     setAdminAuthStatus('جارٍ تسجيل دخول الأدمن…');
     asib.disabled = true;
     s.signInAdmin(email, pass).then(function () {
       asib.disabled = false;
       if (pw) pw.value = '';
+      clearAdminAuthError();
       toast('تم تسجيل دخول الأدمن — سجل التشغيل المشترك هيتزامن.');
       renderAgents();
     }).catch(function (err) {
       asib.disabled = false;
       if (pw) pw.value = '';
-      setAdminAuthStatus(adminAuthErrorText(err));
+      setAdminAuthError(adminAuthErrorText(err));
       renderAgents();
     });
   });
@@ -3843,7 +3865,7 @@
   if (asob) asob.addEventListener('click', function () {
     var s = window.MSK_SYNC;
     if (!s || typeof s.signOutAdmin !== 'function') return;
-    s.signOutAdmin().then(function () { toast('تم تسجيل خروج الأدمن — رجعت للدخول المجهول.'); renderAgents(); }).catch(function () { renderAgents(); });
+    s.signOutAdmin().then(function () { clearAdminAuthError(); toast('تم تسجيل خروج الأدمن — رجعت للدخول المجهول.'); renderAgents(); }).catch(function () { renderAgents(); });
   });
   $('firstUnapprovedBtn').addEventListener('click', function () {
     // Go to the first unapproved question in the whole bank (not just

@@ -1519,6 +1519,31 @@ async function loadPage(port, seedStorage, opts) {
     check('opened menu lists every screen (8 nav destinations)', ['dashboard', 'review', 'duplicates', 'agents', 'report', 'import', 'trash', 'guide'].every(function (v) { return navViews.indexOf(v) !== -1; }), navViews.join(','));
     click21($21('menuToggle'));
     check('menu button closes the sidebar nav again', sb34.classList.contains('open') === false && $21('menuToggle').getAttribute('aria-expanded') === 'false');
+    // 35. Admin sign-in failure: the specific error must survive the
+    //     render that follows it. It used to be wiped at once by the
+    //     generic "anonymous sign-in" line in renderAgents().
+    const dom22 = await loadPage(port, {}, { skipGate: true });
+    const w22 = dom22.window; const d22 = w22.document;
+    errors = errors.concat(dom22._errors);
+    const $22 = (id) => d22.getElementById(id);
+    const click22 = (el) => el.dispatchEvent(new w22.MouseEvent('click', { bubbles: true, cancelable: true }));
+    w22.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    click22(d22.querySelector('[data-view="agents"]'));
+    w22.MSK_SYNC = { ready: true, adminAuth: false, adminEmail: '', signInAdmin: function () { return Promise.reject({ code: 'auth/invalid-credential' }); } };
+    $22('adminEmailInput').value = 'admin@example.com';
+    $22('adminPassInput').value = 'wrong-password';
+    click22($22('adminSignInBtn'));
+    await sleep(100);
+    check('failed admin sign-in shows the specific reason, not the generic anonymous line', $22('adminAuthStatus').textContent.indexOf('الإيميل أو كلمة السر غلط') !== -1, $22('adminAuthStatus').textContent);
+    // The error must survive another full render cycle too.
+    w22.MSK_APP.onAdminAuthChanged();
+    check('admin sign-in error survives a later renderAgents()', $22('adminAuthStatus').textContent.indexOf('الإيميل أو كلمة السر غلط') !== -1, $22('adminAuthStatus').textContent);
+    // A successful sign-in clears it and shows the signed-in line.
+    w22.MSK_SYNC.signInAdmin = function () { w22.MSK_SYNC.adminAuth = true; w22.MSK_SYNC.adminEmail = 'admin@example.com'; return Promise.resolve(); };
+    $22('adminPassInput').value = 'correct-password';
+    click22($22('adminSignInBtn'));
+    await sleep(100);
+    check('successful admin sign-in clears the error and shows the signed-in line', $22('adminAuthStatus').textContent.indexOf('مسجّل دخول أدمن') !== -1 && $22('adminAuthStatus').textContent.indexOf('الإيميل أو كلمة السر غلط') === -1, $22('adminAuthStatus').textContent);
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
