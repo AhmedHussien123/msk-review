@@ -27,7 +27,7 @@ const seenUrls = [];
 let fetchBehaviour = null; // optional (url) => Response, set by individual checks
 const realFetch = globalThis.fetch;
 function geminiOk() {
-  return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"answer":"A","reason":"curriculum supports it","confidence":90}' }] } }], usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 45, totalTokenCount: 165 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"answer":"A","reason":"curriculum supports it","confidence":90}' }] } }], usageMetadata: { promptTokenCount: 147, candidatesTokenCount: 77, totalTokenCount: 520, thoughtsTokenCount: 296 } }), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 function geminiOkNoUsage() {
   return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"answer":"A","reason":"curriculum supports it","confidence":90}' }] } }] }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -66,7 +66,8 @@ check('env key is the one sent to Gemini', seenKeys[0] === 'env-key-123', String
 check('run response carries provider gemini', r.json.provider === 'gemini', String(r.json.provider));
 check('run response carries the model actually used', r.json.model === 'gemini-3.5-flash', String(r.json.model));
 check('run response carries serverMs as a number', typeof r.json.serverMs === 'number' && r.json.serverMs >= 0, String(r.json.serverMs));
-check('run response maps usageMetadata to prompt/completion/total', r.json.usage && r.json.usage.prompt === 120 && r.json.usage.completion === 45 && r.json.usage.total === 165, JSON.stringify(r.json.usage));
+check('run response maps usageMetadata to prompt/completion/total/thoughts/cached', r.json.usage && r.json.usage.prompt === 147 && r.json.usage.completion === 77 && r.json.usage.total === 520 && r.json.usage.thoughts === 296 && r.json.usage.cached === null, JSON.stringify(r.json.usage));
+check('usage total counts thoughts: total - (prompt + completion) equals thoughts', r.json.usage && (r.json.usage.total - r.json.usage.prompt - r.json.usage.completion) === r.json.usage.thoughts, JSON.stringify(r.json.usage));
 fetchBehaviour = () => geminiOkNoUsage();
 r = await runSolver({ env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
 check('run response carries usage null when Gemini omits usageMetadata', r.status === 200 && r.json.usage === null, JSON.stringify(r.json.usage));

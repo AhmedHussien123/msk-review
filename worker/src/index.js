@@ -159,7 +159,11 @@ async function callGeminiWithModel(apiKey, prompt, model) {
   var um = data.usageMetadata || null;
   var usage = null;
   if (um && typeof um.promptTokenCount === 'number' && typeof um.candidatesTokenCount === 'number' && typeof um.totalTokenCount === 'number') {
-    usage = { prompt: um.promptTokenCount, completion: um.candidatesTokenCount, total: um.totalTokenCount };
+    // total is Gemini's own number and may exceed prompt + completion:
+    // thinking models count internal thoughts tokens in the total (and
+    // bill them), so record thoughts and cached separately, never folded
+    // into prompt or completion.
+    usage = { prompt: um.promptTokenCount, completion: um.candidatesTokenCount, total: um.totalTokenCount, thoughts: typeof um.thoughtsTokenCount === 'number' ? um.thoughtsTokenCount : null, cached: typeof um.cachedContentTokenCount === 'number' ? um.cachedContentTokenCount : null };
   }
   return { text: text.map(function (p) { return p.text || ''; }).join(''), model: model, usage: usage };
 }
