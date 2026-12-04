@@ -1333,6 +1333,34 @@ async function loadPage(port, seedStorage, opts) {
     await sleep(50);
     check('Correct status with an empty source answer is still not ready', c17().ready === 0, JSON.stringify(c17()));
     w3.docx = undefined;
+
+    // 30. One counting source (fix 2026-12-04): Dashboard and Review must
+    //     never disagree again. Root cause: the dashboard breakdown used
+    //     to partition by priority (unapproved first), so a question that
+    //     was BOTH unapproved AND Needs Review was bucketed under
+    //     "unapproved" — live the dashboard showed 7 needs-review while
+    //     the Review filter showed 8. The seed bank reproduces it: 6 of
+    //     its 8 Needs Review questions are unapproved, so the old
+    //     partition gave breakdown.needsReview = 2, not 8.
+    const dom18 = await loadPage(port, {}, { skipGate: true });
+    const w18 = dom18.window; const d18 = w18.document;
+    errors = errors.concat(dom18._errors);
+    const $18 = (id) => d18.getElementById(id);
+    const c18 = () => w18.MSK_APP._testCounts();
+    const b18 = () => w18.MSK_APP._testNeedsDecisionBreakdown();
+    check('single source: breakdown needs-review equals the raw Needs Review count (8, not 2)', b18().needsReview === c18().needsReview && c18().needsReview === 8, JSON.stringify(b18()) + ' / ' + JSON.stringify(c18()));
+    check('single source: breakdown buckets sum exactly to needsDecision (74)', (b18().unapproved + b18().disputed + b18().needsReview + b18().dupOnly) === c18().needsDecision && c18().needsDecision === 74, JSON.stringify(b18()));
+    check('single source: dashboard sub-line shows the same 8 needs-review as the Review filter', $18('reviewSub').textContent.indexOf('8 محتاجة مراجعة') !== -1 && $18('reviewNum').textContent === '74', $18('reviewSub').textContent);
+    check('single source: Review seg count equals the dashboard breakdown needs-review', d18.querySelector('#statusSeg [data-cnt="review"]').textContent === String(b18().needsReview) && d18.querySelector('#statusSeg [data-cnt="review"]').textContent === '8', d18.querySelector('#statusSeg [data-cnt="review"]').textContent);
+    check('single source: Review seg lists exactly the 8 Needs Review questions', (function () {
+      d18.querySelector('#statusSeg button[data-s="review"]').dispatchEvent(new w18.MouseEvent('click', { bubbles: true, cancelable: true }));
+      return d18.querySelectorAll('#qList .qitem').length === 8;
+    })(), String(d18.querySelectorAll('#qList .qitem').length));
+    check('single source: countsForModule(MSK) matches counts(), EGU is empty', (function () {
+      var m = w18.MSK_APP._testCountsForModule('MSK');
+      var e = w18.MSK_APP._testCountsForModule('EGU');
+      return m.total === c18().total && m.needsDecision === c18().needsDecision && m.breakdown.needsReview === b18().needsReview && e.total === 0 && e.needsDecision === 0 && e.breakdown.needsReview === 0;
+    })(), JSON.stringify(w18.MSK_APP._testCountsForModule('EGU')));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

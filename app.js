@@ -122,9 +122,9 @@
   /* Groups of questions sharing a duplicateGroup id. includeDissolved
    * keeps dissolved groups in the list (the report needs them); the
    * default (false) is only groups that still exist as groups. */
-  function groupByDup(includeDissolved) {
+  function groupByDup(includeDissolved, qs) {
     var map = {}, order = [];
-    moduleQuestions().forEach(function (q) {
+    (qs || moduleQuestions()).forEach(function (q) {
       if (!q.duplicateGroup) return;
       if (!includeDissolved && q.dupDissolved) return;
       if (!map[q.duplicateGroup]) { map[q.duplicateGroup] = { gid: q.duplicateGroup, members: [], dissolved: false }; order.push(map[q.duplicateGroup]); }
@@ -214,20 +214,16 @@
    * number the dashboard leads with and the ONLY set Word export
    * draws from. */
   function isReady(q) { return isFormReady(q) && hasAnswerSource(q) && hasSourceAndChapter(q); }
-  /* Partition of needsDecision() into disjoint buckets (in this
-   * priority order: unapproved, then Disputed, then Needs Review,
-   * then duplicate-decision-only) so the dashboard breakdown adds
-   * up to the needsDecision total exactly, with no double-counting. */
+  /* Partition of needsDecision() into disjoint buckets — DERIVED from
+   * counts(), never computed by a second independent loop. counts()
+   * builds the breakdown in the same single pass as every other count,
+   * so the dashboard breakdown and the Review filter can never drift
+   * apart again (fix 2026-12-04: the old partition counted unapproved
+   * first, so a question that was BOTH unapproved AND Needs Review was
+   * bucketed under "unapproved" and the dashboard showed 7 needs-review
+   * while the Review filter showed 8). */
   function needsDecisionBreakdown() {
-    var b = { unapproved: 0, disputed: 0, needsReview: 0, dupOnly: 0 };
-    moduleQuestions().forEach(function (q) {
-      if (!needsDecision(q)) return;
-      if (!q.approved) b.unapproved++;
-      else if (q.reviewStatus === 'Disputed') b.disputed++;
-      else if (q.reviewStatus === 'Needs Review') b.needsReview++;
-      else b.dupOnly++;
-    });
-    return b;
+    return counts().breakdown;
   }
   /* Approved + form-ready but NOT source-backed: the group that used
    * to be exported as "ready". Never exported as source-backed. */
@@ -1527,7 +1523,7 @@
     if (!box) return;
     var counts = {};
     var notStarted = 0;
-    state.questions.forEach(function (q) {
+    moduleQuestions().forEach(function (q) {
       var st = q.pipeline && q.pipeline.stage;
       if (st && PIPELINE_LABEL[st]) counts[st] = (counts[st] || 0) + 1;
       else notStarted++;
@@ -1594,8 +1590,7 @@
     var box = $('modulesList');
     if (!box) return;
     box.innerHTML = MODULES_UI.map(function (m) {
-      var n = moduleQuestions().length;
-      var count = m.id === currentModule ? n : (m.id === 'MSK' ? state.questions.filter(function (q) { return (q.module || 'MSK') === 'MSK'; }).length : 0);
+      var count = countsForModule(m.id).total;
       return '<div class="log-row"><span class="log-av" style="background:' + (m.status === 'active' ? '#177245' : '#9a6206') + '">' + esc(m.id.charAt(0)) + '</span>' +
         '<span class="lg-main"><b>' + esc(m.name) + '</b> — ' + (m.status === 'active' ? 'نشط' : 'قريبًا') + ' · ' + count + ' سؤال' +
         '<span class="lg-detail">' + (m.chapters.length ? m.chapters.length + ' شابتر' : esc(m.note || 'الشباتر لسه مش معروفة.')) + '</span></span>' +
@@ -1889,7 +1884,7 @@
   /* ---------- derived data ---------- */
   function filesList() {
     var map = {};
-    state.questions.forEach(function (q) {
+    moduleQuestions().forEach(function (q) {
       var f = q.sourceFile || 'بدون ملف';
       if (!map[f]) map[f] = { sourceFile: f, source: q.source || '', count: 0, approved: 0 };
       map[f].count++;
@@ -1941,32 +1936,56 @@
     }
     return list;
   }
-  function counts() {
-    var qs = moduleQuestions();
+  /* THE single counting source (fix 2026-12-04): every count the
+   * Dashboard, the Review screen, the tiles and the Word export show
+   * comes from countsForModule() — one pass over one module's questions.
+   * No screen computes its own count with a separate query/filter, so
+   * two screens can never disagree about the same number again.
+   * The needsDecision breakdown is built in the SAME pass, partitioned
+   * status-first (Needs Review, then Disputed, then unapproved, then
+   * duplicate-decision-only): a question that is BOTH unapproved AND
+   * Needs Review is bucketed under Needs Review, so breakdown.needsReview
+   * IS the raw Needs Review count the Review filter shows, and the four
+   * buckets are disjoint and sum exactly to needsDecision. */
+  function countsForModule(moduleId) {
+    var qs = state.questions.filter(function (q) { return (q.module || 'MSK') === moduleId; });
     // "مجموعات مكررة" counts only groups that still need a decision
     // (not dissolved, at least one member undecided) — decided and
     // dissolved groups leave the badge/tile, like the dashboard queue.
-    var pendingGroups = groupByDup(false).filter(dupGroupNeedsDecision);
+    var pendingGroups = groupByDup(false, qs).filter(dupGroupNeedsDecision);
     var pendingRows = 0;
     pendingGroups.forEach(function (g) { pendingRows += g.members.length; });
-    return {
-      total: qs.length,
-      approved: qs.filter(function (q) { return q.approved; }).length,
-      ready: qs.filter(isReady).length,
-      formReady: qs.filter(isFormReady).length,
-      readyMissingSource: qs.filter(function (q) { return isFormReady(q) && !isReady(q); }).length,
-      sourceMissing: qs.filter(function (q) { return !hasAnswerSource(q); }).length,
-      approvedNotReady: qs.filter(function (q) { return q.approved && hasOpenIssue(q); }).length,
-      needsDecision: qs.filter(needsDecision).length,
-      needsReview: qs.filter(function (q) { return q.reviewStatus === 'Needs Review'; }).length,
-      disputed: qs.filter(function (q) { return q.reviewStatus === 'Disputed'; }).length,
-      dupGroups: pendingGroups.length,
-      dupRows: pendingRows,
-      unclassified: qs.filter(isUnclassified).length,
-      heldOut: qs.filter(function (q) { return !!q.heldOut; }).length,
-      hardForReview: qs.filter(function (q) { return !!q.hardForReview; }).length
+    var c = {
+      total: 0, approved: 0, ready: 0, formReady: 0, readyMissingSource: 0,
+      sourceMissing: 0, approvedNotReady: 0, needsDecision: 0, needsReview: 0,
+      disputed: 0, dupGroups: pendingGroups.length, dupRows: pendingRows,
+      unclassified: 0, heldOut: 0, hardForReview: 0,
+      breakdown: { needsReview: 0, disputed: 0, unapproved: 0, dupOnly: 0 }
     };
+    qs.forEach(function (q) {
+      c.total++;
+      if (q.approved) c.approved++;
+      if (isReady(q)) c.ready++;
+      if (isFormReady(q)) c.formReady++;
+      if (isFormReady(q) && !isReady(q)) c.readyMissingSource++;
+      if (!hasAnswerSource(q)) c.sourceMissing++;
+      if (q.approved && hasOpenIssue(q)) c.approvedNotReady++;
+      if (q.reviewStatus === 'Needs Review') c.needsReview++;
+      if (q.reviewStatus === 'Disputed') c.disputed++;
+      if (isUnclassified(q)) c.unclassified++;
+      if (q.heldOut) c.heldOut++;
+      if (q.hardForReview) c.hardForReview++;
+      if (needsDecision(q)) {
+        c.needsDecision++;
+        if (q.reviewStatus === 'Needs Review') c.breakdown.needsReview++;
+        else if (q.reviewStatus === 'Disputed') c.breakdown.disputed++;
+        else if (!q.approved) c.breakdown.unapproved++;
+        else c.breakdown.dupOnly++;
+      }
+    });
+    return c;
   }
+  function counts() { return countsForModule(currentModule); }
   /* Human-readable list of what is still open, by qid. */
   function openIssues() {
     var qs = moduleQuestions();
@@ -2022,12 +2041,12 @@
     // Approved questions that still have open issues are surfaced
     // explicitly — they are NOT silently un-approved, but they are not
     // "ready" either, and they never reach the Word files.
-    var notReady = state.questions.filter(function (q) { return q.approved && hasOpenIssue(q); }).map(function (q) { return q.qid; });
+    var notReady = moduleQuestions().filter(function (q) { return q.approved && hasOpenIssue(q); }).map(function (q) { return q.qid; });
     if (notReady.length) parts.push('معتمدة لكن فيها مشاكل مفتوحة: ' + notReady.join('، '));
     // Form-ready but missing a source answer: approved, no open issue,
     // yet NOT ready for export. Count only (the list is long) — the
     // Word preview names them individually.
-    var missingSrc = moduleQuestions().filter(function (q) { return isFormReady(q) && !isReady(q); }).length;
+    var missingSrc = counts().readyMissingSource; // same single source as the tiles, not a second filter
     if (missingSrc) parts.push('جاهزة شكلاً لكن ناقصها مصدر إجابة: ' + missingSrc + ' (مش هتدخل الوورد لحد ما يتسجل مصدر الإجابة)');
     if (o.unapproved.length) parts.push(o.unapproved.join(' و ') + ' مش معتمدة');
     if (o.heldOut.length) parts.push(o.heldOut.join(' و ') + ' مستبعدة');
@@ -2186,7 +2205,7 @@
     renderModules();
     // Chapter bars: ready / total per chapter, in Dr Omar's chapter order.
     var groups = {};
-    state.questions.forEach(function (q) {
+    moduleQuestions().forEach(function (q) {
       var ch = displayChapter(q);
       if (!groups[ch]) groups[ch] = { total: 0, ready: 0 };
       groups[ch].total++;
@@ -3334,13 +3353,13 @@
   }
   // Approved but with open issues: excluded from Word, shown as a warning.
   function notReadyApproved() {
-    return state.questions.filter(function (q) {
+    return moduleQuestions().filter(function (q) {
       return q.approved && hasOpenIssue(q) && q.keepDecision !== 'Remove';
     });
   }
   // Approved questions excluded ONLY because their keep decision is Remove.
   function excludedRemoved() {
-    return state.questions.filter(function (q) {
+    return moduleQuestions().filter(function (q) {
       return q.approved && !q.heldOut && q.keepDecision === 'Remove';
     });
   }
@@ -4092,6 +4111,7 @@
     _testIsAgentEnabled: isAgentEnabled,
     _testAgentsList: function () { return AGENTS_UI; },
     _testCounts: counts,
+    _testCountsForModule: countsForModule,
     _testIsReady: isReady,
     _testIsFormReady: isFormReady,
     _testHasAnswerSource: hasAnswerSource,
