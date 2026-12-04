@@ -1384,6 +1384,13 @@ async function loadPage(port, seedStorage, opts) {
     await sleep(200);
     check('worker status check reports the Worker as live', $19('workerStatus').textContent.indexOf('شغال') !== -1 && $19('workerStatus').textContent.indexOf('7 وكلاء') !== -1, $19('workerStatus').textContent);
     check('agents view has a run button per agent (admin)', !!d19.querySelector('[data-agent-run="solver"]') && d19.querySelector('[data-agent-run="solver"]').disabled === false);
+    // Run token is required now: without a stored token the run fails
+    // visibly asking for it, before any fetch.
+    const ranNoToken = await w19.MSK_APP._testRunAgent('solver');
+    check('run without a stored worker token fails visibly asking for the token', ranNoToken === false && $19('workerStatus').textContent.indexOf('رمز تشغيل الوكلاء') !== -1, $19('workerStatus').textContent);
+    // Store a dummy token so the run flows below reach the stubbed fetch
+    // (the token itself is verified in tests/worker.test.mjs, not here).
+    w19.localStorage.setItem('msk-review-worker-token-v1', 'test-token');
     // Run with NO_API_KEY: visible error, no pipeline change.
     w19.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: 'NO_API_KEY', agent: 'solver', detail: 'No Gemini API key was supplied.' }) });
     const ranNoKey = await w19.MSK_APP._testRunAgent('solver');

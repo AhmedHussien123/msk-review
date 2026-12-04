@@ -66,7 +66,7 @@ function corsHeaders(request) {
   return {
     'Access-Control-Allow-Origin': SITE_ORIGIN,
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, x-gemini-key',
+    'Access-Control-Allow-Headers': 'Content-Type, x-gemini-key, x-worker-token',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin'
   };
@@ -79,8 +79,10 @@ function withCors(res, request) {
   return new Response(res.body, { status: res.status, headers: headers });
 }
 
-function json(body, status) {
-  return new Response(JSON.stringify(body), { status: status || 200, headers: { 'content-type': 'application/json' } });
+function json(body, status, extraHeaders) {
+  var headers = { 'content-type': 'application/json' };
+  if (extraHeaders) Object.keys(extraHeaders).forEach(function (k) { headers[k] = extraHeaders[k]; });
+  return new Response(JSON.stringify(body), { status: status || 200, headers: headers });
 }
 
 function findAgent(id) {
@@ -217,6 +219,69 @@ function resolveApiKey(body, request, env) {
   return '';
 }
 
+/**
+ * Run-token auth + rate limit (2026-12-04): CORS only stops browsers —
+ * anyone who knows the URL can POST /run/... with curl and burn the
+ * team's Gemini key (verified live: a request with no key and no Origin
+ * still reached Gemini through the env secret). So /run requires a
+ * shared secret: env WORKER_TOKEN, sent as the x-worker-token header.
+ * Fail closed — if the secret is not set, /run answers 503
+ * WORKER_TOKEN_NOT_SET instead of running unauthenticated. On top of
+ * the token, each IP gets 30 /run calls per minute (sliding window,
+ * in-memory per isolate — best-effort, not a global cap); over that,
+ * 429 RATE_LIMITED with Retry-After: 60. GET / and /agents stay public
+ * (no key spend there); /audit spends nothing either.
+ *
+ * Honest limit: the site sends this token from the browser, so anyone
+ * who opens the site can read it from the page — the token stops
+ * blind drive-by abuse, it is not a lock. The rate limit caps what a
+ * leaked token can burn. Real per-reviewer auth is a later step.
+ */
+const WORKER_TOKEN_HEADER = 'x-worker-token';
+const RATE_LIMIT_PER_MINUTE = 30;
+const RATE_LIMIT_WINDOW_MS = 60000;
+const rateBuckets = new Map(); // ip -> array of request timestamps
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function checkRunAuth(request, env) {
+  var expected = (env && env.WORKER_TOKEN) || '';
+  if (!expected) return { ok: false, status: 503, error: 'WORKER_TOKEN_NOT_SET', detail: 'No WORKER_TOKEN secret is set on this Worker — set it in Cloudflare (Workers > msk-review-agents > Settings > Variables and Secrets). /run stays closed until then.' };
+  var given = (request && request.headers) ? (request.headers.get(WORKER_TOKEN_HEADER) || '') : '';
+  if (!timingSafeEqual(given, expected)) return { ok: false, status: 401, error: 'UNAUTHORIZED', detail: 'Missing or wrong x-worker-token header. The run token is shared privately with the team, never committed to the repo.' };
+  return { ok: true };
+}
+
+function clientIp(request) {
+  var h = (request && request.headers) || null;
+  if (!h) return 'unknown';
+  var cf = h.get('cf-connecting-ip') || '';
+  if (cf) return cf.trim();
+  var xff = h.get('x-forwarded-for') || '';
+  if (xff) return (xff.split(',')[0] || '').trim() || 'unknown';
+  return 'unknown';
+}
+
+function checkRateLimit(request) {
+  var ip = clientIp(request);
+  var now = Date.now();
+  var hits = (rateBuckets.get(ip) || []).filter(function (t) { return now - t < RATE_LIMIT_WINDOW_MS; });
+  if (hits.length >= RATE_LIMIT_PER_MINUTE) {
+    rateBuckets.set(ip, hits);
+    return { ok: false, status: 429, error: 'RATE_LIMITED', detail: 'Too many /run calls from this IP — 30 per minute. Wait a minute and retry.' };
+  }
+  hits.push(now);
+  rateBuckets.set(ip, hits);
+  if (rateBuckets.size > 5000) rateBuckets.delete(rateBuckets.keys().next().value);
+  return { ok: true };
+}
+
 async function runAgent(agent, body, apiKey) {
   if (agentStopped(agent, body)) {
     return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0 }, 423);
@@ -288,7 +353,17 @@ export default {
       } else {
         var body = {};
         try { body = await request.json(); } catch (e) { body = {}; }
-        res = await runAgent(agent, body, resolveApiKey(body, request, env));
+        var auth = checkRunAuth(request, env);
+        if (!auth.ok) {
+          res = json({ error: auth.error, agent: agentId, detail: auth.detail }, auth.status);
+        } else {
+          var limited = checkRateLimit(request);
+          if (!limited.ok) {
+            res = json({ error: limited.error, agent: agentId, detail: limited.detail }, limited.status, { 'retry-after': '60' });
+          } else {
+            res = await runAgent(agent, body, resolveApiKey(body, request, env));
+          }
+        }
       }
     } else if (request.method === 'POST' && path === '/audit') {
       var entry = {};
