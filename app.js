@@ -1397,6 +1397,17 @@
     { id: 'general-reviewer', name: 'المراجع العام', nameEn: 'General Reviewer', stage: 6, job: 'Muse / زعتر — يراجع شغل كل الوكلاء اللي قبله، ويرجّع الغلط لصاحبه، والتوصية النهائية للفريق ود. عمر.', permissions: 'recommend-approve', confidenceThreshold: 80 },
     { id: 'reporter', name: 'المُبلِّغ', nameEn: 'Reporter', stage: 7, job: 'يكتب تقرير كل دفعة: كام دخل واتقبل واترفض وليه، التكرارات، المشبوه، مين عمل إيه.', permissions: 'read-only', confidenceThreshold: 0 }
   ];
+  /* The deployed agent-company Worker (Cloudflare). The site calls it
+   * from the browser, so the Worker answers CORS preflight for the
+   * site origin only (see worker/src/index.js). No Gemini key is ever
+   * stored here: the Worker reads its GEMINI_API_KEY secret, and a
+   * missing secret surfaces as a visible NO_API_KEY error, never a
+   * silent failure. Wiring is live only after the CORS build is
+   * deployed — see worker/README.md. */
+  var WORKER_URL = 'https://msk-review-agents.jbdh2164.workers.dev';
+  var workerStatus = { state: 'unknown', text: 'لم يتم فحص اتصال الـ Worker بعد.' };
+  var workerStatusChecked = false;
+  var workerRunning = null; // agent id currently running, or null
   var PIPELINE_STAGES = [
     { id: 'extracted', label: 'استخراج' },
     { id: 'classified', label: 'تصنيف' },
@@ -1445,6 +1456,123 @@
     logActivity(enabled ? 'شغّل وكيل' : 'أوقف وكيل (طوارئ)', a.name + ' — ' + (enabled ? 'رجع للخط' : 'شغله بيتحول للبشري لحد ما يتصلح'));
     renderAgents();
     return true;
+  }
+  /* ---------- Worker calls (site -> Cloudflare Worker) ----------
+   * checkWorkerStatus() GETs the Worker root once per page load and
+   * shows the result in the agents view. runAgentOnCurrent() POSTs the
+   * currently shown question to one agent and records the pipeline
+   * stage it reached. Every failure is shown in #workerStatus — a
+   * missing Gemini secret (503 NO_API_KEY), a model error, or a
+   * network/CORS failure (fetch throwing) — never silent. A run result
+   * is NOT written to the audit log: the worker's decision ('ok' /
+   * 'human') is not an accept/reject/return verdict, and recording it
+   * as one would mislabel the question. */
+  function workerFetch() {
+    if (typeof window !== 'undefined' && typeof window.fetch === 'function') return window.fetch;
+    if (typeof fetch === 'function') return fetch;
+    return null;
+  }
+  function workerErrorText(err, resJson, status) {
+    if (resJson && resJson.error === 'NO_API_KEY') return 'الـ Worker شغال بس مفيش مفتاح Gemini (NO_API_KEY) — حط الـ secret GEMINI_API_KEY في Cloudflare (Workers > msk-review-agents > Settings > Variables and Secrets).';
+    if (resJson && resJson.error === 'MODEL_ERROR') return 'خطأ من النموذج (Gemini): ' + (resJson.detail || 'من غير تفاصيل') + ' — تحقق من المفتاح.';
+    if (resJson && resJson.error) return 'خطأ من الـ Worker: ' + resJson.error + (resJson.detail ? ' — ' + resJson.detail : '') + '.';
+    if (status) return 'الـ Worker رد بحالة ' + status + ' من غير تفاصيل.';
+    if (err) return 'تعذر الوصول للـ Worker — تحقق من الاتصال، ومن أن نسخة CORS منشورة (الـ preflight بيرجع الهيدرز).';
+    return 'خطأ غير معروف في الاتصال بالـ Worker.';
+  }
+  function setWorkerStatus(state, text) {
+    workerStatus = { state: state, text: text };
+    var box = $('workerStatus');
+    if (box) box.textContent = text;
+  }
+  function checkWorkerStatus() {
+    var f = workerFetch();
+    if (!f) { setWorkerStatus('error', 'المتصفح ده مش بيدعم fetch — مش هينفع يكلم الـ Worker.'); return Promise.resolve(workerStatus); }
+    setWorkerStatus('checking', 'جارٍ فحص اتصال الـ Worker…');
+    var ctrl = null;
+    try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
+    var timer = null;
+    if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 8000);
+    var p;
+    try { p = f.call(window, WORKER_URL + '/', ctrl ? { signal: ctrl.signal } : {}); }
+    catch (e) {
+      if (timer) clearTimeout(timer);
+      setWorkerStatus('error', workerErrorText(e, null, 0));
+      return Promise.resolve(workerStatus);
+    }
+    return Promise.resolve(p).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res.json().then(function (data) {
+        var n = data && Array.isArray(data.agents) ? data.agents.length : 0;
+        if (res.ok && n) setWorkerStatus('ok', 'الـ Worker شغال — ' + n + ' وكلاء متاحين.');
+        else setWorkerStatus('error', workerErrorText(null, data, res.status));
+        return workerStatus;
+      }, function () {
+        setWorkerStatus('error', 'الـ Worker رد بس الرد مش JSON — تحقق من الرابط.');
+        return workerStatus;
+      });
+    }).catch(function (err) {
+      if (timer) clearTimeout(timer);
+      setWorkerStatus('error', workerErrorText(err, null, 0));
+      return workerStatus;
+    });
+  }
+  function runAgentOnCurrent(agentId) {
+    var a = AGENTS_UI.find(function (x) { return x.id === agentId; });
+    if (!a) return Promise.resolve(false);
+    if (!canDo('agents')) { toast('تشغيل الوكلاء للأدمن بس.'); return Promise.resolve(false); }
+    if (!isAgentEnabled(agentId)) { toast('الوكيل موقوف (طوارئ) — شغّله الأول.'); return Promise.resolve(false); }
+    if (workerRunning) { toast('في وكيل شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
+    var list = filteredQuestions();
+    var q = list[currentIndex] || null;
+    if (!q) { setWorkerStatus('error', 'مفيش سؤال حالي — افتح شاشة المراجعة واختار سؤال الأول.'); return Promise.resolve(false); }
+    var f = workerFetch();
+    if (!f) { setWorkerStatus('error', 'المتصفح ده مش بيدعم fetch — مش هينفع يكلم الـ Worker.'); return Promise.resolve(false); }
+    workerRunning = agentId;
+    setWorkerStatus('checking', 'جارٍ تشغيل ' + a.name + ' على ' + q.qid + '…');
+    renderAgents();
+    var optText = ['A', 'B', 'C', 'D', 'E', 'F'].map(function (k) { return q['option' + k] ? k + ') ' + q['option' + k] : ''; }).filter(function (s) { return !!s; }).join('\n');
+    var input = { qid: q.qid, question: q.qid + '\n' + (q.question || '') + (optText ? '\n' + optText : ''), text: (q.question || '') + (optText ? '\n' + optText : '') };
+    var disabled = AGENTS_UI.filter(function (x) { return !isAgentEnabled(x.id); }).map(function (x) { return x.id; });
+    var ctrl = null;
+    try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
+    var timer = null;
+    if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 60000);
+    var opts = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: input, disabledAgents: disabled }) };
+    if (ctrl) opts.signal = ctrl.signal;
+    var p;
+    try { p = f.call(window, WORKER_URL + '/run/' + agentId, opts); }
+    catch (e) {
+      if (timer) clearTimeout(timer);
+      workerRunning = null;
+      setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(e, null, 0));
+      renderAgents();
+      return Promise.resolve(false);
+    }
+    return Promise.resolve(p).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res.json().then(function (data) { return { res: res, data: data }; }, function () { return { res: res, data: null }; });
+    }).then(function (out) {
+      workerRunning = null;
+      var data = out.data;
+      if (!out.res.ok || (data && data.error)) {
+        setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(null, data, out.res.status));
+        renderAgents();
+        return false;
+      }
+      var conf = data && typeof data.confidence === 'number' ? data.confidence : 0;
+      var stage = PIPELINE_STAGES[a.stage - 1] ? PIPELINE_STAGES[a.stage - 1].id : null;
+      if (stage) setPipeline(q.qid, stage, agentId, conf);
+      setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
+      renderAgents();
+      return true;
+    }).catch(function (err) {
+      if (timer) clearTimeout(timer);
+      workerRunning = null;
+      setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(err, null, 0));
+      renderAgents();
+      return false;
+    });
   }
   function loadAudit() {
     try { var raw = localStorage.getItem(AUDIT_KEY); var a = raw ? JSON.parse(raw) : []; audit = Array.isArray(a) ? a : []; }
@@ -1534,6 +1662,9 @@
   }
   var AUDIT_DECISION_LABEL = { accept: 'قبل', reject: 'رفض', return: 'رجّع', human: 'للبشري' };
   function renderAgents() {
+    var ws = $('workerStatus');
+    if (ws) ws.textContent = workerStatus.text;
+    if (!workerStatusChecked) { workerStatusChecked = true; checkWorkerStatus(); }
     var list = $('agentsList');
     if (list) {
       var admin = canDo('agents');
@@ -1542,9 +1673,10 @@
         return '<div class="log-row"><span class="log-av" style="background:' + (on ? '#177245' : '#b3372c') + '">' + a.stage + '</span>' +
           '<span class="lg-main"><b>' + esc(a.name) + '</b> <span style="color:var(--ink2)">(' + esc(a.nameEn) + ')</span> — ' + esc(a.job) +
           '<span class="lg-detail">ثقة دنيا: ' + a.confidenceThreshold + '% · صلاحية: ' + esc(a.permissions) + (on ? '' : ' · <b>موقوف (طوارئ)</b>') + '</span></span>' +
+          '<button type="button" class="btn small" data-agent-run="' + a.id + '"' + (admin ? '' : ' disabled') + '>▶ تشغيل</button>' +
           '<button type="button" class="btn small" data-agent-toggle="' + a.id + '"' + (admin ? '' : ' disabled') + '>' + (on ? '⏸ إيقاف' : '▶ تشغيل') + '</button></div>';
       }).join('') +
-      '<p class="hint" style="margin-top:8px">زرار الطوارئ للأدمن بس: إيقاف وكيل بيحوّل شغله للبشري من غير ما يوقف باقي الخط، وبيتسجّل في سجل المراجعين. الـ Worker نفسه لسه مش منشور (محتاج حساب Cloudflare + مفتاح Gemini من إنسان — شوف worker/README.md).</p>';
+      '<p class="hint" style="margin-top:8px">زرار الطوارئ للأدمن بس: إيقاف وكيل بيحوّل شغله للبشري من غير ما يوقف باقي الخط، وبيتسجّل في سجل المراجعين. الـ Worker منشور على ' + WORKER_URL + ' — زر «تشغيل» (للأدمن بس) بيبعت السؤال الحالي للوكيل، والنتيجة بتظهر فوق وبتتسجل في خط الإنتاج. لو المفتاح مش متظبط، الـ Worker بيرجع NO_API_KEY وبيظهر هنا بدل ما يفشل في صمت.</p>';
     }
     var log = $('auditLog');
     if (log) {
@@ -3051,10 +3183,12 @@
   var al = $('agentsList');
   if (al) al.addEventListener('click', function (e) {
     var b = e.target && e.target.closest ? e.target.closest('[data-agent-toggle]') : null;
-    if (!b || b.disabled) return;
-    var id = b.getAttribute('data-agent-toggle');
-    setAgentEnabled(id, !isAgentEnabled(id));
+    if (b && !b.disabled) { var tid = b.getAttribute('data-agent-toggle'); setAgentEnabled(tid, !isAgentEnabled(tid)); return; }
+    var r = e.target && e.target.closest ? e.target.closest('[data-agent-run]') : null;
+    if (r && !r.disabled) { runAgentOnCurrent(r.getAttribute('data-agent-run')); }
   });
+  var wcb = $('workerCheckBtn');
+  if (wcb) wcb.addEventListener('click', function () { workerStatusChecked = true; checkWorkerStatus(); });
   $('firstUnapprovedBtn').addEventListener('click', function () {
     // Go to the first unapproved question in the whole bank (not just
     // the current filter): clear the filters so the question is visible.
@@ -4109,6 +4243,10 @@
     _testLogAudit: logAudit,
     _testSetAgentEnabled: setAgentEnabled,
     _testIsAgentEnabled: isAgentEnabled,
+    _testWorkerUrl: function () { return WORKER_URL; },
+    _testCheckWorker: checkWorkerStatus,
+    _testRunAgent: runAgentOnCurrent,
+    _testWorkerStatus: function () { return workerStatus; },
     _testAgentsList: function () { return AGENTS_UI; },
     _testCounts: counts,
     _testCountsForModule: countsForModule,

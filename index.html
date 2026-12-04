@@ -252,6 +252,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
         <div class="card">
           <h3>شركة الوكلاء</h3>
           <p class="hint">الوكلاء السبعة بالترتيب — كل وكيل يحط درجة ثقة على شغله، ولو أقل من الحد السؤال يروح للبشري على طول. الاعتماد النهائي بشري دايمًا (الفريق + د. عمر)، ولا وكيل يعتمد أو يحذف.</p>
+          <div id="workerStatus" class="hint">لم يتم فحص اتصال الـ Worker بعد.</div>
+          <button class="btn small" id="workerCheckBtn" type="button">فحص اتصال الـ Worker</button>
           <div id="agentsList"></div>
         </div>
         <div class="card">

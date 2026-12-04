@@ -1361,6 +1361,43 @@ async function loadPage(port, seedStorage, opts) {
       var e = w18.MSK_APP._testCountsForModule('EGU');
       return m.total === c18().total && m.needsDecision === c18().needsDecision && m.breakdown.needsReview === b18().needsReview && e.total === 0 && e.needsDecision === 0 && e.breakdown.needsReview === 0;
     })(), JSON.stringify(w18.MSK_APP._testCountsForModule('EGU')));
+    // 31. Worker wiring (fix 2026-12-04): app.js calls the deployed
+    //     Worker, and every failure is visible — never silent. The live
+    //     Worker is still the pre-CORS build, so this wires the URL in
+    //     code only; it must not be merged until the CORS build is
+    //     deployed and preflight is confirmed live.
+    const dom19 = await loadPage(port, {}, { skipGate: true });
+    const w19 = dom19.window; const d19 = w19.document;
+    errors = errors.concat(dom19._errors);
+    const $19 = (id) => d19.getElementById(id);
+    const click19 = (el) => el.dispatchEvent(new w19.MouseEvent('click', { bubbles: true, cancelable: true }));
+    check('worker URL constant is the deployed Worker', w19.MSK_APP._testWorkerUrl() === 'https://msk-review-agents.jbdh2164.workers.dev', w19.MSK_APP._testWorkerUrl());
+    // Stub fetch before opening the agents view, so the one-time status
+    // check uses the stub, not the real network. Stubs return plain
+    // objects (ok/status/json) — all the app code reads from a response.
+    w19.fetch = async (url) => {
+      if (String(url).endsWith('/')) return { ok: true, status: 200, json: async () => ({ service: 'msk-review agent company', version: 1, agents: [{ id: 'extractor' }, { id: 'classifier' }, { id: 'source-reviewer' }, { id: 'solver' }, { id: 'skeptic' }, { id: 'general-reviewer' }, { id: 'reporter' }] }) };
+      return { ok: false, status: 404, json: async () => ({ error: 'NOT_FOUND' }) };
+    };
+    w19.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    click19(d19.querySelector('[data-view="agents"]'));
+    await sleep(200);
+    check('worker status check reports the Worker as live', $19('workerStatus').textContent.indexOf('شغال') !== -1 && $19('workerStatus').textContent.indexOf('7 وكلاء') !== -1, $19('workerStatus').textContent);
+    check('agents view has a run button per agent (admin)', !!d19.querySelector('[data-agent-run="solver"]') && d19.querySelector('[data-agent-run="solver"]').disabled === false);
+    // Run with NO_API_KEY: visible error, no pipeline change.
+    w19.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: 'NO_API_KEY', agent: 'solver', detail: 'No Gemini API key was supplied.' }) });
+    const ranNoKey = await w19.MSK_APP._testRunAgent('solver');
+    check('run without a key fails visibly with NO_API_KEY', ranNoKey === false && $19('workerStatus').textContent.indexOf('NO_API_KEY') !== -1 && $19('workerStatus').textContent.indexOf('GEMINI_API_KEY') !== -1, $19('workerStatus').textContent);
+    check('failed run changes no pipeline stage', !w19.MSK_APP.getBank().questions.find((q) => q.qid === 'ARM-001').pipeline);
+    // Network/CORS failure: visible error, not silent.
+    w19.fetch = async () => { throw new TypeError('Failed to fetch'); };
+    const ranNet = await w19.MSK_APP._testRunAgent('solver');
+    check('network/CORS failure fails visibly', ranNet === false && $19('workerStatus').textContent.indexOf('تعذر الوصول') !== -1, $19('workerStatus').textContent);
+    // Success: pipeline stage updates and the result is shown.
+    w19.fetch = async () => ({ ok: true, status: 200, json: async () => ({ agent: 'solver', stage: 4, decision: 'ok', reason: 'الإجابة مطابقة للمنهج', confidence: 90, result: {} }) });
+    const ranOk = await w19.MSK_APP._testRunAgent('solver');
+    check('successful run updates the pipeline and shows the result', ranOk === true && $19('workerStatus').textContent.indexOf('90%') !== -1 && w19.MSK_APP.getBank().questions.find((q) => q.qid === 'ARM-001').pipeline.stage === 'solved', $19('workerStatus').textContent);
+    check('a run is not recorded as an audit accept', $19('auditLog').textContent.indexOf('لسه مفيش قرارات وكلاء') !== -1, $19('auditLog').textContent.slice(0, 80));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {
