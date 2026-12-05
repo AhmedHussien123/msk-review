@@ -368,9 +368,9 @@ check('capped provider is never fetched, not even the models list', seenUrls.eve
 guardKv = mockKv();
 fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
 r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
-check('successful run counts against the daily cap', r.status === 200 && (await guardKv.get('guard:count:groq:' + today)) === '1', 'status=' + r.status + ' count=' + await guardKv.get('guard:count:groq:' + today));
+check('successful run counts against the daily cap (120b bucket — solver without an excerpt stays on 120b)', r.status === 200 && (await guardKv.get('guard:count:groq:120b:' + today)) === '1', 'status=' + r.status + ' count=' + await guardKv.get('guard:count:groq:120b:' + today));
 r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
-check('second run raises the same-day count to 2', r.status === 200 && (await guardKv.get('guard:count:groq:' + today)) === '2', 'count=' + await guardKv.get('guard:count:groq:' + today));
+check('second run raises the same-day 120b count to 2', r.status === 200 && (await guardKv.get('guard:count:groq:120b:' + today)) === '2', 'count=' + await guardKv.get('guard:count:groq:120b:' + today));
 fetchBehaviour = null;
 
 // Guard endpoints: stop / status / start, all behind the run token.
@@ -378,14 +378,14 @@ guardKv = mockKv();
 let g = await callWorker({ method: 'POST', path: '/guard/stop', body: { provider: 'groq' }, env: { MSK_GUARD_KV: guardKv } });
 check('POST /guard/stop marks the provider stopped', g.status === 200 && g.json.ok === true && g.json.stopped === true, 'status=' + g.status + ' ' + JSON.stringify(g.json));
 g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: guardKv } });
-check('GET /guard/status reports the stopped provider and its cap', g.status === 200 && g.json.providers.groq.stopped === true && g.json.providers.groq.cap === 1000 && g.json.providers.gemini.cap === 20 && g.json.providers.openrouter.cap === 50, JSON.stringify(g.json).slice(0, 300));
+check('GET /guard/status reports the stopped provider and its total cap (3000 = 3 models x 1000) + per-model caps', g.status === 200 && g.json.providers.groq.stopped === true && g.json.providers.groq.cap === 3000 && g.json.providers.groq.models && g.json.providers.groq.models['120b'].cap === 1000 && g.json.providers.groq.models['20b'].cap === 1000 && g.json.providers.groq.models.qwen.cap === 1000 && g.json.providers.groq.tokenCap === 200000 && g.json.providers.gemini.cap === 20 && g.json.providers.openrouter.cap === 50, JSON.stringify(g.json).slice(0, 500));
 g = await callWorker({ method: 'POST', path: '/guard/start', body: { provider: 'groq' }, env: { MSK_GUARD_KV: guardKv } });
 check('POST /guard/start clears the stop', g.status === 200 && g.json.ok === true && g.json.stopped === false, 'status=' + g.status);
 g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: guardKv } });
 check('status after start shows the provider running again', g.status === 200 && g.json.providers.groq.stopped === false, JSON.stringify(g.json.providers.groq));
 g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', cap: 5 }, env: { MSK_GUARD_KV: guardKv } });
 check('POST /guard/cap sets a per-provider daily cap override', g.status === 200 && g.json.ok === true && g.json.cap === 5 && g.json.override === true, 'status=' + g.status + ' ' + JSON.stringify(g.json));
-await guardKv.put('guard:count:groq:' + today, '5');
+await guardKv.put('guard:count:groq:120b:' + today, '5');
 fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
 r = await runSolver({ env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: guardKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
 check('cap override is enforced: 5 of 5 used blocks the next run', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED', 'status=' + r.status);
@@ -870,6 +870,182 @@ fetchBehaviour = (url, init) => {
 };
 r = await runSolver({ ip: '127.0.0.16', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'openai/not-a-model', input: { question: 'Q?' } } });
 check('unknown groqModel fails upstream as MODEL_ERROR, like an unknown openrouterModel', r.status === 502 && r.json.error === 'MODEL_ERROR', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
+// 17. Speedup S3: multi-model split on Groq (measured 2026-12-05).
+//     Classifier + excerpt-grounded solver run on qwen -> 20b ->
+//     120b; solver without an excerpt and every other agent stay on
+//     120b; guard caps are per model; a shared token cap (200k/day)
+//     bounds all Groq models together (TPD per-model unverified).
+function groqModelsSent() {
+  const models = [];
+  seenBodies.forEach((b) => {
+    try { const parsed = JSON.parse(b); if (typeof parsed.model === 'string') models.push(parsed.model); } catch (e) { /* not a model body */ }
+  });
+  return models;
+}
+function groq502() {
+  return new Response(JSON.stringify({ error: { message: 'model overloaded', type: 'server_error' } }), { status: 502, headers: { 'content-type': 'application/json' } });
+}
+
+// Classifier runs on qwen (split primary, cheapest).
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+seenBodies.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('classifier on groq runs on qwen (split primary, cheapest)', r.status === 200 && r.json.provider === 'groq' && r.json.model === 'qwen/qwen3.8-27b', 'status=' + r.status + ' model=' + r.json.model);
+check('classifier groq call actually sent qwen', groqModelsSent().join(',') === 'qwen/qwen3.8-27b', groqModelsSent().join(','));
+
+// In-Groq failover: qwen 502 -> 20b in the same run.
+fetchBehaviour = (url, init) => {
+  if (String(url).indexOf('api.groq.com') !== -1) {
+    let sent = null;
+    try { sent = JSON.parse(String((init && init.body) || '{}')).model; } catch (e) { sent = null; }
+    if (sent === 'qwen/qwen3.8-27b') return groq502();
+    return openAiOk();
+  }
+  return geminiOk();
+};
+seenBodies.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('qwen 502 fails over to 20b in the same run', r.status === 200 && r.json.model === 'openai/gpt-oss-20b', 'status=' + r.status + ' model=' + r.json.model);
+check('failover trace lists the failed qwen attempt before the 20b success', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.provider === 'groq' && a.model === 'qwen/qwen3.8-27b' && a.ok === false) && r.json.attempts.some((a) => a.provider === 'groq' && a.model === 'openai/gpt-oss-20b' && a.ok === true), JSON.stringify(r.json.attempts));
+check('failover tried qwen then 20b, in order', groqModelsSent().join(',') === 'qwen/qwen3.8-27b,openai/gpt-oss-20b', groqModelsSent().join(','));
+
+// Double failover: qwen + 20b 502 -> 120b.
+fetchBehaviour = (url, init) => {
+  if (String(url).indexOf('api.groq.com') !== -1) {
+    let sent = null;
+    try { sent = JSON.parse(String((init && init.body) || '{}')).model; } catch (e) { sent = null; }
+    if (sent === 'openai/gpt-oss-120b') return openAiOk();
+    return groq502();
+  }
+  return geminiOk();
+};
+seenBodies.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('qwen + 20b 502 fail over to 120b in the same run', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', 'status=' + r.status + ' model=' + r.json.model);
+check('double failover tried qwen then 20b then 120b, in order', groqModelsSent().join(',') === 'qwen/qwen3.8-27b,openai/gpt-oss-20b,openai/gpt-oss-120b', groqModelsSent().join(','));
+
+// All three models failing: one provider-level attempt, not three.
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? groq502() : geminiOk();
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('all three groq models failing returns 502 MODEL_ERROR', r.status === 502 && r.json.error === 'MODEL_ERROR', 'status=' + r.status);
+check('all-models failure lists ONE groq attempt naming all three models', Array.isArray(r.json.attempts) && r.json.attempts.length === 1 && r.json.attempts[0].provider === 'groq' && (r.json.attempts[0].detail || '').indexOf('qwen/qwen3.8-27b') !== -1 && (r.json.attempts[0].detail || '').indexOf('openai/gpt-oss-20b') !== -1 && (r.json.attempts[0].detail || '').indexOf('openai/gpt-oss-120b') !== -1, JSON.stringify(r.json.attempts));
+
+// Solver: excerpt attached -> qwen; no excerpt -> 120b only.
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+seenBodies.length = 0;
+r = await runSolver({ ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p.3', curriculumVersion: '2026-12-03' } } });
+check('solver WITH an excerpt runs on qwen (grounded — all correct in the A/B)', r.status === 200 && r.json.model === 'qwen/qwen3.8-27b', 'status=' + r.status + ' model=' + r.json.model);
+check('solver with an excerpt still carries the excerpt in its prompt', seenBodies.join('\n').indexOf('Supraspinatus initiates abduction') !== -1, '');
+seenBodies.length = 0;
+r = await runSolver({ ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03' } } });
+check('solver WITHOUT an excerpt stays on 120b (smaller models fabricate verification when ungrounded)', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', 'status=' + r.status + ' model=' + r.json.model);
+check('solver without an excerpt never calls a smaller groq model', groqModelsSent().every((m) => m === 'openai/gpt-oss-120b'), groqModelsSent().join(','));
+
+// Explicit override still wins outright (measurement override, by design).
+r = await runSolver({ ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'qwen/qwen3.8-27b', input: { question: 'Q?', curriculumExcerptMissing: true } } });
+check('explicit body.groqModel still wins outright (measurement override)', r.status === 200 && r.json.model === 'qwen/qwen3.8-27b', 'status=' + r.status + ' model=' + r.json.model);
+
+// Unmeasured agents stay on 120b.
+r = await runAgent('source-reviewer', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?', originalFile: 'f.pdf', sourceType: 'mock' } } });
+check('source-reviewer (unmeasured) stays on 120b', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', 'status=' + r.status + ' model=' + r.json.model);
+r = await runAgent('skeptic', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('skeptic (unmeasured) stays on 120b', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', 'status=' + r.status + ' model=' + r.json.model);
+
+// Per-model cap: a capped qwen does not block 20b.
+const s3Kv = mockKv();
+await s3Kv.put('guard:count:groq:qwen:' + today, '1000');
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: s3Kv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('capped qwen does not block 20b (per-model caps)', r.status === 200 && r.json.model === 'openai/gpt-oss-20b', 'status=' + r.status + ' model=' + r.json.model);
+check('capped qwen attempt is recorded in the trace', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.provider === 'groq' && a.model === 'qwen/qwen3.8-27b' && a.ok === false && a.error === 'DAILY_CAP_REACHED'), JSON.stringify(r.json.attempts));
+
+// Shared token cap blocks every groq model, without a call.
+const s3TokKv = mockKv();
+await s3TokKv.put('guard:tokens:groq:120b:' + today, '200000');
+seenUrls.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: s3TokKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('shared token cap blocks every groq model (429 DAILY_CAP_REACHED)', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
+check('token-cap block never calls groq', seenUrls.every((u) => u.indexOf('api.groq.com') === -1), seenUrls.join(' | '));
+
+// Token recording: a successful groq call records its tokens per model.
+const s3RecKv = mockKv();
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: s3RecKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('successful groq call records its tokens against its model key', r.status === 200 && (await s3RecKv.get('guard:tokens:groq:qwen:' + today)) === '180', 'tokens=' + await s3RecKv.get('guard:tokens:groq:qwen:' + today));
+g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: s3RecKv } });
+check('guard status reports per-model counts + shared token cap', g.status === 200 && g.json.providers.groq.todayCount === 1 && g.json.providers.groq.cap === 3000 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.todayCount === 1 && g.json.providers.groq.models.qwen.todayTokens === 180 && g.json.providers.groq.todayTokens === 180 && g.json.providers.groq.tokenCap === 200000 && g.json.providers.groq.models['120b'].todayCount === 0, JSON.stringify(g.json.providers.groq));
+
+// /guard/cap per model: one model, all models, invalid model, clear.
+const s3CapKv = mockKv();
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', model: 'qwen', cap: 5 }, env: { MSK_GUARD_KV: s3CapKv } });
+check('POST /guard/cap with a model sets that model cap only', g.status === 200 && g.json.ok === true && g.json.cap === 5 && g.json.perModel === true && g.json.override === true, 'status=' + g.status + ' ' + JSON.stringify(g.json));
+g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: s3CapKv } });
+check('status shows the qwen override (5) while other models keep 1000', g.status === 200 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.cap === 5 && g.json.providers.groq.models['20b'].cap === 1000 && g.json.providers.groq.cap === 2005, JSON.stringify(g.json.providers.groq));
+await s3CapKv.put('guard:count:groq:qwen:' + today, '5');
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: s3CapKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('per-model cap override is enforced: capped qwen fails over to 20b', r.status === 200 && r.json.model === 'openai/gpt-oss-20b', 'status=' + r.status + ' model=' + r.json.model);
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', cap: 7 }, env: { MSK_GUARD_KV: s3CapKv } });
+check('POST /guard/cap without a model sets all three models caps', g.status === 200 && g.json.ok === true && g.json.cap === 7 && g.json.perModel === true, JSON.stringify(g.json));
+g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: s3CapKv } });
+check('status shows all three models at 7 after the no-model cap', g.status === 200 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.cap === 7 && g.json.providers.groq.models['20b'].cap === 7 && g.json.providers.groq.models['120b'].cap === 7 && g.json.providers.groq.cap === 21, JSON.stringify(g.json.providers.groq));
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', model: 'nope', cap: 5 }, env: { MSK_GUARD_KV: s3CapKv } });
+check('POST /guard/cap with an unknown model returns 400 INVALID_MODEL', g.status === 400 && g.json.error === 'INVALID_MODEL', 'status=' + g.status);
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', model: 'qwen', cap: null }, env: { MSK_GUARD_KV: s3CapKv } });
+check('POST /guard/cap with null clears one model override', g.status === 200 && g.json.ok === true && g.json.override === false, JSON.stringify(g.json));
+g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: s3CapKv } });
+check('status shows qwen back at 1000 after the clear, others still 7', g.status === 200 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.cap === 1000 && g.json.providers.groq.models['20b'].cap === 7, JSON.stringify(g.json.providers.groq));
+
+// Cross-provider failover preserved: a fully failed groq chain
+// fails over to the next provider.
+fetchBehaviour = (url) => {
+  if (String(url).indexOf('openrouter.ai/api/v1/models') !== -1) return openRouterModels();
+  if (String(url).indexOf('openrouter.ai') !== -1) return openAiOk();
+  if (String(url).indexOf('api.groq.com') !== -1) return groq502();
+  return geminiOk();
+};
+r = await runSolver({ ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', OPENROUTER_API_KEY: 'or-key-1' }, body: { providers: ['groq', 'openrouter'], input: { question: 'Q?' } } });
+check('groq chain failing entirely fails over to openrouter', r.status === 200 && r.json.provider === 'openrouter' && r.json.decision === 'ok', 'status=' + r.status + ' provider=' + r.json.provider);
+check('cross-provider failover trace lists the failed groq attempt', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.provider === 'groq' && a.ok === false), JSON.stringify(r.json.attempts));
+fetchBehaviour = null;
+
+// GET / + GET /agents expose the split.
+c = await callWorker({ method: 'GET', path: '/', env: {} });
+check('GET / reports the groq split routing + caps', c.status === 200 && c.json && c.json.groqSplit && c.json.groqSplit.models.qwen === 'qwen/qwen3.8-27b' && (c.json.groqSplit.routing.classifier || '').indexOf('qwen/qwen3.8-27b') !== -1 && (c.json.groqSplit.routing.solverWithoutExcerpt || '').indexOf('only') !== -1 && c.json.groqSplit.requestCapPerModel === 1000 && c.json.groqSplit.sharedTokenCap === 200000, JSON.stringify(c.json && c.json.groqSplit));
+c = await callWorker({ method: 'GET', path: '/agents', env: {} });
+const groqEntry = c.json && c.json.providers && c.json.providers.find((p) => p.id === 'groq');
+check('GET /agents lists the three groq models with per-model caps', !!groqEntry && Array.isArray(groqEntry.models) && groqEntry.models.length === 3 && groqEntry.models.every((m) => m.dailyCap === 1000) && groqEntry.dailyCapPerModel === true && groqEntry.sharedTokenCap === 200000, JSON.stringify(groqEntry));
+
+// The split routes inside the Worker, so the batch tick — which
+// never passes groqModel — gets the same routing as a manual run.
+const s3BatchKv = mockKv();
+const s3BatchEnv = { MSK_GUARD_KV: s3BatchKv, GROQ_API_KEY: 'groq-key-1' };
+const s3BatchTick = () => worker.scheduled({ cron: '* * * * *' }, s3BatchEnv, {});
+fetchBehaviour = (url, init) => {
+  const body = (init && init.body) ? String(init.body) : '';
+  if (body.indexOf('You are the Reporter') !== -1) return geminiText('{"perQuestion":[],"report":"# تقرير الدفعة\\n\\nخلصت.","confidence":100}');
+  if (String(url).indexOf('api.groq.com') !== -1) return openAiOk();
+  return geminiOk();
+};
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [
+  { qid: 'BATCH-S3-1', question: 'BATCH-S3-1\nWhich muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p3', curriculumVersion: '2026-12-03' },
+  { qid: 'BATCH-S3-2', question: 'BATCH-S3-2\nWhich nerve supplies the deltoid?\nA) Axillary\nB) Radial', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03' }
+], selection: { rule: 'all-eligible' }, provider: 'groq' }, env: s3BatchEnv });
+check('S3 batch create with provider groq succeeds', c.status === 200 && c.json && c.json.ok === true, 'status=' + c.status + ' ' + JSON.stringify(c.json));
+let s3Done = false;
+for (let i = 0; i < 15 && !s3Done; i++) {
+  t = await s3BatchTick();
+  const st = await callWorker({ method: 'GET', path: '/batch/status', env: s3BatchEnv });
+  s3Done = !!(st.json && st.json.batch && st.json.batch.status === 'finished');
+}
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: s3BatchEnv });
+const s3q1 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-S3-1');
+const s3q2 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-S3-2');
+const s3model = (q, agent) => { const d = (q && q.decisions || []).find((x) => x.agent === agent); return d ? d.model : null; };
+check('batch classifier runs on qwen (both questions)', s3model(s3q1, 'classifier') === 'qwen/qwen3.8-27b' && s3model(s3q2, 'classifier') === 'qwen/qwen3.8-27b', JSON.stringify([s3model(s3q1, 'classifier'), s3model(s3q2, 'classifier')]));
+check('batch solver WITH an excerpt runs on qwen', s3model(s3q1, 'solver') === 'qwen/qwen3.8-27b', String(s3model(s3q1, 'solver')));
+check('batch solver WITHOUT an excerpt stays on 120b', s3model(s3q2, 'solver') === 'openai/gpt-oss-120b', String(s3model(s3q2, 'solver')));
+check('batch source-reviewer + skeptic stay on 120b (unmeasured)', s3model(s3q1, 'source-reviewer') === 'openai/gpt-oss-120b' && s3model(s3q1, 'skeptic') === 'openai/gpt-oss-120b', JSON.stringify([s3model(s3q1, 'source-reviewer'), s3model(s3q1, 'skeptic')]));
+check('S3 batch finished with its report', s3Done === true, String(s3Done));
 fetchBehaviour = null;
 
 globalThis.fetch = realFetch;

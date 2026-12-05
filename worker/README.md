@@ -51,7 +51,7 @@ One OpenAI-compatible call path covers Groq and OpenRouter
 | Provider | Base URL | Model | Free tier (verified 2026-12-04) | Key |
 |---|---|---|---|---|
 | Gemini | native `generativelanguage.googleapis.com` | `gemini-3.6-flash` (fallback `gemini-3.5-flash-lite`) | 20 requests/day/model | body `apiKey` / `x-gemini-key` / `GEMINI_API_KEY` secret |
-| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` | 30 RPM / 1,000 RPD / 8,000 TPM / 200,000 TPD, per organization ([rate limits](https://console.groq.com/docs/rate-limits)) | `GROQ_API_KEY` Worker secret only |
+| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` (default), `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` (Speedup S3 split — see below) | 30 RPM / 1,000 RPD **per model** (measured 2026-12-05) / 8,000 TPM / 200,000 TPD, per organization ([rate limits](https://console.groq.com/docs/rate-limits)) | `GROQ_API_KEY` Worker secret only |
 | OpenRouter | `https://openrouter.ai/api/v1` | read from `GET /api/v1/models` (see below) | `:free` models: 20 RPM / 50 RPD without credits, 1,000 RPD after ≥ $10 credits ([limits](https://openrouter.ai/docs/api_reference/limits)) | `OPENROUTER_API_KEY` Worker secret only |
 
 Routing: `body.provider` forces one provider (`gemini`, `groq`,
@@ -79,6 +79,26 @@ quality A/B on `openai/gpt-oss-20b` and `qwen/qwen3.8-27b`). An
 unknown id fails upstream and surfaces as `MODEL_ERROR`, the same
 as an unknown `body.openrouterModel`.
 
+**Speedup S3 — multi-model split (measured 2026-12-05, 20 live Groq
+calls; full record in the goal workspace,
+`s3-measurements-2026-12-05.md`):** without a `body.groqModel`
+override, the Worker routes per agent — classifier and
+excerpt-grounded solver on `qwen/qwen3.8-27b` → `openai/gpt-oss-20b`
+→ `openai/gpt-oss-120b` (in-Groq failover on 5xx); solver WITHOUT a
+curriculum excerpt stays on `openai/gpt-oss-120b` only (the smaller
+models fabricated curriculum citations and claimed `verified: true`
+with no excerpt attached, while 120b honestly abstained); every
+other agent stays on 120b (unmeasured on smaller models). The split
+routes inside the Worker, so manual runs, cross-check legs and batch
+ticks all get the same routing. Measured: RPD is PER-MODEL (each
+model's remaining-requests counter starts at 999 and decrements only
+on its own calls — 3,000 requests/day across the three models).
+**TPD is unverified** (Groq answers no TPD header), so the token cap
+is shared across Groq models (conservative) and the split does NOT
+claim 3× questions/day as verified — only the 3× request budget is
+measured. `GET /` reports the routing under `groqSplit`; `GET
+/agents` lists the three models with per-model caps.
+
 ## Cross-check (Phase 2)
 
 `POST /run/:agent` with `crosscheck: true` runs the same agent on two
@@ -103,12 +123,25 @@ Per-source stop + daily request cap, stored in Cloudflare KV bound as
 id `63af6cf441ce46358751629fc255e840`). A stopped provider is never
 called, even with a valid token; a provider over its daily cap is not
 called either. Defaults are the free-tier daily request caps:
-Gemini 20/day, Groq 1,000/day, OpenRouter 50/day. All three providers
-are free tier, so the cap is a REQUEST cap (spend is $0). Counts are
-per UTC day and are incremented before the provider call (a failed
-call still counts — it still hit the provider). KV has no atomic
-increment, so concurrent calls can undercount by one; the cap is a
-guardrail, not an exact billing meter.
+Gemini 20/day, Groq 1,000/day **per model** (Speedup S3 — RPD is
+per-model, measured 2026-12-05: 3,000 requests/day across
+`openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `qwen/qwen3.8-27b`),
+OpenRouter 50/day. All three providers are free tier, so the cap is
+a REQUEST cap (spend is $0). Counts are per UTC day and are
+incremented before the provider call (a failed call still counts —
+it still hit the provider). KV has no atomic increment, so
+concurrent calls can undercount by one; the cap is a guardrail, not
+an exact billing meter.
+
+**Groq token cap (Speedup S3, conservative):** Groq answers no TPD
+header, so per-model TPD is unverified — the Worker enforces a
+SHARED token cap of 200,000/day across all Groq models (the official
+TPD, assumed shared). Tokens are recorded per model after each
+successful call (`guard:tokens:groq:<model>:<day>`); the cap is
+checked against the sum. If TPD turns out to be per-model, this
+becomes a per-model cap. The token accounting is best-effort (a
+failed token put never fails a run that already succeeded); the
+per-model request caps are the primary guard.
 
 **Fail closed:** if the KV binding is missing, every provider call is
 refused with `503 GUARD_STORE_UNAVAILABLE`. There is deliberately no
@@ -121,11 +154,15 @@ Control endpoints (all require the `x-worker-token` header, same as
 
 - `POST /guard/stop` `{provider}` — stop a provider (never called).
 - `POST /guard/start` `{provider}` — start it again.
-- `POST /guard/cap` `{provider, cap}` — set a daily cap override
+- `POST /guard/cap` `{provider, cap, model?}` — set a daily cap override
   (`cap` integer ≥ 0; `0` blocks the provider entirely; `cap: null`
-  clears the override back to the default).
+  clears the override back to the default). For Groq the cap is PER
+  MODEL: without `model` it sets all three models' caps; with `model`
+  (`120b` | `20b` | `qwen`) it sets one model's cap.
 - `GET /guard/status` — each provider's stopped flag, today's count
-  and cap.
+  and cap. For Groq the count/cap are the TOTALS across models, with
+  a per-model breakdown in `models` plus `todayTokens` / `tokenCap`
+  (the shared 200,000/day token cap).
 
 **One user step remains before this build works live:** attach the KV
 binding to the Worker. The namespace already exists; only the binding
