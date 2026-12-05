@@ -438,12 +438,12 @@ seenBodies.length = 0;
 r = await runAgent('classifier', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
 var classifierPrompt = seenBodies.join('\n');
 check('classifier prompt opens with the shared block', classifierPrompt.indexOf('You ADVISE ONLY') !== -1 && classifierPrompt.indexOf('never invent a reference') !== -1, classifierPrompt.slice(0, 120));
-check('classifier prompt injects its decision-memory rules (DM-003, DM-007 — not DM-001)', classifierPrompt.indexOf('DM-003') !== -1 && classifierPrompt.indexOf('DM-007') !== -1 && classifierPrompt.indexOf('DM-001') === -1, '');
+check('classifier prompt injects its decision-memory rules (DM-003 — not DM-001; DM-007 via the shared block, S4)', classifierPrompt.indexOf('DM-003') !== -1 && classifierPrompt.indexOf('DM-007') === -1 && classifierPrompt.indexOf('Final approval is always') !== -1 && classifierPrompt.indexOf('human (the team + Dr Omar)') !== -1 && classifierPrompt.indexOf('DM-001') === -1, '');
 check('classifier prompt carries the approved output shape', classifierPrompt.indexOf('candidateChapters') !== -1 && classifierPrompt.indexOf('verified or unverified or needs-human') !== -1 && classifierPrompt.indexOf('Nerve injuries go in the last chapter') !== -1, '');
 seenBodies.length = 0;
 r = await runAgent('solver', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
 var solverPrompt = seenBodies.join('\n');
-check('solver prompt injects its decision-memory rules (DM-001, DM-002, DM-006, DM-007)', solverPrompt.indexOf('DM-001') !== -1 && solverPrompt.indexOf('DM-002') !== -1 && solverPrompt.indexOf('DM-006') !== -1 && solverPrompt.indexOf('DM-007') !== -1, '');
+check('solver prompt injects its decision-memory rules (DM-001, DM-002, DM-006; DM-007 via the shared block, S4)', solverPrompt.indexOf('DM-001') !== -1 && solverPrompt.indexOf('DM-002') !== -1 && solverPrompt.indexOf('DM-006') !== -1 && solverPrompt.indexOf('DM-007') === -1 && solverPrompt.indexOf('Final approval is always') !== -1 && solverPrompt.indexOf('human (the team + Dr Omar)') !== -1, '');
 check('solver prompt carries the approved output shape (verification, untrusted key)', solverPrompt.indexOf('verification') !== -1 && solverPrompt.indexOf('source-key') !== -1 && solverPrompt.indexOf('UNTRUSTED') !== -1 && solverPrompt.indexOf('Never guess') !== -1, '');
 seenBodies.length = 0;
 r = await runAgent('extractor', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { text: 'Q1 ...', originalFile: 'UPPER LIMB MCQS.pdf' } } });
@@ -1046,6 +1046,73 @@ check('batch solver WITH an excerpt runs on qwen', s3model(s3q1, 'solver') === '
 check('batch solver WITHOUT an excerpt stays on 120b', s3model(s3q2, 'solver') === 'openai/gpt-oss-120b', String(s3model(s3q2, 'solver')));
 check('batch source-reviewer + skeptic stay on 120b (unmeasured)', s3model(s3q1, 'source-reviewer') === 'openai/gpt-oss-120b' && s3model(s3q1, 'skeptic') === 'openai/gpt-oss-120b', JSON.stringify([s3model(s3q1, 'source-reviewer'), s3model(s3q1, 'skeptic')]));
 check('S3 batch finished with its report', s3Done === true, String(s3Done));
+fetchBehaviour = null;
+
+// 18. Speedup S4: prompt compression + reason cap (measured 2026-12-05).
+//     The wording is compressed by removing redundancy only — no rule,
+//     threshold, chapter, output field, or decision meaning changed.
+//     Measured on fixed inputs (same as the measurement script):
+//     BEFORE total 21,591 chars (~5,398 est tokens) -> AFTER 19,873
+//     chars (~4,970 est tokens): -1,718 chars (-8.0%). Per agent:
+//     extractor 3269->2834, classifier 3227->2978, solver 4187->3926,
+//     skeptic 3529->3288, source-reviewer 4249->4012, reporter 3130->2835.
+//     The live A/B (quality + completion saving from the reason cap)
+//     runs AFTER merge + deploy — it cannot run pre-merge because the
+//     Worker only serves the current prompts and there is no API field
+//     to inject a custom prompt. These checks prove the wording
+//     preservation structurally; the length checks fail on the old code.
+const s4Question = 'Which muscle initiates shoulder abduction from 0 to 18 degrees?\nA) Supraspinatus\nB) Deltoid\nC) Teres minor\nD) Infraspinatus';
+const s4Excerpt = 'Supraspinatus initiates abduction from 0 to 18 degrees.';
+const s4Citation = 'Upper limb تجميعات.pdf p.3';
+function s4PromptText() {
+  try {
+    var b = JSON.parse(seenBodies[0]);
+    return b.contents[0].parts[0].text;
+  } catch (e) { return seenBodies.join('\n'); }
+}
+async function s4Capture(agent, input) {
+  seenBodies.length = 0;
+  var res = await runAgent(agent, { ip: '127.0.0.18', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: input } });
+  if (res.status !== 200) throw new Error(agent + ' run failed: ' + res.status);
+  return s4PromptText();
+}
+const s4Prompts = {};
+s4Prompts.extractor = await s4Capture('extractor', { text: 'Q1. Which muscle initiates shoulder abduction?\nA) Supraspinatus B) Deltoid C) Teres minor D) Infraspinatus', originalFile: 'UPPER LIMB MCQS.pdf' });
+s4Prompts.classifier = await s4Capture('classifier', { question: s4Question });
+s4Prompts.solver = await s4Capture('solver', { question: s4Question, curriculumExcerpt: s4Excerpt, curriculumCitation: s4Citation, curriculumVersion: '2026-12-03' });
+s4Prompts.skeptic = await s4Capture('skeptic', { question: s4Question, solverAnswer: { answer: 'A', reason: 'curriculum supports it', verified: true, verification: 'curriculum' }, curriculumExcerpt: s4Excerpt, curriculumCitation: s4Citation, curriculumVersion: '2026-12-03' });
+s4Prompts['source-reviewer'] = await s4Capture('source-reviewer', { question: s4Question, originalFile: 'UPPER LIMB MCQS.pdf', sourceType: 'mock', curriculumExcerpt: s4Excerpt, curriculumCitation: s4Citation, curriculumVersion: '2026-12-03' });
+s4Prompts.reporter = await s4Capture('reporter', { questions: [{ qid: 'T-001', status: 'verified' }], decisions: [] });
+// Reason cap (proposal #6): every prompt carries it.
+for (const a of Object.keys(s4Prompts)) {
+  check('S4 reason cap is in the ' + a + ' prompt (reason ≤ 40 words)', s4Prompts[a].indexOf('keep it to 40 words or fewer') !== -1, s4Prompts[a].slice(0, 200));
+}
+// DM-007 dedup (proposal #7): the line is not injected anywhere, but
+// its substance survives via the shared block in every prompt.
+for (const a of Object.keys(s4Prompts)) {
+  check('S4 DM-007 line is not injected into the ' + a + ' prompt', s4Prompts[a].indexOf('DM-007') === -1, '');
+  check('S4 human-approval rule still reaches the ' + a + ' prompt via the shared block', s4Prompts[a].indexOf('Final approval is always') !== -1 && s4Prompts[a].indexOf('human (the team + Dr Omar)') !== -1, '');
+}
+// Every other applicable DM rule's substance is still in each prompt.
+check('S4 extractor keeps DM-003 + DM-004 substance, not DM-001/DM-002', s4Prompts.extractor.indexOf('Every question records its original file') !== -1 && s4Prompts.extractor.indexOf('Mechanical PDF extraction with regex is REJECTED') !== -1 && s4Prompts.extractor.indexOf('DM-001') === -1 && s4Prompts.extractor.indexOf('DM-002') === -1, '');
+check('S4 classifier keeps DM-003 substance, not DM-001/DM-002', s4Prompts.classifier.indexOf('Every question records its original file') !== -1 && s4Prompts.classifier.indexOf('DM-001') === -1 && s4Prompts.classifier.indexOf('DM-002') === -1, '');
+check('S4 solver keeps DM-001 + DM-002 + DM-006 substance', s4Prompts.solver.indexOf('missing options completed with a logical option') !== -1 && s4Prompts.solver.indexOf('Old-curriculum questions are filtered out') !== -1 && s4Prompts.solver.indexOf('counts as an answer source but is NOT trusted') !== -1, '');
+check('S4 skeptic keeps DM-001 substance, not DM-002', s4Prompts.skeptic.indexOf('missing options completed with a logical option') !== -1 && s4Prompts.skeptic.indexOf('DM-002') === -1, '');
+check('S4 source-reviewer keeps DM-002 + DM-003 + DM-005 substance', s4Prompts['source-reviewer'].indexOf('Old-curriculum questions are filtered out') !== -1 && s4Prompts['source-reviewer'].indexOf('Every question records its original file') !== -1 && s4Prompts['source-reviewer'].indexOf('Same idea, different wording') !== -1, '');
+check('S4 reporter has no decision-memory block at all (its only rule was DM-007)', s4Prompts.reporter.indexOf('Decision-memory rules') === -1, '');
+// Output shapes and load-bearing content are unchanged.
+check('S4 classifier still lists all 15 UL chapters in Dr Omar\'s order', ['Bones', 'Pectoral Ms', 'Back Ms', 'Scapular Ms', 'Serratus & Arm Ms', 'Flexors of FA', 'Extensors of FA', 'Hand Ms', 'Joints', 'Arteries', 'Veins', 'Lymphatics', 'Nerves & Dermatomes', 'Specials', 'Surface anatomy &', 'clinical & N injuries'].every((c) => s4Prompts.classifier.indexOf(c) !== -1) && s4Prompts.classifier.indexOf('Nerve injuries go in the last chapter') !== -1, '');
+check('S4 skeptic still carries the break types + solutionVerified', s4Prompts.skeptic.indexOf('unsupported-or-wrong-answer') !== -1 && s4Prompts.skeptic.indexOf('unverified-solution') !== -1 && s4Prompts.skeptic.indexOf('solutionVerified') !== -1, '');
+// Length: each prompt is shorter than the measured BEFORE length
+// (threshold = BEFORE - 100 chars; the smallest measured saving is
+// 237 chars, so this passes with margin and fails on the old code).
+const s4Before = { extractor: 3269, classifier: 3227, solver: 4187, skeptic: 3529, 'source-reviewer': 4249, reporter: 3130 };
+let s4Total = 0;
+for (const a of Object.keys(s4Prompts)) {
+  s4Total += s4Prompts[a].length;
+  check('S4 ' + a + ' prompt is shorter than before (' + s4Prompts[a].length + ' <= ' + (s4Before[a] - 100) + ' chars)', s4Prompts[a].length <= s4Before[a] - 100, 'len=' + s4Prompts[a].length);
+}
+check('S4 total prompt size is shorter than before (' + s4Total + ' <= 20300 chars, was 21591)', s4Total <= 20300, 'total=' + s4Total);
 fetchBehaviour = null;
 
 globalThis.fetch = realFetch;
