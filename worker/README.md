@@ -99,6 +99,23 @@ claim 3× questions/day as verified — only the 3× request budget is
 measured. `GET /` reports the routing under `groqSplit`; `GET
 /agents` lists the three models with per-model caps.
 
+**Speedup S4 — prompt compression + reason cap (measured
+2026-12-05, deterministic, offline):** the approved prompts (PR #43
+wording) are compressed by removing redundancy only — no rule,
+threshold, chapter, output field, or decision meaning changed. The
+shared block now says "keep it to 40 words or fewer" for the reason
+(proposal #6), and DM-007 is not re-injected into model prompts
+because the shared block already states its substance ("Final
+approval is always human"); DM-007 stays in
+`agents/decision-memory.json` (canonical) and in the
+general-reviewer brief, which carries all 7 rules verbatim. Measured
+on fixed inputs: total prompt size 21,591 → 19,873 chars (-8.0%,
+~5,398 → ~4,970 est tokens). The live A/B (quality + completion
+saving from the reason cap) runs AFTER merge + deploy — it cannot
+run pre-merge because the Worker only serves the current prompts
+and there is no API field to inject a custom prompt; revert if
+quality drops.
+
 ## Cross-check (Phase 2)
 
 `POST /run/:agent` with `crosscheck: true` runs the same agent on two
