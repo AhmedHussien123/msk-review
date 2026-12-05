@@ -1760,7 +1760,7 @@ async function loadPage(port, seedStorage, opts) {
       const s = String(url);
       if (s.indexOf('/batch/create') !== -1) {
         lastBatchCreateBody = opts && opts.body ? JSON.parse(opts.body) : null;
-        batchStatusPayload25 = { ok: true, batch: { id: 'b-test-41', status: 'active', selection: lastBatchCreateBody.selection, qids: lastBatchCreateBody.questions.map((q) => q.qid), agentIds: ['extractor', 'classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter'], provider: 'auto', disabledAgents: [], pos: { qi: 0, ai: 0 }, stats: { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 }, stoppedReason: null, stoppedDay: null, createdAt: Date.now(), createdBy: 'admin', finishedAt: null }, questions: lastBatchCreateBody.questions.map((q) => ({ qid: q.qid, done: false, needsHuman: false, stepsDone: 0, lastAgent: null, outcome: null })) };
+        batchStatusPayload25 = { ok: true, batch: { id: 'b-test-41', status: 'active', selection: lastBatchCreateBody.selection, qids: lastBatchCreateBody.questions.map((q) => q.qid), agentIds: ['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter'], provider: 'auto', disabledAgents: [], pos: { qi: 0, ai: 0 }, stats: { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 }, stoppedReason: null, stoppedDay: null, createdAt: Date.now(), createdBy: 'admin', finishedAt: null }, questions: lastBatchCreateBody.questions.map((q) => ({ qid: q.qid, done: false, needsHuman: false, stepsDone: 0, lastAgent: null, outcome: null })) };
         return { ok: true, status: 200, json: async () => ({ ok: true, batchId: 'b-test-41', questions: lastBatchCreateBody.questions.length, agents: batchStatusPayload25.batch.agentIds, status: 'active' }) };
       }
       if (s.indexOf('/batch/status') !== -1) return { ok: true, status: 200, json: async () => batchStatusPayload25 };
@@ -1789,6 +1789,7 @@ async function loadPage(port, seedStorage, opts) {
     const payloadQ25 = w25.MSK_APP._testBatchEligible()[0];
     const pay25 = w25.MSK_APP._testBatchPayload(payloadQ25);
     check('payload mirrors the site run input (qid + text + source, excerpt missing recorded)', !!pay25 && pay25.qid === payloadQ25.qid && pay25.question.indexOf(payloadQ25.qid) === 0 && pay25.originalFile === (payloadQ25.sourceFile || 'unknown') && pay25.curriculumExcerptMissing === true && pay25.curriculumVersion === '2026-12-03', JSON.stringify({ qid: pay25.qid, missing: pay25.curriculumExcerptMissing }));
+    check('payload carries no text field (dedup, Speedup S1)', !!pay25 && pay25.text === undefined, JSON.stringify(Object.keys(pay25)));
     // Scope select: switching to one file updates the eligible count.
     const fileQ25 = w25.MSK_APP._testBatchEligible()[0].sourceFile;
     const fileCount25 = w25.MSK_APP._testBatchEligible().filter((q) => (q.sourceFile || '') === fileQ25).length;
@@ -1803,7 +1804,9 @@ async function loadPage(port, seedStorage, opts) {
     check('panel shows the active batch + 0-of-63 progress', $25('batchState').textContent.indexOf('شغالة') !== -1 && $25('batchProgress').textContent.indexOf('0 من 63') !== -1, $25('batchState').textContent + ' | ' + $25('batchProgress').textContent);
     check('start is disabled while a batch is active', $25('batchStartBtn').disabled === true, String($25('batchStartBtn').disabled));
     // Sync: one needs-human question + one clean question, with the
-    // full 7 decisions each (stable batch ids, reporter perQuestion).
+    // full 6 decisions each (extractor excluded, Speedup S1 — the
+    // Worker records no extractor step in a batch) with stable batch
+    // ids, reporter perQuestion.
     function syncDecision(agent, stage, decision, extra) {
       return Object.assign({ id: 'b-test-41-QSYNC-' + agent, agent: agent, stage: stage, decision: decision, confidence: 90, reason: 'test reason ' + agent, result: {}, provider: 'groq', model: 'openai/gpt-oss-120b', serverMs: 1200, usage: { prompt: 100, completion: 50, total: 150, thoughts: null, cached: null }, curriculumVersion: '2026-12-03', curriculumExcerptUsed: false, ts: Date.now() }, extra || {});
     }
@@ -1811,14 +1814,14 @@ async function loadPage(port, seedStorage, opts) {
     const qSyncClean = w25.MSK_APP._testBatchEligible()[1].qid;
     batchSyncPayload25 = { ok: true, batch: batchStatusPayload25.batch, questions: [
       { qid: qSyncNH, payload: {}, decisions: [
-        syncDecision('extractor', 1, 'ok'), syncDecision('classifier', 2, 'ok', { result: { limb: 'UL', chapter: 'Scapular Ms', status: 'verified' } }),
+        syncDecision('classifier', 2, 'ok', { result: { limb: 'UL', chapter: 'Scapular Ms', status: 'verified' } }),
         syncDecision('source-reviewer', 3, 'ok'), syncDecision('solver', 4, 'human', { result: { verified: false, answer: 'B' } }),
         syncDecision('skeptic', 5, 'human', { result: { verdict: 'break', solutionVerified: false } }),
         syncDecision('general-reviewer', 6, 'human', { result: { brief: {} } }),
         syncDecision('reporter', 7, 'ok', { result: { perQuestion: [{ qid: qSyncNH, status: 'needs-human', classification: 'UL — Scapular Ms', source: 'mock', verified: { status: true, classification: true, information: true, source: true, solution: false }, solutionConfirmed: false, changes: [], finalStatus: 'needs-human' }], report: '# تقرير' } }),
       ], attempts: {}, outcome: { needsHuman: true, reason: 'solver could not verify the answer', solutionVerified: false, finishedAt: Date.now() } },
       { qid: qSyncClean, payload: {}, decisions: [
-        syncDecision('extractor', 1, 'ok'), syncDecision('classifier', 2, 'ok', { result: { limb: 'UL', chapter: 'Scapular Ms', status: 'verified' } }),
+        syncDecision('classifier', 2, 'ok', { result: { limb: 'UL', chapter: 'Scapular Ms', status: 'verified' } }),
         syncDecision('source-reviewer', 3, 'ok'), syncDecision('solver', 4, 'ok', { result: { verified: true, answer: 'A' } }),
         syncDecision('skeptic', 5, 'ok', { result: { verdict: 'no-break', solutionVerified: true } }),
         syncDecision('general-reviewer', 6, 'human', { result: { brief: {} } }),
@@ -1834,10 +1837,81 @@ async function loadPage(port, seedStorage, opts) {
     check('needs-human question keeps its per-question summary', !!nhAfter && !!nhAfter.perQuestion && nhAfter.perQuestion.finalStatus === 'needs-human' && nhAfter.perQuestion.solutionConfirmed === false, nhAfter && nhAfter.perQuestion ? JSON.stringify(nhAfter.perQuestion.finalStatus) : 'none');
     check('sync applies the clean question as in-review (not approved, not done)', !!cleanAfter && cleanAfter.status === 'in-review' && cleanAfter.pipeline && cleanAfter.pipeline.stage === 'review' && cleanAfter.approved !== true, cleanAfter ? JSON.stringify({ status: cleanAfter.status, stage: cleanAfter.pipeline && cleanAfter.pipeline.stage }) : 'missing');
     check('review gate still blocks reported/done without approval', w25.MSK_APP._testSetPipeline(qSyncClean, 'reported', 'reporter', 100) === false && w25.MSK_APP.getBank().questions.find((q) => q.qid === qSyncClean).pipeline.stage === 'review', '');
-    check('run log holds the 14 batch decisions with stable batch ids', w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId && r.batchRunId.indexOf('b-test-41-') === 0).length === 14, String(w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId).length));
+    check('run log holds the 12 batch decisions with stable batch ids', w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId && r.batchRunId.indexOf('b-test-41-') === 0).length === 12, String(w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId).length));
     check('synced needs-human question drops out of eligibility', w25.MSK_APP._testBatchEligible().every((q) => q.qid !== qSyncNH), qSyncNH);
     const syncedAgain25 = await w25.MSK_APP._testBatchSync();
-    check('second sync adds no duplicate run rows (idempotent)', syncedAgain25 === true && w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId && r.batchRunId.indexOf('b-test-41-') === 0).length === 14, String(w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId).length));
+    check('second sync adds no duplicate run rows (idempotent)', syncedAgain25 === true && w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId && r.batchRunId.indexOf('b-test-41-') === 0).length === 12, String(w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId).length));
+    // 42. Speedup S1: cache instrumentation + extractor skip + text
+    //     dedup + provider-aware pacing. Fresh page (w26); fetch is
+    //     stubbed with a deferred Worker (60ms per call) so the
+    //     parallel waves can be observed, and the canned response
+    //     carries usage.cached + rateLimit.
+    const dom26 = await loadPage(port, {}, { skipGate: true });
+    const w26 = dom26.window; const d26 = w26.document;
+    errors = errors.concat(dom26._errors);
+    const $26 = (id) => d26.getElementById(id);
+    w26.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    w26.localStorage.setItem('msk-review-worker-token-v1', 'test-token');
+    let runBodies26 = [];
+    let inFlight26 = 0; let maxInFlight26 = 0; let callLog26 = [];
+    w26.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.indexOf('/run/') !== -1) {
+        const agent = s.split('/run/')[1];
+        const started = Date.now();
+        inFlight26++; if (inFlight26 > maxInFlight26) maxInFlight26 = inFlight26;
+        runBodies26.push({ agent: agent, body: opts && opts.body ? JSON.parse(opts.body) : null });
+        await sleep(60);
+        inFlight26--;
+        callLog26.push({ agent: agent, started: started, ended: Date.now() });
+        return { ok: true, status: 200, json: async () => ({ agent: agent, stage: 4, decision: 'ok', reason: 'ok', confidence: 90, result: {}, provider: 'groq', model: 'openai/gpt-oss-120b', serverMs: 60, usage: { prompt: 1000, completion: 200, total: 1200, thoughts: null, cached: 780 }, rateLimit: { limitRequests: 30, remainingRequests: 27, resetRequests: null, limitTokens: 8000, remainingTokens: 6200, resetTokens: null } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const sixAgents26 = ['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter'];
+    const planGroq26 = w26.MSK_APP._testPipelinePlan('groq', sixAgents26);
+    check('groq plan: waves of 3 + skeptic + general-reviewer + reporter alone, gap 2000', planGroq26.parallel === true && planGroq26.gapMs === 2000 && JSON.stringify(planGroq26.waves) === JSON.stringify([['classifier', 'source-reviewer', 'solver'], ['skeptic'], ['general-reviewer'], ['reporter']]), JSON.stringify(planGroq26));
+    const planGem26 = w26.MSK_APP._testPipelinePlan('gemini', sixAgents26);
+    check('gemini plan: one agent at a time, gap 13000', planGem26.parallel === false && planGem26.gapMs === 13000 && planGem26.waves.length === 6 && planGem26.waves.every((w) => w.length === 1), JSON.stringify(planGem26));
+    const planAuto26 = w26.MSK_APP._testPipelinePlan('auto', ['classifier', 'solver']);
+    check('auto plan: sequential like gemini', planAuto26.parallel === false && planAuto26.gapMs === 13000 && planAuto26.waves.length === 2, JSON.stringify(planAuto26));
+    check('pipeline gap is 2000 for openrouter, 13000 for gemini', w26.MSK_APP._testPipelineGapMs('openrouter') === 2000 && w26.MSK_APP._testPipelineGapMs('gemini') === 13000, '');
+    check('batch agent list excludes the extractor (6 agents)', w26.MSK_APP._testBatchAgentIds().indexOf('extractor') === -1 && w26.MSK_APP._testBatchAgentIds().length === 6, w26.MSK_APP._testBatchAgentIds().join(','));
+    const qPay26 = w26.MSK_APP.getBank().questions.find((q) => !q.approved);
+    const pay26 = w26.MSK_APP._testBatchPayload(qPay26);
+    check('batch payload carries no text field (dedup)', !!pay26 && pay26.text === undefined && !!pay26.question, JSON.stringify(pay26 && Object.keys(pay26)));
+    const qPipe26 = w26.MSK_APP.getBank().questions.find((q) => q.approved);
+    w26.MSK_APP._testSetRunProvider('groq');
+    w26.MSK_APP._testJumpToQid(qPipe26.qid);
+    const pipeStart26 = Date.now();
+    const pipeStarted26 = await w26.MSK_APP._testRunPipeline();
+    check('pipeline starts on groq', pipeStarted26 === true, String(pipeStarted26));
+    await sleep(10);
+    const manualDuring26 = await w26.MSK_APP._testRunAgent('reporter');
+    check('manual run during a pipeline wave is refused', manualDuring26 === false, String(manualDuring26));
+    let waited26 = 0;
+    while (w26.MSK_APP._testPipelineRunning() && waited26 < 20000) { await sleep(200); waited26 += 200; }
+    const pipeMs26 = Date.now() - pipeStart26;
+    check('pipeline finishes (all waves done)', w26.MSK_APP._testPipelineRunning() === false && w26.MSK_APP._testWorkerRunning().length === 0, String(w26.MSK_APP._testPipelineRunning()));
+    const called26 = runBodies26.map((b) => b.agent);
+    check('pipeline ran the 6 per-question agents, never the extractor', called26.length === 6 && called26.indexOf('extractor') === -1 && sixAgents26.every((a) => called26.indexOf(a) !== -1), called26.join(','));
+    check('parallel waves: max 3 concurrent calls', maxInFlight26 === 3, String(maxInFlight26));
+    const rep26 = callLog26.find((c) => c.agent === 'reporter');
+    const othersEnd26 = Math.max.apply(null, callLog26.filter((c) => c.agent !== 'reporter').map((c) => c.ended));
+    check('reporter runs alone last, after every other agent finished', !!rep26 && rep26.started >= othersEnd26, JSON.stringify({ repStart: rep26 && rep26.started, othersEnd: othersEnd26 }));
+    check('groq pipeline finishes in ~6s, not the sequential ~78s', pipeMs26 < 20000, String(pipeMs26));
+    check('pipeline lands the question at reported (stage order kept)', w26.MSK_APP.getBank().questions.find((q) => q.qid === qPipe26.qid).pipeline.stage === 'reported', w26.MSK_APP.getBank().questions.find((q) => q.qid === qPipe26.qid).pipeline.stage);
+    const solverBody26 = runBodies26.find((b) => b.agent === 'solver');
+    check('solver run sends no text field (dedup)', !!solverBody26 && solverBody26.body && solverBody26.body.input && solverBody26.body.input.text === undefined && typeof solverBody26.body.input.question === 'string', JSON.stringify(solverBody26 && solverBody26.body && solverBody26.body.input && Object.keys(solverBody26.body.input)));
+    const extRan26 = await w26.MSK_APP._testRunAgent('extractor');
+    const extBody26 = runBodies26.filter((b) => b.agent === 'extractor').pop();
+    check('manual extractor run still sends text (it is the agent that reads it)', extRan26 === true && !!extBody26 && typeof extBody26.body.input.text === 'string' && extBody26.body.input.text.length > 0, extBody26 ? String(extBody26.body.input.text.length) : 'none');
+    const runs26 = w26.MSK_APP._testAgentRuns();
+    const solverRun26 = runs26.find((r) => r.agent === 'solver');
+    check('run record stores usage.cached from the worker', !!solverRun26 && solverRun26.usage && solverRun26.usage.cached === 780, JSON.stringify(solverRun26 && solverRun26.usage));
+    check('run record stores the rate limit from the worker', !!solverRun26 && solverRun26.rateLimit && solverRun26.rateLimit.remainingRequests === 27 && solverRun26.rateLimit.remainingTokens === 6200, JSON.stringify(solverRun26 && solverRun26.rateLimit));
+    const logHtml26 = $26('agentRunsLog') ? $26('agentRunsLog').innerHTML : '';
+    check('expanded run row shows cached tokens + remaining rate limit', logHtml26.indexOf('مخزّن 780') !== -1 && logHtml26.indexOf('حد المعدل المتبقي') !== -1 && logHtml26.indexOf('27 طلب') !== -1, logHtml26.slice(0, 300));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

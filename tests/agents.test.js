@@ -244,7 +244,7 @@ check('registry classifier input does not mention the curriculum excerpt', (agen
 //     Firebase; no question is auto-approved.
 const batch = agents.batch || {};
 check('registry has a batch object with the cron + tick', !!batch && batch.cron === '* * * * *' && batch.tick === 'one agent step per invocation' && batch.driver && batch.driver.indexOf('Cron Trigger') !== -1, JSON.stringify(batch && { cron: batch.cron, tick: batch.tick }));
-check('batch agents are the 7 pipeline agents in stage order, no crosscheck', JSON.stringify(batch.agents || []) === JSON.stringify(['extractor', 'classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter']) && batch.crosscheck === false, JSON.stringify(batch.agents));
+check('batch agents are the 6 per-question agents in stage order, no crosscheck (extractor excluded — it runs at import, Speedup S1)', JSON.stringify(batch.agents || []) === JSON.stringify(['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter']) && batch.crosscheck === false && typeof batch.agentsNote === 'string' && batch.agentsNote.indexOf('extractor') !== -1, JSON.stringify(batch.agents));
 check('batch eligibility excludes approved/removed/needs-human/held-out/review-stage', typeof batch.eligibility === 'string' && batch.eligibility.indexOf('not approved') !== -1 && batch.eligibility.indexOf('not removed') !== -1 && batch.eligibility.indexOf('not needs-human') !== -1 && batch.eligibility.indexOf('not held-out') !== -1 && batch.eligibility.indexOf("before 'review'") !== -1, String(batch.eligibility));
 check('batch review gate: no reported/done without human approval', typeof batch.reviewGate === 'string' && batch.reviewGate.indexOf('without human approval') !== -1 && batch.reviewGate.indexOf('never auto-approved') !== -1, String(batch.reviewGate));
 check('batch state lives in the same KV namespace, Worker never writes Firebase', typeof batch.state === 'string' && batch.state.indexOf('msk-review-guard') !== -1 && typeof batch.sync === 'string' && batch.sync.indexOf('never writes to Firebase') !== -1, String(batch.state));
@@ -253,6 +253,19 @@ check('worker tick is one agent step with idempotent resume + cap pause', worker
 check('worker batch outcome is needs-human only, never a pipeline stage', workerSrc.includes('function batchQuestionOutcome') && workerSrc.includes('qs.outcome = batchQuestionOutcome(qs)') && workerSrc.indexOf('qs.pipeline') === -1, '');
 check('site has the batch panel + eligibility + apply (no auto-approve)', appSrc.includes('function batchEligibleQuestions') && appSrc.includes('function batchApplyQuestion') && appSrc.includes('function renderAgentsBatch') && appSrc.includes("q.status = qs.outcome.needsHuman ? 'needs-human' : 'in-review'") && appSrc.indexOf('q.approved = true') === -1, '');
 check('site sync replays decisions through setPipeline (gate enforced)', appSrc.includes('setPipeline(qs.qid, stage, d.agent') && appSrc.includes('batchRunId'), '');
+// Speedup S1: the extractor is out of the per-question pipeline
+// (site pipeline + batch list + worker tick skip), the question text
+// is sent once (no `text` in the batch input), and the run trace
+// carries cached tokens + rate-limit headers.
+check('site pipeline excludes the extractor (still manually runnable)', appSrc.includes("a.id !== 'extractor' && isAgentEnabled(a.id)") && appSrc.includes('_testRunAgent: runAgentOnCurrent'), '');
+check('site batch agent list excludes the extractor', appSrc.includes("a.id !== 'extractor' && isAgentEnabled(a.id)"), '');
+check('worker batch create excludes the extractor from agentIds', workerSrc.includes("id !== 'extractor' && disabled.indexOf(id) === -1"), '');
+check('worker tick skips a listed extractor step without a model call', workerSrc.includes("if (agentId === 'extractor')") && workerSrc.includes('extractor skipped in per-question pipeline'), '');
+check('worker batch input carries no text field (dedup)', workerSrc.indexOf('text: p.text') === -1 && workerSrc.includes('no `text`'), '');
+check('worker surfaces cached_tokens from prompt_tokens_details', workerSrc.includes('prompt_tokens_details') && workerSrc.includes('cached_tokens'), '');
+check('worker surfaces x-ratelimit-* headers in the run trace', workerSrc.includes('x-ratelimit-remaining-requests') && workerSrc.includes('x-ratelimit-remaining-tokens') && workerSrc.includes('rateLimit'), '');
+check('site run record stores the rate limit and shows it in the expanded row', appSrc.includes('rateLimit: rateLimit') && appSrc.includes('runRateLimitLine'), '');
+check('site pipeline waves are capped at 3 with provider-aware gaps', appSrc.includes('early.slice(i, i + 3)') && appSrc.includes("provider === 'groq' || provider === 'openrouter'") && appSrc.includes('2000 : 13000'), '');
 
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);

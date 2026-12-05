@@ -246,6 +246,30 @@ const OPENROUTER_PREFERRED_FREE = ['google/gemma-4-31b-it:free', 'google/gemma-4
 const OPENROUTER_MODEL_CACHE_TTL_MS = 300000; // 5 minutes, per isolate
 var openRouterModelCache = { model: null, at: 0 };
 
+// Cache instrumentation (Speedup S1, zero-risk): Groq and OpenRouter
+// answer x-ratelimit-* headers on every chat/completions response.
+// The headers ride the run trace so a real batch can be measured
+// against the official limits (remaining requests/tokens, reset
+// windows). Missing headers read null — never invented. Gemini does
+// not answer these headers, so its legs read null.
+function readRateLimitHeaders(res) {
+  function num(name) {
+    var v = null;
+    try { v = res.headers.get(name); } catch (e) { v = null; }
+    if (v === null || v === undefined || v === '') return null;
+    var n = parseInt(v, 10);
+    return isNaN(n) ? null : n;
+  }
+  return {
+    limitRequests: num('x-ratelimit-limit-requests'),
+    remainingRequests: num('x-ratelimit-remaining-requests'),
+    resetRequests: num('x-ratelimit-reset-requests'),
+    limitTokens: num('x-ratelimit-limit-tokens'),
+    remainingTokens: num('x-ratelimit-remaining-tokens'),
+    resetTokens: num('x-ratelimit-reset-tokens')
+  };
+}
+
 async function callOpenAICompatible(baseUrl, apiKey, model, prompt, providerName) {
   var res = await fetch(baseUrl + '/chat/completions', {
     method: 'POST',
@@ -265,9 +289,16 @@ async function callOpenAICompatible(baseUrl, apiKey, model, prompt, providerName
   var u = data.usage || null;
   var usage = null;
   if (u && typeof u.prompt_tokens === 'number' && typeof u.completion_tokens === 'number' && typeof u.total_tokens === 'number') {
-    usage = { prompt: u.prompt_tokens, completion: u.completion_tokens, total: u.total_tokens, thoughts: null, cached: null };
+    // Groq (and OpenRouter) report cached prompt tokens under
+    // usage.prompt_tokens_details.cached_tokens — the number the
+    // prompt-caching measurement needs. Missing details read null,
+    // never invented.
+    var cached = null;
+    var d = u.prompt_tokens_details || null;
+    if (d && typeof d.cached_tokens === 'number') cached = d.cached_tokens;
+    usage = { prompt: u.prompt_tokens, completion: u.completion_tokens, total: u.total_tokens, thoughts: null, cached: cached };
   }
-  return { text: String(text), model: model, usage: usage };
+  return { text: String(text), model: model, usage: usage, rateLimit: readRateLimitHeaders(res) };
 }
 
 async function fetchOpenRouterFreeModel() {
@@ -861,7 +892,9 @@ function batchValidateCreate(body) {
       else if (seen[q.qid]) problems.push('duplicate qid: ' + q.qid);
       else seen[q.qid] = true;
       if (typeof q.question !== 'string' || !q.question) problems.push('questions[' + i + '].question must be a non-empty string');
-      if (typeof q.text !== 'string' || !q.text) problems.push('questions[' + i + '].text must be a non-empty string');
+      // `text` is optional now (Speedup S1): the extractor is the only
+      // agent that reads it, and it never runs in a batch — a payload
+      // without it is valid.
     });
   }
   if (!body.selection || typeof body.selection !== 'object' || typeof body.selection.rule !== 'string' || !body.selection.rule) problems.push('selection.rule must be a non-empty string');
@@ -906,13 +939,15 @@ function batchQuestionOutcome(qs) {
 
 // Build one agent's input exactly like the site's runAgentOnCurrent:
 // same fields, the stored excerpt to the 3 excerpt agents only, a
-// missing excerpt recorded as missing — never invented.
+// missing excerpt recorded as missing — never invented. Speedup S1:
+// no `text` — the question is sent once (in `question`); the
+// extractor is the only agent that reads input.text, and it never
+// runs in a batch.
 function batchAgentInput(qs, agentId) {
   var p = qs.payload || {};
   var input = {
     qid: p.qid,
     question: p.question,
-    text: p.text,
     originalFile: p.originalFile || 'unknown',
     sourceType: p.sourceType || 'unknown',
     curriculumVersion: p.curriculumVersion || CURRICULUM_VERSION
@@ -992,6 +1027,14 @@ async function batchTick(env) {
     try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
     return { ok: true, skipped: true, qid: qid, agent: agentId };
   }
+  // Speedup S1: the extractor runs at PDF import, never per question.
+  // Batches created before this change may still list it — skip the
+  // step without a model call and without recording a decision.
+  if (agentId === 'extractor') {
+    advanceBatchPos(rec);
+    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    return { ok: true, skipped: true, qid: qid, agent: agentId, reason: 'extractor skipped in per-question pipeline' };
+  }
   var body = { input: batchAgentInput(qs, agentId), disabledAgents: rec.disabledAgents || [] };
   if (rec.provider && rec.provider !== 'auto') body.provider = rec.provider;
   var out;
@@ -1030,6 +1073,7 @@ async function batchTick(env) {
     model: out.model || null,
     serverMs: typeof out.serverMs === 'number' ? out.serverMs : null,
     usage: (out.usage && typeof out.usage === 'object') ? out.usage : null,
+    rateLimit: (out.rateLimit && typeof out.rateLimit === 'object') ? out.rateLimit : null,
     curriculumVersion: out.curriculumVersion || rec.curriculumVersion || CURRICULUM_VERSION,
     curriculumExcerptUsed: false,
     ts: Date.now()
@@ -1099,6 +1143,7 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
     model: null,
     serverMs: null,
     usage: null,
+    rateLimit: null,
     curriculumVersion: rec.curriculumVersion || CURRICULUM_VERSION,
     curriculumExcerptUsed: false,
     ts: Date.now()
@@ -1153,18 +1198,18 @@ async function callProvider(provider, prompt, keys, opts) {
   if (provider === 'gemini') {
     if (!keys.gemini) throw new Error('NO_GEMINI_KEY: no Gemini API key was supplied (body apiKey, x-gemini-key header, or GEMINI_API_KEY secret).');
     var g = await callGemini(keys.gemini, prompt);
-    return { text: g.text, provider: 'gemini', model: g.model, usage: g.usage };
+    return { text: g.text, provider: 'gemini', model: g.model, usage: g.usage, rateLimit: null };
   }
   if (provider === 'groq') {
     if (!keys.groq) throw new Error('NO_GROQ_KEY: the GROQ_API_KEY Worker secret is not set.');
     var gr = await callOpenAICompatible(GROQ_API_BASE, keys.groq, GROQ_MODEL, prompt, 'Groq');
-    return { text: gr.text, provider: 'groq', model: gr.model, usage: gr.usage };
+    return { text: gr.text, provider: 'groq', model: gr.model, usage: gr.usage, rateLimit: gr.rateLimit };
   }
   if (provider === 'openrouter') {
     if (!keys.openrouter) throw new Error('NO_OPENROUTER_KEY: the OPENROUTER_API_KEY Worker secret is not set.');
     var model = (opts && opts.openrouterModel) || await fetchOpenRouterFreeModel();
     var or = await callOpenAICompatible(OPENROUTER_API_BASE, keys.openrouter, model, prompt, 'OpenRouter');
-    return { text: or.text, provider: 'openrouter', model: or.model, usage: or.usage };
+    return { text: or.text, provider: 'openrouter', model: or.model, usage: or.usage, rateLimit: or.rateLimit };
   }
   throw new Error('Unknown provider: ' + provider);
 }
@@ -1241,7 +1286,7 @@ async function runCrosscheck(agent, body, env, request, started) {
       var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
       var parsed = parseModelJson(call.text);
       var ruled = applyConfidenceRule(agent, makeDecision(agent, parsed));
-      runs.push({ provider: provider, model: call.model, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage });
+      runs.push({ provider: provider, model: call.model, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage, rateLimit: call.rateLimit || null });
     } catch (err) {
       runs.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
     }
@@ -1260,6 +1305,7 @@ async function runCrosscheck(agent, body, env, request, started) {
   out.model = null;
   out.serverMs = serverMs();
   out.usage = null;
+  out.rateLimit = null; // the composite carries none; each leg carries its own
   out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION;
   out.crosscheck = { agree: agree, providers: providers, runs: runs, agreementNote: AGREEMENT_NOTE };
   return json(out);
@@ -1269,7 +1315,7 @@ async function runAgent(agent, body, env, request) {
   var started = Date.now();
   var serverMs = function () { return Date.now() - started; };
   if (agentStopped(agent, body)) {
-    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0, provider: 'gemini', model: null, serverMs: serverMs(), usage: null }, 423);
+    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Agent is stopped (emergency stop) — routed to a human. The rest of the pipeline is unaffected.', confidence: 0, provider: 'gemini', model: null, serverMs: serverMs(), usage: null, rateLimit: null }, 423);
   }
   // General Reviewer is Muse — the review happens in the Muse loop,
   // not in the worker. The worker prepares the brief (question + all
@@ -1283,7 +1329,7 @@ async function runAgent(agent, body, env, request) {
       // Decision memory (DM-001–DM-007) the reviewer consults first.
       decisionMemoryRules: DECISION_MEMORY.map(function (r) { return { id: r.id, source: r.source, rule: r.rule }; })
     };
-    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'General Reviewer is Muse — the review happens in the Muse loop, not in the worker. Brief prepared.', confidence: 100, result: { brief: brief }, provider: 'gemini', model: null, serverMs: serverMs(), usage: null });
+    return json({ agent: agent.id, stage: agent.stage, decision: 'human', reason: 'General Reviewer is Muse — the review happens in the Muse loop, not in the worker. Brief prepared.', confidence: 100, result: { brief: brief }, provider: 'gemini', model: null, serverMs: serverMs(), usage: null, rateLimit: null });
   }
   var promptFn = PROMPTS[agent.id];
   if (!promptFn) return json({ error: 'NO_PROMPT', agent: agent.id }, 500);
@@ -1317,6 +1363,7 @@ async function runAgent(agent, body, env, request) {
       out.model = call.model;
       out.serverMs = serverMs();
       out.usage = call.usage;
+      out.rateLimit = call.rateLimit || null;
       out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION;
       out.attempts = attempts.concat([{ provider: call.provider, ok: true, model: call.model }]);
       return json(out);
@@ -1456,9 +1503,13 @@ export default {
             res = json({ error: 'BATCH_ACTIVE', detail: 'A batch is already ' + existing.status + ' (' + existing.id + ', ' + existing.qids.length + ' questions). Pause or stop it before creating another.' }, 409);
           } else {
             var batchId = batchNewId();
+            // Speedup S1: the extractor runs at PDF import, never per
+            // question — the per-question pipeline is the other 6
+            // agents. (The site excludes it too; the tick below also
+            // skips it defensively for batches created before this.)
             var agentIds = AGENTS.filter(function (a) { return a.enabled !== false; }).map(function (a) { return a.id; });
             var disabled = Array.isArray(bbody.disabledAgents) ? bbody.disabledAgents.filter(function (id) { return typeof id === 'string'; }) : [];
-            agentIds = agentIds.filter(function (id) { return disabled.indexOf(id) === -1; });
+            agentIds = agentIds.filter(function (id) { return id !== 'extractor' && disabled.indexOf(id) === -1; });
             if (!agentIds.length) {
               res = json({ error: 'INVALID_BATCH', problems: ['all agents are disabled — enable at least one'] }, 400);
             } else {
@@ -1484,7 +1535,7 @@ export default {
                 var qq = bbody.questions[qi];
                 await kv.put(batchQuestionKey(batchId, qq.qid), JSON.stringify({
                   qid: qq.qid,
-                  payload: { qid: qq.qid, question: qq.question, text: qq.text, originalFile: qq.originalFile || 'unknown', sourceType: qq.sourceType || 'unknown', curriculumExcerpt: qq.curriculumExcerpt || null, curriculumCitation: qq.curriculumCitation || null, curriculumExcerptMissing: qq.curriculumExcerptMissing === true, curriculumVersion: qq.curriculumVersion || CURRICULUM_VERSION },
+                  payload: { qid: qq.qid, question: qq.question, originalFile: qq.originalFile || 'unknown', sourceType: qq.sourceType || 'unknown', curriculumExcerpt: qq.curriculumExcerpt || null, curriculumCitation: qq.curriculumCitation || null, curriculumExcerptMissing: qq.curriculumExcerptMissing === true, curriculumVersion: qq.curriculumVersion || CURRICULUM_VERSION },
                   decisions: [],
                   attempts: {},
                   outcome: null
