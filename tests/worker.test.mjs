@@ -1468,6 +1468,273 @@ check('body.groqModel is ignored for the classifier (split routing wins)', r.sta
 check('ignored groqModel never reaches groq on the classifier either', groqModelsSent().join(',') === 'qwen/qwen3.8-27b', groqModelsSent().join(','));
 fetchBehaviour = null;
 
+// 21. Multi-key rotation (PR #53, extended to 20 slots 2026-12-05):
+//     Groq GROQ_API_KEY/_2.../_20 and Gemini GEMINI_API_KEY/_2.../_20
+//     rotate round-robin, fail over to the next key
+//     on 429 or a per-key cap, and are guarded PER KEY (Groq 1,000
+//     req/day/model/key, Gemini 20/day/key). The Groq token cap stays
+//     SHARED 200,000/day across all keys and models (TPD per-key is
+//     unverified — the request caps multiply per key, the token cap
+//     does not). A key that is not configured is skipped, never breaks
+//     a run; the same key value in two slots counts once; slot 0 keeps
+//     the legacy guard keys so counts carry over a deploy. Traces and
+//     batch decisions carry only the slot number (keySlot), never a
+//     key value.
+const rotIp = '127.0.0.21';
+const seenBearer = [];
+function groqOkCapture(url, init) {
+  if (init && init.headers && init.headers.authorization) seenBearer.push(init.headers.authorization);
+  if (String(url).indexOf('api.groq.com') !== -1) return openAiOk();
+  return geminiOk();
+}
+
+// (a) Round-robin across three Groq keys, wrapping to slot 0.
+let rotKv = mockKv();
+fetchBehaviour = groqOkCapture;
+seenBearer.length = 0;
+const rotSlots = [];
+for (let i = 0; i < 4; i++) {
+  r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+  rotSlots.push(r.json && r.json.keySlot);
+}
+check('groq round-robin uses slots 0,1,2,0 in order', JSON.stringify(rotSlots) === '[0,1,2,0]', JSON.stringify(rotSlots));
+check('groq round-robin sends each physical key in turn', seenBearer.join(',') === 'Bearer groq-key-1,Bearer groq-key-2,Bearer groq-key-3,Bearer groq-key-1', seenBearer.join(','));
+check('groq round-robin counts per key bucket (slot 0 twice, others once)', (await rotKv.get('guard:count:groq:qwen:' + today)) === '2' && (await rotKv.get('guard:count:groq:key2:qwen:' + today)) === '1' && (await rotKv.get('guard:count:groq:key3:qwen:' + today)) === '1', 'slot0=' + await rotKv.get('guard:count:groq:qwen:' + today) + ' key2=' + await rotKv.get('guard:count:groq:key2:qwen:' + today) + ' key3=' + await rotKv.get('guard:count:groq:key3:qwen:' + today));
+
+// (b) A single key still uses slot 0 and the legacy bucket only.
+rotKv = mockKv();
+seenBearer.length = 0;
+r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('single groq key uses slot 0 with the legacy guard bucket', r.status === 200 && r.json.keySlot === 0 && (await rotKv.get('guard:count:groq:qwen:' + today)) === '1' && (await rotKv.get('guard:count:groq:key2:qwen:' + today)) === null, 'keySlot=' + r.json.keySlot + ' count=' + await rotKv.get('guard:count:groq:qwen:' + today));
+fetchBehaviour = null;
+
+// (c) Failover on 429: key 1 answers 429, key 2 answers 200 in the
+//     same request; both attempts are counted and traced.
+rotKv = mockKv();
+fetchBehaviour = (url, init) => {
+  if (String(url).indexOf('api.groq.com') !== -1) {
+    const auth = (init && init.headers && init.headers.authorization) || '';
+    seenBearer.push(auth);
+    if (auth === 'Bearer groq-key-1') return openAi429();
+    return openAiOk();
+  }
+  return geminiOk();
+};
+seenBearer.length = 0;
+r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('groq 429 on key 1 fails over to key 2 in the same request', r.status === 200 && r.json.keySlot === 1, 'status=' + r.status + ' keySlot=' + r.json.keySlot);
+check('groq failover counts both attempts (one per key)', (await rotKv.get('guard:count:groq:qwen:' + today)) === '1' && (await rotKv.get('guard:count:groq:key2:qwen:' + today)) === '1', 'slot0=' + await rotKv.get('guard:count:groq:qwen:' + today) + ' key2=' + await rotKv.get('guard:count:groq:key2:qwen:' + today));
+check('groq failover trace records the failed slot-0 attempt and the slot-1 success', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.keySlot === 0 && a.error) && r.json.attempts.some((a) => a.keySlot === 1 && a.ok), JSON.stringify(r.json.attempts));
+fetchBehaviour = null;
+
+// (d) Failover on a per-key cap: key 1 capped does not block key 2,
+//     and all three capped still returns 429 without a provider call.
+rotKv = mockKv();
+await rotKv.put('guard:count:groq:qwen:' + today, '1000');
+fetchBehaviour = groqOkCapture;
+seenBearer.length = 0;
+r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('capped groq key 1 is skipped (rotation starts at slot 1: 1000 % 3 = 1)', r.status === 200 && r.json.keySlot === 1 && seenBearer[0] === 'Bearer groq-key-2', 'keySlot=' + r.json.keySlot + ' bearer=' + seenBearer.join(','));
+rotKv = mockKv();
+await rotKv.put('guard:count:groq:120b:' + today, '1000');
+await rotKv.put('guard:count:groq:key2:120b:' + today, '1000');
+await rotKv.put('guard:count:groq:key3:120b:' + today, '1000');
+seenUrls.length = 0;
+r = await runSolver({ ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('all three groq keys capped on 120b returns 429 DAILY_CAP_REACHED without a provider call', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED' && seenUrls.every((u) => u.indexOf('api.groq.com') === -1), 'status=' + r.status + ' urls=' + seenUrls.join('|'));
+fetchBehaviour = null;
+
+// (e) An unconfigured middle key is skipped; the same key value in
+//     two slots counts once.
+rotKv = mockKv();
+fetchBehaviour = groqOkCapture;
+seenBearer.length = 0;
+const skipSlots = [];
+for (let i = 0; i < 2; i++) {
+  r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+  skipSlots.push(r.json && r.json.keySlot);
+}
+check('missing GROQ_API_KEY_2 is skipped (slots 0 then 2)', JSON.stringify(skipSlots) === '[0,2]', JSON.stringify(skipSlots) + ' bearer=' + seenBearer.join(','));
+check('missing key leaves no guard bucket behind', (await rotKv.get('guard:count:groq:key2:qwen:' + today)) === null, 'key2=' + await rotKv.get('guard:count:groq:key2:qwen:' + today));
+rotKv = mockKv();
+seenBearer.length = 0;
+for (let i = 0; i < 2; i++) {
+  r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'same-key', GROQ_API_KEY_2: 'same-key', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+}
+check('same key value in two slots counts once (only slots 0 and 2 are used)', seenBearer.join(',') === 'Bearer same-key,Bearer groq-key-3' && (await rotKv.get('guard:count:groq:qwen:' + today)) === '1' && (await rotKv.get('guard:count:groq:key2:qwen:' + today)) === null && (await rotKv.get('guard:count:groq:key3:qwen:' + today)) === '1', 'bearer=' + seenBearer.join(','));
+fetchBehaviour = null;
+
+// (f) The shared Groq token cap still blocks ALL keys at once.
+rotKv = mockKv();
+await rotKv.put('guard:tokens:groq:120b:' + today, '200000');
+seenUrls.length = 0;
+r = await runSolver({ ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('shared token cap blocks all groq keys (no per-key token budget)', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED' && seenUrls.every((u) => u.indexOf('api.groq.com') === -1), 'status=' + r.status + ' urls=' + seenUrls.join('|'));
+
+// (g) /guard/cap with a key param scopes the override to one slot;
+//     invalid key numbers are rejected.
+rotKv = mockKv();
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', model: 'qwen', key: 2, cap: 1 }, env: { MSK_GUARD_KV: rotKv } });
+check('POST /guard/cap with key 2 sets the slot-2 override only', g.status === 200 && g.json.ok === true && g.json.key === 2 && g.json.perKey === true && g.json.cap === 1, 'status=' + g.status + ' ' + JSON.stringify(g.json));
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', model: 'qwen', key: 20, cap: 1 }, env: { MSK_GUARD_KV: rotKv } });
+check('POST /guard/cap with key 20 sets the slot-20 override', g.status === 200 && g.json.ok === true && g.json.key === 20 && g.json.perKey === true && g.json.cap === 1, 'status=' + g.status + ' ' + JSON.stringify(g.json));
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'groq', key: 21, cap: 5 }, env: { MSK_GUARD_KV: rotKv } });
+check('POST /guard/cap with key 21 returns 400 INVALID_KEY', g.status === 400 && g.json.error === 'INVALID_KEY', 'status=' + g.status + ' ' + JSON.stringify(g.json));
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'openrouter', key: 2, cap: 5 }, env: { MSK_GUARD_KV: rotKv } });
+check('POST /guard/cap with key 2 for single-key openrouter returns 400 INVALID_KEY', g.status === 400 && g.json.error === 'INVALID_KEY', 'status=' + g.status + ' ' + JSON.stringify(g.json));
+g = await callWorker({ method: 'POST', path: '/guard/cap', body: { provider: 'gemini', key: 2, cap: 5 }, env: { MSK_GUARD_KV: rotKv } });
+check('POST /guard/cap with key 2 for gemini sets the slot-2 override', g.status === 200 && g.json.ok === true && g.json.key === 2 && g.json.cap === 5, 'status=' + g.status + ' ' + JSON.stringify(g.json));
+await rotKv.put('guard:count:groq:key2:qwen:' + today, '1');
+fetchBehaviour = groqOkCapture;
+seenBearer.length = 0;
+r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('per-key cap override is enforced (key 2 at 1 of 1 fails over to key 3)', r.status === 200 && r.json.keySlot === 2 && seenBearer[0] === 'Bearer groq-key-3', 'keySlot=' + r.json.keySlot + ' bearer=' + seenBearer.join(','));
+check('per-key cap override trace records the capped slot-1 attempt', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.keySlot === 1 && a.error === 'DAILY_CAP_REACHED'), JSON.stringify(r.json.attempts));
+fetchBehaviour = null;
+
+// (h) /guard/status reports per-key breakdowns and summed totals;
+//     GET / and GET /agents report the configured key counts.
+rotKv = mockKv();
+fetchBehaviour = groqOkCapture;
+for (let i = 0; i < 3; i++) {
+  r = await runAgent('classifier', { ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+}
+fetchBehaviour = null;
+const rotEnv = { MSK_GUARD_KV: rotKv, GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3' };
+g = await callWorker({ method: 'GET', path: '/guard/status', env: rotEnv });
+const rotQwen = g.json && g.json.providers && g.json.providers.groq && g.json.providers.groq.models && g.json.providers.groq.models.qwen;
+check('guard status qwen model totals sum across keys (3 used, cap 3000)', g.json.providers.groq.cap === 9000 && g.json.providers.groq.todayCount === 3 && rotQwen.todayCount === 3 && rotQwen.cap === 3000, JSON.stringify(g.json.providers.groq).slice(0, 400));
+check('guard status qwen model has a per-key breakdown (1, 1, 1)', Array.isArray(rotQwen.keys) && rotQwen.keys.length === 3 && rotQwen.keys[0].slot === 0 && rotQwen.keys[0].todayCount === 1 && rotQwen.keys[1].slot === 1 && rotQwen.keys[1].todayCount === 1 && rotQwen.keys[2].slot === 2 && rotQwen.keys[2].todayCount === 1 && rotQwen.keys.every((k) => k.cap === 1000), JSON.stringify(rotQwen.keys));
+const rotGem = g.json.providers.gemini;
+check('guard status gemini totals sum across keys (cap 60, 3 keys)', rotGem.cap === 60 && rotGem.todayCount === 0 && Array.isArray(rotGem.keys) && rotGem.keys.length === 3 && rotGem.keys.every((k) => k.cap === 20), JSON.stringify(rotGem));
+g = await callWorker({ method: 'GET', path: '/', env: rotEnv });
+check('GET / reports rotation key counts and per-key caps', g.status === 200 && g.json.rotation && g.json.rotation.groqKeys === 3 && g.json.rotation.geminiKeys === 3 && g.json.rotation.perKeyRequestCap.groqPerModel === 1000 && g.json.rotation.perKeyRequestCap.gemini === 20, JSON.stringify(g.json.rotation));
+c = await callWorker({ method: 'GET', path: '/agents', env: rotEnv });
+const rotGroqEntry = c.json && c.json.providers && c.json.providers.find((p) => p.id === 'groq');
+const rotGemEntry = c.json && c.json.providers && c.json.providers.find((p) => p.id === 'gemini');
+check('GET /agents reports groq keys 3 + per-key cap and gemini keys 3 + per-key cap', !!rotGroqEntry && rotGroqEntry.keys === 3 && rotGroqEntry.perKeyDailyCap === 1000 && !!rotGemEntry && rotGemEntry.keys === 3 && rotGemEntry.perKeyDailyCap === 20, JSON.stringify([rotGroqEntry, rotGemEntry]));
+
+// (i) Gemini round-robin, 429 failover, and cap failover.
+rotKv = mockKv();
+fetchBehaviour = null;
+seenKeys.length = 0;
+const gemSlots = [];
+for (let i = 0; i < 4; i++) {
+  r = await runSolver({ ip: rotIp, env: { GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3', MSK_GUARD_KV: rotKv }, body: { input: { question: 'Q?' } } });
+  gemSlots.push(r.json && r.json.keySlot);
+}
+check('gemini round-robin uses slots 0,1,2,0 in order', JSON.stringify(gemSlots) === '[0,1,2,0]', JSON.stringify(gemSlots));
+check('gemini round-robin sends each physical key in turn', seenKeys.join(',') === 'gem-key-1,gem-key-2,gem-key-3,gem-key-1', seenKeys.join(','));
+check('gemini round-robin counts per key bucket (slot 0 twice, others once)', (await rotKv.get('guard:count:gemini:' + today)) === '2' && (await rotKv.get('guard:count:gemini:key2:' + today)) === '1' && (await rotKv.get('guard:count:gemini:key3:' + today)) === '1', 'slot0=' + await rotKv.get('guard:count:gemini:' + today) + ' key2=' + await rotKv.get('guard:count:gemini:key2:' + today) + ' key3=' + await rotKv.get('guard:count:gemini:key3:' + today));
+rotKv = mockKv();
+fetchBehaviour = (url) => {
+  const k = new URL(String(url)).searchParams.get('key');
+  if (String(url).indexOf('generativelanguage.googleapis.com') !== -1 && k === 'gem-key-1') return gemini429();
+  return geminiOk();
+};
+seenKeys.length = 0;
+r = await runSolver({ ip: rotIp, env: { GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3', MSK_GUARD_KV: rotKv }, body: { input: { question: 'Q?' } } });
+check('gemini 429 on key 1 fails over to key 2 in the same request', r.status === 200 && r.json.keySlot === 1, 'status=' + r.status + ' keySlot=' + r.json.keySlot);
+check('gemini failover trace records the failed slot-0 attempt', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.keySlot === 0 && a.error), JSON.stringify(r.json.attempts));
+fetchBehaviour = null;
+rotKv = mockKv();
+await rotKv.put('guard:count:gemini:' + today, '20');
+seenKeys.length = 0;
+r = await runSolver({ ip: rotIp, env: { GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3', MSK_GUARD_KV: rotKv }, body: { input: { question: 'Q?' } } });
+check('capped gemini key 1 is skipped (rotation starts at slot 2)', r.status === 200 && r.json.keySlot === 2 && seenKeys[0] === 'gem-key-3', 'keySlot=' + r.json.keySlot + ' keys=' + seenKeys.join(','));
+rotKv = mockKv();
+await rotKv.put('guard:count:gemini:' + today, '20');
+await rotKv.put('guard:count:gemini:key2:' + today, '20');
+await rotKv.put('guard:count:gemini:key3:' + today, '20');
+seenUrls.length = 0;
+r = await runSolver({ ip: rotIp, env: { GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3', MSK_GUARD_KV: rotKv }, body: { input: { question: 'Q?' } } });
+check('all three gemini keys capped returns 429 DAILY_CAP_REACHED without a provider call', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED' && seenUrls.every((u) => u.indexOf('generativelanguage.googleapis.com') === -1), 'status=' + r.status + ' urls=' + seenUrls.join('|'));
+
+// (j) Caller-supplied Gemini key keeps its slot: it is used first,
+//     the env slot-0 secret is skipped for that call, and a caller
+//     key equal to an env secret is not double-counted.
+rotKv = mockKv();
+seenKeys.length = 0;
+const callerSlots = [];
+for (let i = 0; i < 2; i++) {
+  r = await runSolver({ ip: rotIp, env: { GEMINI_API_KEY: 'env-key-1', GEMINI_API_KEY_2: 'env-key-2', MSK_GUARD_KV: rotKv }, body: { apiKey: 'body-key-9', input: { question: 'Q?' } } });
+  callerSlots.push(r.json && r.json.keySlot);
+}
+check('caller gemini key is used first, then the env _2 key (env slot-0 skipped)', JSON.stringify(callerSlots) === '[0,1]' && seenKeys.join(',') === 'body-key-9,env-key-2', JSON.stringify(callerSlots) + ' keys=' + seenKeys.join(','));
+check('caller key counts in the slot-0 bucket, env _2 in its own', (await rotKv.get('guard:count:gemini:' + today)) === '1' && (await rotKv.get('guard:count:gemini:key2:' + today)) === '1', 'slot0=' + await rotKv.get('guard:count:gemini:' + today) + ' key2=' + await rotKv.get('guard:count:gemini:key2:' + today));
+rotKv = mockKv();
+seenKeys.length = 0;
+for (let i = 0; i < 2; i++) {
+  r = await runSolver({ ip: rotIp, env: { GEMINI_API_KEY: 'env-key-1', GEMINI_API_KEY_2: 'env-key-2', MSK_GUARD_KV: rotKv }, body: { apiKey: 'env-key-1', input: { question: 'Q?' } } });
+}
+check('caller key equal to the env secret is not double-counted', seenKeys.join(',') === 'env-key-1,env-key-2' && (await rotKv.get('guard:count:gemini:' + today)) === '1' && (await rotKv.get('guard:count:gemini:key2:' + today)) === '1', 'keys=' + seenKeys.join(','));
+
+// (k) Cross-check: both legs carry their keySlot in the trace.
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+seenKeys.length = 0;
+r = await runSolver({ ip: rotIp, env: { GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3', GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: mockKv() }, body: { crosscheck: true, crosscheckProviders: ['gemini', 'groq'], input: { question: 'Q?' } } });
+check('crosscheck gemini leg + groq leg both carry keySlot 0', r.status === 200 && r.json.crosscheck && Array.isArray(r.json.crosscheck.runs) && r.json.crosscheck.runs.length === 2 && r.json.crosscheck.runs[0].keySlot === 0 && r.json.crosscheck.runs[1].keySlot === 0, 'status=' + r.status + ' ' + JSON.stringify(r.json.crosscheck && r.json.crosscheck.runs));
+fetchBehaviour = null;
+
+// (l) Batch tick with three Groq keys: decisions record keySlot,
+//     and the batch still finishes with its report.
+const rotBatchKv = mockKv();
+const rotBatchEnv = { MSK_GUARD_KV: rotBatchKv, GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3' };
+const rotBatchTick = () => worker.scheduled({ cron: '* * * * *' }, rotBatchEnv, {});
+fetchBehaviour = (url, init) => {
+  const body = (init && init.body) ? String(init.body) : '';
+  // The reporter runs on the batch provider (groq here), so it needs
+  // an OpenAI-shaped answer on groq URLs, not the Gemini shape the
+  // older batch stubs returned (that shape parses to '' on groq and
+  // the reporter fails 3 times — the batch still finishes, but with
+  // reportStatus 'error' and no report record).
+  if (body.indexOf('You are the Reporter') !== -1) return String(url).indexOf('api.groq.com') !== -1 ? openAiText('{"perQuestion":[],"report":"# تقرير الدفعة\\n\\nخلصت.","confidence":100}') : geminiText('{"perQuestion":[],"report":"# تقرير الدفعة\\n\\nخلصت.","confidence":100}');
+  if (String(url).indexOf('api.groq.com') !== -1) return openAiOk();
+  return geminiOk();
+};
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [
+  { qid: 'BATCH-ROT-1', question: 'BATCH-ROT-1\nWhich muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p3', curriculumVersion: '2026-12-03' }
+], selection: { rule: 'all-eligible' }, provider: 'groq' }, env: rotBatchEnv });
+check('rotation batch create with provider groq succeeds', c.status === 200 && c.json && c.json.ok === true, 'status=' + c.status + ' ' + JSON.stringify(c.json));
+let rotDone = false;
+for (let i = 0; i < 15 && !rotDone; i++) {
+  t = await rotBatchTick();
+  const st = await callWorker({ method: 'GET', path: '/batch/status', env: rotBatchEnv });
+  rotDone = !!(st.json && st.json.batch && st.json.batch.status === 'finished');
+}
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: rotBatchEnv });
+const rotQ1 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-ROT-1');
+const rotClassifier = rotQ1 && rotQ1.decisions && rotQ1.decisions.find((x) => x.agent === 'classifier');
+const rotBatchStatus = await callWorker({ method: 'GET', path: '/batch/status', env: rotBatchEnv });
+check('rotation batch finished with its report', rotDone === true, String(rotDone));
+check('rotation batch classifier decision records keySlot 0', !!rotClassifier && rotClassifier.keySlot === 0, JSON.stringify(rotClassifier));
+check('rotation batch model-calling decisions record a numeric keySlot (general-reviewer calls no model, so null)', !!rotQ1 && rotQ1.decisions.length === 5 && rotQ1.decisions.filter((d) => d.agent !== 'general-reviewer').every((d) => typeof d.keySlot === 'number' && d.keySlot >= 0 && d.keySlot <= 2) && rotQ1.decisions.find((d) => d.agent === 'general-reviewer').keySlot === null, JSON.stringify(rotQ1 && rotQ1.decisions.map((d) => [d.agent, d.keySlot])));
+check('rotation batch report record carries the reporter keySlot', !!rotBatchStatus.json && !!rotBatchStatus.json.batch && !!rotBatchStatus.json.batch.report && typeof rotBatchStatus.json.batch.report.keySlot === 'number', JSON.stringify(rotBatchStatus.json && rotBatchStatus.json.batch && rotBatchStatus.json.batch.report));
+fetchBehaviour = null;
+
+// (m) 20-slot extension: slot 19 (_20) is reachable — rotation starts
+//     there when the totals point at it — and GET / reports 4 keys
+//     when 4 are configured (the live state: _2/_3/_4 added).
+//     Fresh IP: section 21 already spent ~29 of rotIp's 30 /run
+//     calls per minute, and this scenario must not trip the limiter.
+const rotIp20 = '127.0.0.22';
+rotKv = mockKv();
+const env20 = { MSK_GUARD_KV: rotKv };
+for (let i = 1; i <= 20; i++) env20[i === 1 ? 'GROQ_API_KEY' : 'GROQ_API_KEY_' + i] = 'groq-key-' + i;
+// 19 calls already made against slot 0, so the next start is
+// 19 % 20 = 19 — the _20 key.
+await rotKv.put('guard:count:groq:qwen:' + today, '19');
+fetchBehaviour = groqOkCapture;
+seenBearer.length = 0;
+r = await runAgent('classifier', { ip: rotIp20, env: env20, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('rotation with 20 keys reaches slot 19 (_20) when totals point there', r.status === 200 && r.json.keySlot === 19 && seenBearer[0] === 'Bearer groq-key-20', 'keySlot=' + r.json.keySlot + ' bearer=' + seenBearer.join(','));
+check('slot-19 call counts in its own guard bucket', (await rotKv.get('guard:count:groq:key20:qwen:' + today)) === '1', 'key20=' + await rotKv.get('guard:count:groq:key20:qwen:' + today));
+fetchBehaviour = null;
+// GET / with 4 keys per provider reports 4 (capacity 20, count 4).
+const env4 = { MSK_GUARD_KV: mockKv(), GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', GROQ_API_KEY_4: 'groq-key-4', GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3', GEMINI_API_KEY_4: 'gem-key-4' };
+g = await callWorker({ method: 'GET', path: '/', env: env4 });
+check('GET / reports rotation key counts 4 and 4 with four keys configured', g.status === 200 && g.json.rotation && g.json.rotation.groqKeys === 4 && g.json.rotation.geminiKeys === 4, JSON.stringify(g.json.rotation));
+
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);

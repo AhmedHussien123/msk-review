@@ -70,7 +70,7 @@ check('worker handles all 7 agents', ['extractor', 'classifier', 'source-reviewe
 check('worker has no NOT_IMPLEMENTED_YET gate left', !workerSrc.includes('NOT_IMPLEMENTED_YET'));
 check('worker routes the general-reviewer brief to Muse (no model call)', workerSrc.includes('General Reviewer is Muse') && workerSrc.includes('general-reviewer'));
 check('worker enforces the confidence rule', workerSrc.includes('applyConfidenceRule') && workerSrc.includes('confidenceThreshold'));
-check('worker reads the GEMINI_API_KEY secret from env (fetch takes env)', workerSrc.includes('async fetch(request, env)') && workerSrc.includes('env.GEMINI_API_KEY'));
+check('worker reads the GEMINI_API_KEY secret from env (fetch takes env)', workerSrc.includes('async fetch(request, env)') && workerSrc.includes("GEMINI_KEY_ENVS = keyEnvNames('GEMINI_API_KEY')") && workerSrc.includes('env[names[i]]'));
 check('worker supports the x-gemini-key header', workerSrc.includes("x-gemini-key"));
 check('worker calls gemini-3.6-flash, never the retired gemini-2.0-flash', workerSrc.includes("GEMINI_MODEL = 'gemini-3.6-flash'") && !/GEMINI_(FALLBACK_)?MODEL = 'gemini-2\.0-flash'/.test(workerSrc));
 check('worker retries a 404 model with gemini-3.5-flash-lite', workerSrc.includes('gemini-3.5-flash-lite') && workerSrc.indexOf('HTTP 404') !== -1);

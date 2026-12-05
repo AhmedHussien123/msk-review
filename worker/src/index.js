@@ -20,6 +20,20 @@
  * secrets env.GROQ_API_KEY / env.OPENROUTER_API_KEY only — the site
  * never holds them, and no key is ever logged or returned.
  *
+ * Multi-key rotation (2026-12-05, extended to 20 slots 2026-12-05):
+ * Groq and Gemini each take up to 20 keys — slot 0 is the original
+ * secret, slots 1-19 are the _2 ... _20 secrets the team sent. Calls
+ * rotate across the configured
+ * keys in round-robin order (the start slot advances by one per
+ * call, derived from the guard counts — no extra KV write); a key
+ * that is rate-limited (429) or over its daily cap is skipped and
+ * the next key is tried in the same request. A slot whose secret is
+ * not configured is simply skipped, never an error. Guard caps are
+ * PER KEY (Groq 1,000/day/model/key, Gemini 20/day/key); the Groq
+ * token cap stays SHARED at 200,000/day across all keys and models
+ * (TPD per-key is unverified — never claim per-key token budgets).
+ * Traces carry only the slot number (keySlot), never a key value.
+ *
  * Cross-check: POST /run/:agent with `crosscheck: true` runs the same
  * agent on two providers (default Gemini + Groq) and returns both
  * decisions plus an explicit `agree` flag. AGREEMENT IS AGREEMENT
@@ -240,7 +254,11 @@ async function callGemini(apiKey, prompt) {
  *
  * Groq (verified 2026-12-04, console.groq.com/docs/rate-limits):
  * model openai/gpt-oss-120b, free tier 30 RPM / 1,000 RPD / 8,000 TPM /
- * 200,000 TPD, limits per organization. Key: env.GROQ_API_KEY only.
+ * 200,000 TPD, limits per organization. Keys: env.GROQ_API_KEY /
+ * GROQ_API_KEY_2 ... GROQ_API_KEY_20 (multi-key rotation, 2026-12-05 —
+ * round-robin, failover on 429/cap; caps are PER KEY per model).
+ * 200,000 TPD is the shared token cap across all keys and models
+ * (per-key TPD unverified — see the guard section).
  * Speedup S3: the model comes from the per-agent split routing
  * (GROQ_SPLIT_CHAIN — classifier and excerpt-grounded solver on
  * qwen -> 20b -> 120b, everything else on 120b), with in-Groq
@@ -259,7 +277,8 @@ async function callGemini(apiKey, prompt) {
  * from GET /api/v1/models (preferred general chat models first, else
  * the first free model), or taken from body.openrouterModel, with the
  * documented default below if the list cannot be read. Key:
- * env.OPENROUTER_API_KEY only.
+ * env.OPENROUTER_API_KEY only (single spare key — rotation does
+ * not apply to OpenRouter).
  */
 const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
 const GROQ_MODEL = 'openai/gpt-oss-120b';
@@ -694,26 +713,86 @@ const PROMPTS = {
 };
 
 /**
- * Key resolution. Gemini: request body apiKey, the x-gemini-key
- * header, then the GEMINI_API_KEY Worker secret (env). Groq and
- * OpenRouter: the Worker secrets env.GROQ_API_KEY /
- * env.OPENROUTER_API_KEY only — the site never holds these keys, so
- * there is no body/header override for them. A stored secret is only
- * reachable because fetch takes the env argument.
+ * Key resolution + multi-key rotation (2026-12-05). Each provider
+ * keeps a LIST of key slots, not one key:
+ * - Groq: env GROQ_API_KEY (slot 0) through GROQ_API_KEY_20
+ *   (slot 19) — Worker secrets only, no body/header override (the
+ *   site never holds these keys).
+ * - Gemini: the caller-supplied key first (request body apiKey, then
+ *   the x-gemini-key header), then the env secrets GEMINI_API_KEY
+ *   through GEMINI_API_KEY_20. The caller key takes slot 0
+ *   (the long-standing precedence — caller wins over the env slot-0
+ *   secret) unless it equals one of the env secrets, in which case
+ *   it keeps that secret's slot, so one physical key never gets two
+ *   guard buckets.
+ * - OpenRouter: the single env OPENROUTER_API_KEY secret (spare).
+ * A slot whose secret is not configured is simply absent from the
+ * list — a run with one key behaves exactly like before rotation
+ * existed. The same key value in two slots counts once (dedup by
+ * value), so pasting one key twice can never double its budget.
+ * A stored secret is only reachable because fetch takes the env
+ * argument. No key value is ever logged or returned — traces carry
+ * only the slot number (keySlot).
  */
-function resolveApiKey(body, request, env) {
+// Up to 20 key slots per provider (slots 0-19): the base secret plus
+// _2 ... _20. Only configured slots are used — a missing secret is
+// simply skipped, never an error.
+const MAX_KEY_SLOTS = 20;
+function keyEnvNames(base) {
+  var names = [base];
+  for (var i = 2; i <= MAX_KEY_SLOTS; i++) names.push(base + '_' + i);
+  return names;
+}
+const GROQ_KEY_ENVS = keyEnvNames('GROQ_API_KEY');
+const GEMINI_KEY_ENVS = keyEnvNames('GEMINI_API_KEY');
+
+function callerGeminiKey(body, request) {
   if (body && body.apiKey) return body.apiKey;
   var headerKey = (request && request.headers) ? request.headers.get('x-gemini-key') : '';
-  if (headerKey) return headerKey;
-  if (env && env.GEMINI_API_KEY) return env.GEMINI_API_KEY;
-  return '';
+  return headerKey || '';
+}
+
+// Env secrets as {slot, key}, slot = the env position (0..19).
+// Unconfigured slots are absent; a value pasted twice counts once.
+function envKeySlots(env, names) {
+  var slots = [];
+  for (var i = 0; i < names.length; i++) {
+    var v = (env && env[names[i]]) || '';
+    if (typeof v !== 'string' || !v) continue;
+    if (slots.some(function (e) { return e.key === v; })) continue;
+    slots.push({ slot: i, key: v });
+  }
+  return slots;
+}
+
+function groqKeyList(env) {
+  return envKeySlots(env, GROQ_KEY_ENVS);
+}
+
+function envGeminiKeyList(env) {
+  return envKeySlots(env, GEMINI_KEY_ENVS);
+}
+
+function geminiKeyList(body, request, env) {
+  var slots = envKeySlots(env, GEMINI_KEY_ENVS);
+  var caller = callerGeminiKey(body, request);
+  if (!caller) return slots;
+  for (var i = 0; i < slots.length; i++) {
+    if (slots[i].key === caller) return slots; // already has its slot
+  }
+  // A new caller key takes slot 0 and the env slot-0 secret is not
+  // used for this call (caller wins — the pre-rotation precedence).
+  slots = slots.filter(function (e) { return e.slot !== 0; });
+  slots.unshift({ slot: 0, key: caller });
+  slots.sort(function (a, b) { return a.slot - b.slot; });
+  return slots;
 }
 
 function resolveProviderKeys(body, request, env) {
   return {
-    gemini: resolveApiKey(body, request, env),
-    groq: (env && env.GROQ_API_KEY) || '',
-    openrouter: (env && env.OPENROUTER_API_KEY) || ''
+    gemini: geminiKeyList(body, request, env),
+    groq: groqKeyList(env),
+    openrouter: (env && env.OPENROUTER_API_KEY) ? [{ slot: 0, key: env.OPENROUTER_API_KEY }] : []
   };
 }
 
@@ -808,6 +887,19 @@ function checkRateLimit(request) {
  *   (conservative).
  * - Groq cap overrides are per model too:
  *   guard:cap:groq:<120b|20b|qwen>.
+ * - Multi-key rotation (2026-12-05): counts and caps are PER KEY
+ *   SLOT as well. Slot 0 keeps the legacy keys above (today's
+ *   counts carry over a deploy); slots 1-19 use
+ *   guard:count:groq:key<N>:<model>:<day> /
+ *   guard:count:<provider>:key<N>:<day> and the matching cap keys
+ *   (N = slot + 1, so key 2 is the _2 secret). Each Groq key gets
+ *   1,000 requests/day/model and each Gemini key 20/day — the caps
+ *   multiply per key because Groq's limits are per account and each
+ *   team key is a different account (RPD per-model measured
+ *   2026-12-05). The Groq token cap does NOT multiply: it stays
+ *   SHARED at 200,000/day across all keys and models (TPD per-key
+ *   is unverified — Groq answers no TPD header — so never claim
+ *   per-key token budgets or 20x questions/day as fact).
  *
  * Defaults are the free-tier daily request caps (verified 2026-12-04):
  * Gemini 20/day, Groq 1,000/day, OpenRouter 50/day. All three
@@ -843,17 +935,31 @@ function guardKv(env) {
   return (env && env[GUARD_KV_BINDING]) || null;
 }
 
-function guardCountKey(provider, day, modelKey) {
+function guardCountKey(provider, day, modelKey, slot) {
   // Groq counts are per model (Speedup S3 — RPD is per-model,
   // measured 2026-12-05). Every other provider counts per provider.
   // The legacy key guard:count:groq:<day> is no longer written.
-  if (provider === 'groq' && modelKey) return 'guard:count:groq:' + modelKey + ':' + day;
-  return 'guard:count:' + provider + ':' + day;
+  // Multi-key rotation: counts are PER KEY SLOT as well. Slot 0
+  // keeps the legacy key (today's counts carry over a deploy);
+  // slots 1-19 get their own keys. A slot is the env position of
+  // the key (0 = the original secret, 1 = _2, ..., 19 = _20).
+  slot = slot || 0;
+  if (provider === 'groq' && modelKey) {
+    if (slot === 0) return 'guard:count:groq:' + modelKey + ':' + day;
+    return 'guard:count:groq:key' + (slot + 1) + ':' + modelKey + ':' + day;
+  }
+  if (slot === 0) return 'guard:count:' + provider + ':' + day;
+  return 'guard:count:' + provider + ':key' + (slot + 1) + ':' + day;
 }
 
-function guardCapKey(provider, modelKey) {
-  if (provider === 'groq' && modelKey) return 'guard:cap:groq:' + modelKey;
-  return 'guard:cap:' + provider;
+function guardCapKey(provider, modelKey, slot) {
+  slot = slot || 0;
+  if (provider === 'groq' && modelKey) {
+    if (slot === 0) return 'guard:cap:groq:' + modelKey;
+    return 'guard:cap:groq:key' + (slot + 1) + ':' + modelKey;
+  }
+  if (slot === 0) return 'guard:cap:' + provider;
+  return 'guard:cap:' + provider + ':key' + (slot + 1);
 }
 
 function guardTokensKey(modelKey, day) {
@@ -866,9 +972,9 @@ async function guardReadCount(kv, key) {
   return (isNaN(n) || n < 0) ? 0 : n;
 }
 
-async function guardCapFor(provider, modelKey, kv) {
+async function guardCapFor(provider, modelKey, kv, slot) {
   var cap = DAILY_CAPS[provider];
-  var raw = await kv.get(guardCapKey(provider, modelKey));
+  var raw = await kv.get(guardCapKey(provider, modelKey, slot));
   if (raw !== null && raw !== undefined && raw !== '') {
     var parsed = parseInt(raw, 10);
     if (!isNaN(parsed) && parsed >= 0) cap = parsed;
@@ -877,13 +983,18 @@ async function guardCapFor(provider, modelKey, kv) {
 }
 
 // Check one provider before calling it. Returns {ok:true, count, cap,
-// countKey} when the call may proceed, else {ok:false, status, error,
-// detail}. Never throws on a missing store — it reports it.
+// countKey, slot} when the call may proceed, else {ok:false, status,
+// error, detail}. Never throws on a missing store — it reports it.
 // For Groq, modelKey is the model bucket ('120b' | '20b' | 'qwen' |
 // 'other') and the request cap is per model; ctx (optional, one per
 // Groq chain) memoizes the shared token total so a 3-model chain
 // reads it once instead of once per model attempt.
-async function guardCheck(provider, env, modelKey, ctx) {
+// Multi-key rotation: slot is the key slot (0 = first configured
+// key); the request cap is per slot, so each key gets its own
+// budget. knownCount (optional, from rotationOrder) skips re-reading
+// a count that was just read.
+async function guardCheck(provider, env, modelKey, ctx, slot, knownCount) {
+  slot = slot || 0;
   var kv = guardKv(env);
   if (!kv) {
     return { ok: false, status: 503, error: 'GUARD_STORE_UNAVAILABLE', detail: 'The cost guard has no store: the KV binding ' + GUARD_KV_BINDING + ' is not attached to this Worker. Attach the "msk-review-guard" namespace in Cloudflare (Workers > msk-review-agents > Settings > Bindings) and redeploy. Provider calls stay blocked until then.' };
@@ -893,11 +1004,11 @@ async function guardCheck(provider, env, modelKey, ctx) {
     return { ok: false, status: 423, error: 'PROVIDER_STOPPED', detail: 'Provider ' + provider + ' is stopped by the admin (cost guard). It is never called until an admin starts it again with POST /guard/start.' };
   }
   var day = utcDay();
-  var countKey = guardCountKey(provider, day, modelKey);
-  var count = await guardReadCount(kv, countKey);
-  var cap = await guardCapFor(provider, modelKey, kv);
+  var countKey = guardCountKey(provider, day, modelKey, slot);
+  var count = (typeof knownCount === 'number') ? knownCount : await guardReadCount(kv, countKey);
+  var cap = await guardCapFor(provider, modelKey, kv, slot);
   if (count >= cap) {
-    return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Provider ' + provider + (provider === 'groq' && modelKey ? ' model ' + modelKey : '') + ' reached its daily cap of ' + cap + ' requests (' + count + ' used today, UTC day ' + day + '). It is not called again until tomorrow, or until an admin raises the cap with POST /guard/cap.' };
+    return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Provider ' + provider + (provider === 'groq' && modelKey ? ' model ' + modelKey : '') + (slot > 0 ? ' key ' + (slot + 1) : '') + ' reached its daily cap of ' + cap + ' requests (' + count + ' used today, UTC day ' + day + '). It is not called again until tomorrow, or until an admin raises the cap with POST /guard/cap.' };
   }
   // Groq token cap (Speedup S3): the official TPD is 200,000/day
   // and Groq answers no TPD header, so per-model TPD is unverified
@@ -921,7 +1032,36 @@ async function guardCheck(provider, env, modelKey, ctx) {
       return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Groq reached its shared daily token cap of ' + GROQ_SHARED_TOKEN_CAP + ' tokens (' + tokenTotal + ' used today, UTC day ' + day + '). TPD per-model is unverified, so the token cap is shared across Groq models. No Groq model is called again until tomorrow.' };
     }
   }
-  return { ok: true, count: count, cap: cap, countKey: countKey, modelKey: modelKey || null, tokenTotal: tokenTotal, tokenCap: provider === 'groq' ? GROQ_SHARED_TOKEN_CAP : null };
+  return { ok: true, count: count, cap: cap, countKey: countKey, modelKey: modelKey || null, slot: slot, tokenTotal: tokenTotal, tokenCap: provider === 'groq' ? GROQ_SHARED_TOKEN_CAP : null };
+}
+
+// Round-robin start for one provider call. Reads the guard counts
+// of every configured key slot for this provider (+model) and starts
+// on the slot the totals point at: start = totalCalls % slots.
+// Every call increments exactly one slot's count, so the total
+// advances by one per call and the start slot advances with it —
+// true round-robin with zero extra KV writes (the counts are
+// already read by the guard; guardCheck reuses them through
+// knownCount). With one key configured there is nothing to rotate:
+// no extra reads at all, and the call behaves exactly like before
+// rotation. A capped slot is never a start — its count sits at its
+// cap — and the attempt loop skips guard-blocked slots anyway.
+async function rotationOrder(provider, modelKey, env, keyList) {
+  var slots = keyList.map(function (k) { return k.slot; });
+  if (slots.length <= 1) return { order: slots.slice(), countsBySlot: {} };
+  var kv = guardKv(env);
+  var day = utcDay();
+  var countsBySlot = {};
+  var total = 0;
+  for (var i = 0; i < slots.length; i++) {
+    var c = kv ? await guardReadCount(kv, guardCountKey(provider, day, modelKey, slots[i])) : 0;
+    countsBySlot[slots[i]] = c;
+    total += c;
+  }
+  var start = total % slots.length;
+  var order = [];
+  for (var j = 0; j < slots.length; j++) order.push(slots[(start + j) % slots.length]);
+  return { order: order, countsBySlot: countsBySlot };
 }
 
 // Record one attempted call against the daily cap. Called after a
@@ -962,14 +1102,29 @@ async function guardStatus(env) {
       // stay the TOTALS across models, so older callers (the site's
       // guard panel) keep showing a truthful total; the per-model
       // breakdown rides in `models`.
+      // Multi-key rotation: each model also reports its keys
+      // (todayCount/cap per key slot); the model totals stay the
+      // SUMS across keys. With no key configured the list falls
+      // back to slot 0, so the status still shows the default
+      // budget a first key would get.
+      var groqKeys = groqKeyList(env);
+      if (!groqKeys.length) groqKeys = [{ slot: 0, key: '' }];
       var models = {};
       var totalCount = 0, totalCap = 0, totalTokens = 0;
       for (var m = 0; m < GROQ_MODEL_KEYS.length; m++) {
         var mk = GROQ_MODEL_KEYS[m];
-        var mCount = await guardReadCount(kv, guardCountKey('groq', day, mk));
-        var mCap = await guardCapFor('groq', mk, kv);
+        var mKeys = [];
+        var mCount = 0, mCap = 0;
+        for (var ki = 0; ki < groqKeys.length; ki++) {
+          var mSlot = groqKeys[ki].slot;
+          var kCount = await guardReadCount(kv, guardCountKey('groq', day, mk, mSlot));
+          var kCap = await guardCapFor('groq', mk, kv, mSlot);
+          mKeys.push({ slot: mSlot, todayCount: kCount, cap: kCap });
+          mCount += kCount;
+          mCap += kCap;
+        }
         var mTokens = await guardReadCount(kv, guardTokensKey(mk, day));
-        models[mk] = { todayCount: mCount, cap: mCap, todayTokens: mTokens };
+        models[mk] = { todayCount: mCount, cap: mCap, todayTokens: mTokens, keys: mKeys };
         totalCount += mCount;
         totalCap += mCap;
         totalTokens += mTokens;
@@ -986,6 +1141,22 @@ async function guardStatus(env) {
         totalTokens += oTokens;
       }
       providers[p] = { stopped: stopped === '1', todayCount: totalCount, cap: totalCap, todayTokens: totalTokens, tokenCap: GROQ_SHARED_TOKEN_CAP, models: models };
+    } else if (p === 'gemini') {
+      // Multi-key rotation: per-key counts/caps; the totals stay
+      // the SUMS across keys (same slot-0 fallback as Groq above).
+      var gemKeys = envGeminiKeyList(env);
+      if (!gemKeys.length) gemKeys = [{ slot: 0, key: '' }];
+      var gKeys = [];
+      var gCount = 0, gCap = 0;
+      for (var gi = 0; gi < gemKeys.length; gi++) {
+        var gSlot = gemKeys[gi].slot;
+        var gkCount = await guardReadCount(kv, guardCountKey('gemini', day, null, gSlot));
+        var gkCap = await guardCapFor('gemini', null, kv, gSlot);
+        gKeys.push({ slot: gSlot, todayCount: gkCount, cap: gkCap });
+        gCount += gkCount;
+        gCap += gkCap;
+      }
+      providers[p] = { stopped: stopped === '1', todayCount: gCount, cap: gCap, keys: gKeys };
     } else {
       var count = await guardReadCount(kv, guardCountKey(p, day));
       var cap = await guardCapFor(p, null, kv);
@@ -1012,7 +1183,14 @@ async function guardStatus(env) {
  * - ONE agent step per tick fits: ~10 subrequests (guard gets +
  *   count put + token put + 2 batch puts + 1 model fetch), ~2-4 ms
  *   CPU — a full 3-model Groq failover chain is ~30 subrequests,
- *   still under the 50 cap. At the 1-minute
+ *   still under the 50 cap; with multi-key rotation (up to 20 keys)
+ *   the worst case is 3 models x 20 keys x ~5 subrequests ≈ 300 —
+ *   far OVER the cap, so a tick where every model fails on every key
+ *   dies on the subrequest limit instead of pausing cleanly. That
+ *   needs every key to fail at once; the common path (the first key
+ *   answers) is unchanged at ~10 subrequests, and guard-blocked
+ *   attempts are cheap (no model fetch). If the team ever configures
+ *   many keys, bound the failover attempts per request. At the 1-minute
  *   cron cadence that is 60 steps/hour — far more than the Groq token
  *   budget allows anyway (25-40 questions/day = 150-280 steps/day),
  *   so the cron pace is never the bottleneck; the budget is.
@@ -1098,9 +1276,12 @@ async function guardStatus(env) {
  * puts/day against the 1,000/day KV free cap. Under, but not by much:
  * the token budget bounds the calls, and a put failure pauses the
  * batch with a clear error instead of losing decisions (the
- * idempotency check in step 2 is what makes that safe). If the team
- * later outgrows KV, the store to change is this module only — the
- * tick and the endpoints do not know Firebase exists.
+ * idempotency check in step 2 is what makes that safe). Multi-key
+ * rotation adds no KV writes — the round-robin start is derived
+ * from the guard counts (reads), and each attempt still costs one
+ * count put. If the team later outgrows KV, the store to change is
+ * this module only — the tick and the endpoints do not know Firebase
+ * exists.
  */
 const BATCH_ACTIVE_KEY = 'batch:active';
 const BATCH_MAX_QUESTIONS = 500;
@@ -1525,6 +1706,7 @@ async function batchTick(env) {
     result: (out.result && typeof out.result === 'object') ? out.result : null,
     provider: out.provider || null,
     model: out.model || null,
+    keySlot: (typeof out.keySlot === 'number' ? out.keySlot : null),
     serverMs: typeof out.serverMs === 'number' ? out.serverMs : null,
     usage: (out.usage && typeof out.usage === 'object') ? out.usage : null,
     rateLimit: (out.rateLimit && typeof out.rateLimit === 'object') ? out.rateLimit : null,
@@ -1603,6 +1785,7 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
     result: null,
     provider: null,
     model: null,
+    keySlot: null,
     serverMs: null,
     usage: null,
     rateLimit: null,
@@ -1749,6 +1932,7 @@ async function batchTickReportAttempt(env, rec, detail) {
     perQuestion: Array.isArray(out.result.perQuestion) ? out.result.perQuestion : [],
     provider: out.provider || null,
     model: out.model || null,
+    keySlot: (typeof out.keySlot === 'number' ? out.keySlot : null),
     serverMs: typeof out.serverMs === 'number' ? out.serverMs : null,
     usage: out.usage || null,
     ts: Date.now()
@@ -1806,33 +1990,49 @@ function isValidProvider(p) {
  * model attempt gets its own per-model guard check + count (each
  * attempt is a real Groq request against that model's 1,000/day
  * budget) and records its tokens after success; a failed model falls
- * through to the next one in the chain. Returns {ok:true, call,
- * failedAttempts} on success, or {ok:false, error, detail,
- * failedAttempts} when every model failed. The failure aggregate is
- * the first GUARD error in the chain when any model was guard-blocked
- * (the batch pauses on it and resumes tomorrow — the caps are the
+ * through to the next one in the chain. Multi-key rotation: inside
+ * each model, the keys are tried in round-robin order (rotationOrder)
+ * — a key that is rate-limited (429) or over its per-key cap is
+ * skipped and the next key is tried in the same request, so one
+ * exhausted key never blocks the step while another key still has
+ * budget. Returns {ok:true, call, keySlot, failedAttempts} on
+ * success, or {ok:false, error, detail, failedAttempts} when every
+ * model failed on every key. The failure aggregate is the first
+ * GUARD error in the chain when any model was guard-blocked (the
+ * batch pauses on it and resumes tomorrow — the caps are the
  * binding failure), otherwise a MODEL_ERROR listing every model's
  * failure (transient — the batch retries, then routes to a human).
+ * Failed attempts carry keySlot so the trace shows which key was
+ * tried; the token cap stays shared across keys and models.
  */
 async function callGroqChain(prompt, keys, env, agentId, input) {
   var chain = groqModelChain(agentId, input);
   var failed = [];
   var ctx = {}; // memoizes the shared token total across the chain
+  var keyList = Array.isArray(keys.groq) ? keys.groq : (keys.groq ? [{ slot: 0, key: keys.groq }] : []);
   for (var i = 0; i < chain.length; i++) {
     var model = chain[i];
     var key = groqModelKey(model);
-    var g = await guardCheck('groq', env, key, ctx);
-    if (!g.ok) {
-      failed.push({ provider: 'groq', model: model, ok: false, error: g.error, detail: g.detail });
-      continue;
-    }
-    await guardCount('groq', env, g);
-    try {
-      var call = await callProvider('groq', prompt, keys, { groqModel: model });
-      await guardRecordTokens(key, env, call.usage);
-      return { ok: true, call: call, failedAttempts: failed };
-    } catch (err) {
-      failed.push({ provider: 'groq', model: model, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+    var rot = await rotationOrder('groq', key, env, keyList);
+    for (var s = 0; s < rot.order.length; s++) {
+      var slot = rot.order[s];
+      var entry = null;
+      for (var e = 0; e < keyList.length; e++) { if (keyList[e].slot === slot) { entry = keyList[e]; break; } }
+      if (!entry) continue;
+      var known = (rot.countsBySlot && typeof rot.countsBySlot[slot] === 'number') ? rot.countsBySlot[slot] : null;
+      var g = await guardCheck('groq', env, key, ctx, slot, known);
+      if (!g.ok) {
+        failed.push({ provider: 'groq', model: model, keySlot: slot, ok: false, error: g.error, detail: g.detail });
+        continue;
+      }
+      await guardCount('groq', env, g);
+      try {
+        var call = await callProvider('groq', prompt, entry.key, { groqModel: model });
+        await guardRecordTokens(key, env, call.usage);
+        return { ok: true, call: call, keySlot: slot, failedAttempts: failed };
+      } catch (err) {
+        failed.push({ provider: 'groq', model: model, keySlot: slot, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+      }
     }
   }
   var guardFail = null;
@@ -1840,25 +2040,67 @@ async function callGroqChain(prompt, keys, env, agentId, input) {
     if (failed[j].error === 'PROVIDER_STOPPED' || failed[j].error === 'DAILY_CAP_REACHED' || failed[j].error === 'GUARD_STORE_UNAVAILABLE') { guardFail = failed[j]; break; }
   }
   if (guardFail) return { ok: false, error: guardFail.error, detail: guardFail.detail, failedAttempts: failed };
-  return { ok: false, error: 'MODEL_ERROR', detail: failed.map(function (f) { return f.model + ': ' + (f.detail || f.error); }).join(' | '), failedAttempts: failed };
+  return { ok: false, error: 'MODEL_ERROR', detail: failed.map(function (f) { return f.model + ' key ' + (f.keySlot + 1) + ': ' + (f.detail || f.error); }).join(' | '), failedAttempts: failed };
 }
 
-async function callProvider(provider, prompt, keys, opts) {
+/**
+ * Gemini call with multi-key rotation (no model chain — Gemini has
+ * one model + a lite fallback inside callGemini). The keys are tried
+ * in round-robin order (rotationOrder); a key that answers 429
+ * (quota) or is over its per-key daily cap (20/day) is skipped and
+ * the next key is tried in the same request. Returns {ok:true, call,
+ * keySlot, failedAttempts} or {ok:false, error, detail,
+ * failedAttempts} — same aggregate rule as the Groq chain (a guard
+ * error wins over a model error, so the batch pauses on caps
+ * instead of retrying a dead key).
+ */
+async function callGeminiChain(prompt, keyList, env) {
+  var failed = [];
+  var list = Array.isArray(keyList) ? keyList : (keyList ? [{ slot: 0, key: keyList }] : []);
+  var rot = await rotationOrder('gemini', null, env, list);
+  for (var s = 0; s < rot.order.length; s++) {
+    var slot = rot.order[s];
+    var entry = null;
+    for (var e = 0; e < list.length; e++) { if (list[e].slot === slot) { entry = list[e]; break; } }
+    if (!entry) continue;
+    var known = (rot.countsBySlot && typeof rot.countsBySlot[slot] === 'number') ? rot.countsBySlot[slot] : null;
+    var g = await guardCheck('gemini', env, null, null, slot, known);
+    if (!g.ok) {
+      failed.push({ provider: 'gemini', keySlot: slot, ok: false, error: g.error, detail: g.detail });
+      continue;
+    }
+    await guardCount('gemini', env, g);
+    try {
+      var call = await callProvider('gemini', prompt, entry.key);
+      return { ok: true, call: call, keySlot: slot, failedAttempts: failed };
+    } catch (err) {
+      failed.push({ provider: 'gemini', keySlot: slot, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+    }
+  }
+  var guardFail = null;
+  for (var j = 0; j < failed.length; j++) {
+    if (failed[j].error === 'PROVIDER_STOPPED' || failed[j].error === 'DAILY_CAP_REACHED' || failed[j].error === 'GUARD_STORE_UNAVAILABLE') { guardFail = failed[j]; break; }
+  }
+  if (guardFail) return { ok: false, error: guardFail.error, detail: guardFail.detail, failedAttempts: failed };
+  return { ok: false, error: 'MODEL_ERROR', detail: failed.map(function (f) { return 'key ' + (f.keySlot + 1) + ': ' + (f.detail || f.error); }).join(' | '), failedAttempts: failed };
+}
+
+async function callProvider(provider, prompt, apiKey, opts) {
   if (provider === 'gemini') {
-    if (!keys.gemini) throw new Error('NO_GEMINI_KEY: no Gemini API key was supplied (body apiKey, x-gemini-key header, or GEMINI_API_KEY secret).');
-    var g = await callGemini(keys.gemini, prompt);
+    if (!apiKey) throw new Error('NO_GEMINI_KEY: no Gemini API key was supplied (body apiKey, x-gemini-key header, or GEMINI_API_KEY secret).');
+    var g = await callGemini(apiKey, prompt);
     return { text: g.text, provider: 'gemini', model: g.model, usage: g.usage, rateLimit: null };
   }
   if (provider === 'groq') {
-    if (!keys.groq) throw new Error('NO_GROQ_KEY: the GROQ_API_KEY Worker secret is not set.');
+    if (!apiKey) throw new Error('NO_GROQ_KEY: the GROQ_API_KEY Worker secret is not set.');
     var groqModel = (opts && opts.groqModel) || GROQ_MODEL;
-    var gr = await callOpenAICompatible(GROQ_API_BASE, keys.groq, groqModel, prompt, 'Groq');
+    var gr = await callOpenAICompatible(GROQ_API_BASE, apiKey, groqModel, prompt, 'Groq');
     return { text: gr.text, provider: 'groq', model: gr.model, usage: gr.usage, rateLimit: gr.rateLimit };
   }
   if (provider === 'openrouter') {
-    if (!keys.openrouter) throw new Error('NO_OPENROUTER_KEY: the OPENROUTER_API_KEY Worker secret is not set.');
+    if (!apiKey) throw new Error('NO_OPENROUTER_KEY: the OPENROUTER_API_KEY Worker secret is not set.');
     var model = (opts && opts.openrouterModel) || await fetchOpenRouterFreeModel();
-    var or = await callOpenAICompatible(OPENROUTER_API_BASE, keys.openrouter, model, prompt, 'OpenRouter');
+    var or = await callOpenAICompatible(OPENROUTER_API_BASE, apiKey, model, prompt, 'OpenRouter');
     return { text: or.text, provider: 'openrouter', model: or.model, usage: or.usage, rateLimit: or.rateLimit };
   }
   throw new Error('Unknown provider: ' + provider);
@@ -1922,11 +2164,12 @@ async function runCrosscheck(agent, body, env, request, started) {
   for (var i = 0; i < providers.length; i++) {
     var provider = providers[i];
     var legStarted = Date.now();
-    if (!keys[provider]) {
+    if (!keys[provider] || !keys[provider].length) {
       runs.push({ provider: provider, ok: false, error: 'NO_KEY', detail: 'No API key for provider ' + provider + '.' });
       continue;
     }
     var call = null;
+    var legKeySlot = 0;
     if (provider === 'groq') {
       // Speedup S3: the Groq leg follows the same split routing +
       // in-Groq failover as a normal run (same agent, same chain).
@@ -1936,7 +2179,19 @@ async function runCrosscheck(agent, body, env, request, started) {
         continue;
       }
       call = chained.call;
+      legKeySlot = chained.keySlot;
+    } else if (provider === 'gemini') {
+      // Multi-key rotation: the Gemini leg tries the keys in
+      // round-robin order (same chain as a normal run).
+      var gchained = await callGeminiChain(promptFn(body.input || {}), keys.gemini, env);
+      if (!gchained.ok) {
+        runs.push({ provider: provider, ok: false, error: gchained.error, detail: gchained.detail });
+        continue;
+      }
+      call = gchained.call;
+      legKeySlot = gchained.keySlot;
     } else {
+      // OpenRouter: single spare key, no rotation.
       var g = await guardCheck(provider, env);
       if (!g.ok) {
         runs.push({ provider: provider, ok: false, error: g.error, detail: g.detail });
@@ -1944,7 +2199,7 @@ async function runCrosscheck(agent, body, env, request, started) {
       }
       await guardCount(provider, env, g);
       try {
-        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
+        call = await callProvider(provider, promptFn(body.input || {}), keys.openrouter[0].key, { openrouterModel: body.openrouterModel });
       } catch (err) {
         runs.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
         continue;
@@ -1958,7 +2213,7 @@ async function runCrosscheck(agent, body, env, request, started) {
       continue;
     }
     var ruled = applyConfidenceRule(agent, makeDecision(agent, parsed));
-    runs.push({ provider: provider, model: call.model, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage, rateLimit: call.rateLimit || null });
+    runs.push({ provider: provider, model: call.model, keySlot: legKeySlot, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage, rateLimit: call.rateLimit || null });
   }
   var okRuns = runs.filter(function (r) { return r.ok; });
   var agree = null;
@@ -2005,11 +2260,12 @@ async function runAgent(agent, body, env, request) {
   if (body && body.crosscheck) return runCrosscheck(agent, body, env, request, started);
   var keys = resolveProviderKeys(body, request, env);
   var order = resolveProviderOrder(body);
-  var keyed = order.filter(function (p) { return !!keys[p]; });
+  var keyed = order.filter(function (p) { return keys[p].length > 0; });
   if (!keyed.length) {
     return json({ error: 'NO_API_KEY', agent: agent.id, detail: 'No API key for any of the requested providers (' + order.join(', ') + '). Supply a Gemini key per batch as body apiKey or the x-gemini-key header, or set GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY as Worker secrets — keys are never stored in the repo.' }, 503);
   }
   var attempts = [];
+  var usedKeySlot = 0;
   for (var i = 0; i < keyed.length; i++) {
     var provider = keyed[i];
     var call = null;
@@ -2026,8 +2282,22 @@ async function runAgent(agent, body, env, request) {
         continue;
       }
       call = chained.call;
+      usedKeySlot = chained.keySlot;
       attempts = attempts.concat(chained.failedAttempts);
+    } else if (provider === 'gemini') {
+      // Multi-key rotation: the Gemini step tries the keys in
+      // round-robin order (callGeminiChain); a 429 / capped key
+      // fails over to the next key in the same request.
+      var gchained = await callGeminiChain(promptFn(body.input || {}), keys.gemini, env);
+      if (!gchained.ok) {
+        attempts.push({ provider: 'gemini', ok: false, error: gchained.error, detail: gchained.detail });
+        continue;
+      }
+      call = gchained.call;
+      usedKeySlot = gchained.keySlot;
+      attempts = attempts.concat(gchained.failedAttempts);
     } else {
+      // OpenRouter: single spare key, no rotation.
       var gc = await guardCheck(provider, env);
       if (!gc.ok) {
         attempts.push({ provider: provider, ok: false, error: gc.error, detail: gc.detail });
@@ -2035,7 +2305,7 @@ async function runAgent(agent, body, env, request) {
       }
       await guardCount(provider, env, gc);
       try {
-        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
+        call = await callProvider(provider, promptFn(body.input || {}), keys.openrouter[0].key, { openrouterModel: body.openrouterModel });
       } catch (err) {
         attempts.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
         continue;
@@ -2050,20 +2320,22 @@ async function runAgent(agent, body, env, request) {
     }
     // Run trace (Phase 1 observability): the response carries the
     // provider, the model actually used (primary or fallback), the
-    // server-side time and the token counts, so the site can log the
-    // full trace without a second call. Additive only — older callers
-    // read the same decision fields as before. `attempts` lists every
-    // provider tried before the one that answered — and, for Groq,
-    // every model in the chain that failed before the one that
-    // answered.
+    // key slot actually used (keySlot, 0 = first key — never a key
+    // value), the server-side time and the token counts, so the site
+    // can log the full trace without a second call. Additive only —
+    // older callers read the same decision fields as before.
+    // `attempts` lists every provider tried before the one that
+    // answered — and, for Groq, every model in the chain that failed
+    // before the one that answered.
     var out = applyConfidenceRule(agent, makeDecision(agent, parsed));
     out.provider = call.provider;
     out.model = call.model;
+    out.keySlot = usedKeySlot;
     out.serverMs = serverMs();
     out.usage = call.usage;
     out.rateLimit = call.rateLimit || null;
     out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION;
-    out.attempts = attempts.concat([{ provider: call.provider, ok: true, model: call.model }]);
+    out.attempts = attempts.concat([{ provider: call.provider, ok: true, model: call.model, keySlot: usedKeySlot }]);
     return json(out);
   }
   // Every provider failed. If the guard blocked all of them, report
@@ -2102,9 +2374,9 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, sharedTokenCap: GROQ_SHARED_TOKEN_CAP, tokenCapNote: 'TPD per-model is unverified (no TPD header) — the token cap is shared across Groq models (conservative). Only the 3x request budget (RPD per-model, measured 2026-12-05) is verified.' } });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, sharedTokenCap: GROQ_SHARED_TOKEN_CAP, tokenCapNote: 'TPD per-model is unverified (no TPD header) — the token cap is shared across Groq models and keys (conservative). Only the per-key request budget (RPD per-model, measured 2026-12-05) is verified — the total scales with the number of configured keys.' }, rotation: { groqKeys: groqKeyList(env).length, geminiKeys: envGeminiKeyList(env).length, perKeyRequestCap: { groqPerModel: GROQ_REQUEST_CAP_PER_MODEL, gemini: DAILY_CAPS.gemini }, tokenCapNote: 'Groq token cap stays SHARED 200,000/day across all keys and models (TPD per-key unverified) — the request caps multiply per key, the token cap does not.' } });
     } else if (request.method === 'GET' && path === '/agents') {
-      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq, dailyCapPerModel: true, models: GROQ_MODEL_KEYS.map(function (k) { return { key: k, model: GROQ_MODELS[k], dailyCap: GROQ_REQUEST_CAP_PER_MODEL }; }), sharedTokenCap: GROQ_SHARED_TOKEN_CAP }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
+      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini, keys: envGeminiKeyList(env).length, perKeyDailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq, dailyCapPerModel: true, keys: groqKeyList(env).length, perKeyDailyCap: GROQ_REQUEST_CAP_PER_MODEL, models: GROQ_MODEL_KEYS.map(function (k) { return { key: k, model: GROQ_MODELS[k], dailyCap: GROQ_REQUEST_CAP_PER_MODEL }; }), sharedTokenCap: GROQ_SHARED_TOKEN_CAP }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
       var agentId = decodeURIComponent(path.slice('/run/'.length));
       var agent = findAgent(agentId);
@@ -2156,32 +2428,38 @@ export default {
         res = json({ ok: true, provider: gbody.provider, stopped: false });
       } else if (gbody.provider === 'groq' && gbody.model !== undefined && gbody.model !== null && GROQ_MODEL_KEYS.indexOf(gbody.model) === -1) {
         res = json({ error: 'INVALID_MODEL', detail: 'model must be one of: ' + GROQ_MODEL_KEYS.join(', ') }, 400);
+      } else if (gbody.key !== undefined && gbody.key !== null && (typeof gbody.key !== 'number' || Math.floor(gbody.key) !== gbody.key || gbody.key < 1 || gbody.key > MAX_KEY_SLOTS || (gbody.provider === 'openrouter' && gbody.key !== 1))) {
+        res = json({ error: 'INVALID_KEY', detail: 'key must be 1..' + MAX_KEY_SLOTS + ' (1 = the original secret, 2 = _2, ' + MAX_KEY_SLOTS + ' = _' + MAX_KEY_SLOTS + '); openrouter has one key, so key must be 1.' }, 400);
       } else {
-        // /guard/cap: body {provider, cap, model?} — cap is an integer
-        // >= 0 (0 blocks the provider entirely); cap null clears the
-        // override back to the default. For Groq the cap is PER MODEL
-        // (Speedup S3 — RPD is per-model, measured 2026-12-05):
-        // without `model` it sets all three models' caps; with
-        // `model` ('120b' | '20b' | 'qwen') it sets one model's cap.
+        // /guard/cap: body {provider, cap, model?, key?} — cap is an
+        // integer >= 0 (0 blocks the provider entirely); cap null
+        // clears the override back to the default. For Groq the cap
+        // is PER MODEL (Speedup S3 — RPD is per-model, measured
+        // 2026-12-05): without `model` it sets all three models'
+        // caps; with `model` ('120b' | '20b' | 'qwen') it sets one
+        // model's cap. Multi-key rotation: `key` (1..20) scopes
+        // the override to one key slot (1 = the original secret);
+        // without `key` it sets slot 0, exactly as before rotation.
+        var capSlot = (typeof gbody.key === 'number') ? gbody.key - 1 : 0;
         if (gbody.cap === null || gbody.cap === undefined) {
           if (gbody.provider === 'groq') {
             var clearKeys = gbody.model ? [gbody.model] : GROQ_MODEL_KEYS;
-            for (var ci = 0; ci < clearKeys.length; ci++) await guardKv(env).delete(guardCapKey('groq', clearKeys[ci]));
-            res = json({ ok: true, provider: 'groq', cap: DAILY_CAPS.groq, perModel: true, override: false });
+            for (var ci = 0; ci < clearKeys.length; ci++) await guardKv(env).delete(guardCapKey('groq', clearKeys[ci], capSlot));
+            res = json({ ok: true, provider: 'groq', cap: DAILY_CAPS.groq, perModel: true, override: false, key: capSlot + 1, perKey: true });
           } else {
-            await guardKv(env).delete('guard:cap:' + gbody.provider);
-            res = json({ ok: true, provider: gbody.provider, cap: DAILY_CAPS[gbody.provider], override: false });
+            await guardKv(env).delete(guardCapKey(gbody.provider, null, capSlot));
+            res = json({ ok: true, provider: gbody.provider, cap: DAILY_CAPS[gbody.provider], override: false, key: capSlot + 1, perKey: true });
           }
         } else if (typeof gbody.cap !== 'number' || Math.floor(gbody.cap) !== gbody.cap || gbody.cap < 0) {
           res = json({ error: 'INVALID_CAP', detail: 'cap must be an integer >= 0, or null to clear the override.' }, 400);
         } else {
           if (gbody.provider === 'groq') {
             var setKeys = gbody.model ? [gbody.model] : GROQ_MODEL_KEYS;
-            for (var si = 0; si < setKeys.length; si++) await guardKv(env).put(guardCapKey('groq', setKeys[si]), String(gbody.cap));
-            res = json({ ok: true, provider: 'groq', cap: gbody.cap, perModel: true, override: true });
+            for (var si = 0; si < setKeys.length; si++) await guardKv(env).put(guardCapKey('groq', setKeys[si], capSlot), String(gbody.cap));
+            res = json({ ok: true, provider: 'groq', cap: gbody.cap, perModel: true, override: true, key: capSlot + 1, perKey: true });
           } else {
-            await guardKv(env).put('guard:cap:' + gbody.provider, String(gbody.cap));
-            res = json({ ok: true, provider: gbody.provider, cap: gbody.cap, override: true });
+            await guardKv(env).put(guardCapKey(gbody.provider, null, capSlot), String(gbody.cap));
+            res = json({ ok: true, provider: gbody.provider, cap: gbody.cap, override: true, key: capSlot + 1, perKey: true });
           }
         }
       }
