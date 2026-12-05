@@ -254,6 +254,20 @@ anyway (the per-question summaries are already stored); a disabled
 reporter gives `reportStatus: 'skipped'`. The site shows the report
 on the Agents page; it is not applied to the bank.
 
+**Follow-up fixes (2026-12-05):** each question's per-question
+summary is staged into the report fields as the question finishes,
+so the report phase does not re-read all questions at the end (a
+500-question batch would otherwise cost ~50 ticks of reads); the
+report phase only reads gaps (batches finished before this change).
+The 60-minute report timeout resets when the batch is paused or
+resumed, so a batch paused by the cost guard and resumed the next
+day does not end with `reportStatus: 'error'`. Agent reasons are
+capped at 40 words in code (the S4 prompt cap alone did not
+enforce it). `solutionConfirmed` is true only when the solver's
+answer is verified AND the skeptic actually checked it (decision
+`ok`) and did not break it — a missing, errored, or `human`
+skeptic never confirms a solution.
+
 **Endpoints** (all require the `x-worker-token` header):
 `POST /batch/create` `{questions: [{qid, question, text,
 originalFile, sourceType, curriculumExcerpt?, curriculumCitation?,
@@ -261,8 +275,10 @@ curriculumVersion?}], selection: {rule, sourceFile?}, provider?,
 disabledAgents?, createdBy?}` (max 500 questions, qids unique);
 `POST /batch/pause`, `/batch/resume`, `/batch/stop` (operate on the
 active batch); `GET /batch/status` (record + per-question
-summaries); `GET /batch/sync` (record + full per-question states
-for applying). `GET /` reports the batch tick (`one agent step per
+summaries) and `GET /batch/sync` (record + full per-question
+states for applying) page with `?offset=&limit=` (default 40,
+max 40) and return `total` + `hasMore` — the site loops until it
+has them all. `GET /` reports the batch tick (`one agent step per
 cron tick`).
 
 **Post-merge step — the Cron Trigger:** the schedule lives in
