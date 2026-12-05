@@ -17,3 +17,14 @@ compatibility_date = "2026-12-04"
 [[kv_namespaces]]
 binding = "MSK_GUARD_KV"
 id = "63af6cf441ce46358751629fc255e840"
+
+# Batch runner (Phase 3): one cron trigger, every minute, advancing the
+# batch one agent step per tick. The trigger list is part of the Worker
+# configuration — and, like the KV binding, an API script upload
+# REPLACES it with what the upload declares, so after every API deploy
+# the trigger must be re-applied (dashboard: Worker > Settings >
+# Triggers > Add Cron Trigger, or PUT /accounts/{id}/workers/scripts/
+# msk-review-agents/schedules). Until the trigger is set, the batch
+# endpoints work but no tick runs — the batch simply waits.
+[triggers]
+crons = ["* * * * *"]

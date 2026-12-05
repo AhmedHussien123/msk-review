@@ -135,7 +135,7 @@ async function callWorker({ method = 'GET', path = '/', origin = '', body = null
   const headers = { ...(origin ? { origin } : {}) };
   if (body !== null) headers['content-type'] = 'application/json';
   const fullEnv = { ...(noKv ? {} : { MSK_GUARD_KV: mockKv() }), ...(env || {}) };
-  if ((method === 'POST' && path.indexOf('/run/') === 0) || path.indexOf('/guard/') === 0) {
+  if ((method === 'POST' && path.indexOf('/run/') === 0) || path.indexOf('/guard/') === 0 || path.indexOf('/batch/') === 0) {
     if (!noToken) headers['x-worker-token'] = 'test-worker-token';
     fullEnv.WORKER_TOKEN = 'test-worker-token';
   }
@@ -526,6 +526,151 @@ r = await runAgent('solver', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key
 var plainPrompt = seenBodies.join('\n');
 check('solver prompt without any excerpt field has no reference block (back-compat)', plainPrompt.indexOf('Curriculum reference') === -1, '');
 fetchBehaviour = null;
+
+// 13. Batch runner: one agent step per cron tick, server-side.
+//     The Worker runs the pipeline over many questions from KV state;
+//     the site only creates, monitors and applies. No real model calls
+//     leave the process: fetch is stubbed (geminiOk / geminiText).
+const batchKv = mockKv();
+const batchEnv = { MSK_GUARD_KV: batchKv, GEMINI_API_KEY: 'env-key-123' };
+const batchToday = new Date().toISOString().slice(0, 10);
+const tickBatch = () => worker.scheduled({ cron: '* * * * *' }, batchEnv, {});
+const batchQs = [
+  { qid: 'BATCH-001', question: 'BATCH-001\nWhich muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', text: 'Which muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p3', curriculumVersion: '2026-12-03' },
+  { qid: 'BATCH-002', question: 'BATCH-002\nWhich nerve supplies the deltoid?\nA) Axillary\nB) Radial', text: 'Which nerve supplies the deltoid?\nA) Axillary\nB) Radial', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03' },
+];
+async function batchStatus() {
+  const r = await callWorker({ method: 'GET', path: '/batch/status', env: batchEnv });
+  return r;
+}
+async function batchRecord() {
+  const raw = await batchKv.get('batch:active');
+  if (!raw) return null;
+  return JSON.parse(await batchKv.get('batch:' + raw));
+}
+
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [], selection: { rule: 'all-eligible' } }, env: batchEnv });
+check('batch create with no questions returns 400 INVALID_BATCH', c.status === 400 && c.json && c.json.error === 'INVALID_BATCH', 'status=' + c.status);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0], batchQs[0]], selection: { rule: 'all-eligible' } }, env: batchEnv });
+check('batch create with duplicate qids returns 400 INVALID_BATCH', c.status === 400 && c.json && c.json.error === 'INVALID_BATCH', 'status=' + c.status);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: batchQs, selection: { rule: 'all-eligible' } }, env: batchEnv, noToken: true });
+check('batch create without the worker token returns 401', c.status === 401, 'status=' + c.status);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: batchQs, selection: { rule: 'all-eligible' } }, env: batchEnv });
+check('batch create succeeds: 2 questions, status active', c.status === 200 && c.json && c.json.ok === true && c.json.questions === 2 && c.json.status === 'active', 'status=' + c.status + ' ' + JSON.stringify(c.json));
+const batchId = c.json && c.json.batchId;
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: batchQs, selection: { rule: 'all-eligible' } }, env: batchEnv });
+check('second create while a batch is active returns 409 BATCH_ACTIVE', c.status === 409 && c.json && c.json.error === 'BATCH_ACTIVE', 'status=' + c.status);
+c = await batchStatus();
+check('batch status shows the active batch with 2 question summaries', c.status === 200 && c.json && c.json.batch && c.json.batch.id === batchId && c.json.questions.length === 2 && c.json.batch.status === 'active', 'status=' + c.status);
+
+// Tick 1: extractor on BATCH-001 — one model call, one step recorded.
+seenUrls.length = 0;
+let t = await tickBatch();
+check('tick 1 runs the extractor on BATCH-001 (one model call)', t && t.ok === true && t.qid === 'BATCH-001' && t.agent === 'extractor' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 1, JSON.stringify(t));
+let rec = await batchRecord();
+check('position advanced to the classifier after tick 1', !!rec && rec.pos.qi === 0 && rec.pos.ai === 1 && rec.stats.stepsDone === 1, JSON.stringify(rec && rec.pos));
+
+// Idempotent resume: rewind the position to the recorded step — the
+// tick must skip it WITHOUT a second model call.
+seenUrls.length = 0;
+rec.pos = { qi: 0, ai: 0 };
+await batchKv.put('batch:' + batchId, JSON.stringify(rec));
+t = await tickBatch();
+check('rewound tick skips the recorded step (no second model call)', t && t.ok === true && t.skipped === true && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 0, JSON.stringify(t));
+rec = await batchRecord();
+check('position re-advanced after the skip', !!rec && rec.pos.qi === 0 && rec.pos.ai === 1, JSON.stringify(rec && rec.pos));
+
+// Cap: fill the Gemini daily count — the next tick pauses the batch
+// at that exact step instead of burning the budget or dropping the
+// question.
+seenUrls.length = 0;
+await batchKv.put('guard:count:gemini:' + batchToday, '20');
+t = await tickBatch();
+check('tick at the daily cap pauses the batch (paused-cap) with no model call', t && t.ok === true && t.paused === true && t.reason === 'DAILY_CAP_REACHED' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 0, JSON.stringify(t));
+rec = await batchRecord();
+check('cap pause keeps the exact resume position', !!rec && rec.status === 'paused-cap' && rec.pos.qi === 0 && rec.pos.ai === 1 && !!rec.stoppedReason, JSON.stringify(rec && { status: rec.status, pos: rec.pos }));
+c = await batchStatus();
+check('batch status reports paused-cap with the reason', c.status === 200 && c.json && c.json.batch.status === 'paused-cap' && (c.json.batch.stoppedReason || '').indexOf('20') !== -1, JSON.stringify(c.json && c.json.batch && { status: c.json.batch.status, reason: c.json.batch.stoppedReason }));
+
+// Simulate tomorrow: yesterday's stop day + a fresh count — the tick
+// resumes from the recorded position and runs the pending step once.
+await batchKv.delete('guard:count:gemini:' + batchToday);
+rec.stoppedDay = '2000-01-01';
+await batchKv.put('batch:' + batchId, JSON.stringify(rec));
+seenUrls.length = 0;
+t = await tickBatch();
+check('next-day tick auto-resumes and runs the pending classifier once', t && t.ok === true && t.qid === 'BATCH-001' && t.agent === 'classifier' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 1, JSON.stringify(t));
+
+// Finish BATCH-001: the solver (4th model call) returns verified:false,
+// so the question must route to a human — while the general-reviewer
+// brief (decision 'human' by design) must NOT count toward that.
+let modelCalls = 0;
+fetchBehaviour = (url) => {
+  modelCalls++;
+  // 2nd model call after this point is the solver (source-reviewer is
+  // 1st, skeptic 3rd, reporter 4th; the general-reviewer calls no model).
+  if (modelCalls === 2) return geminiText('{"answer":"B","reason":"excerpt does not support it","verified":false,"confidence":90}');
+  return geminiOk();
+};
+seenBodies.length = 0;
+for (let i = 0; i < 5; i++) { t = await tickBatch(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
+const q1 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-001');
+check('BATCH-001 finished with needsHuman (solver verified:false)', !!q1 && !!q1.outcome && q1.outcome.needsHuman === true && q1.decisions.length === 7, JSON.stringify(q1 && { outcome: q1.outcome, steps: q1.decisions.length }));
+check('solver decision carries verified:false in its result', !!q1 && (q1.decisions || []).some((d) => d.agent === 'solver' && d.result && d.result.verified === false), '');
+check('solver call carried the stored excerpt + citation', seenBodies.join('\n').indexOf('Supraspinatus initiates abduction from 0 to 18 degrees.') !== -1 && seenBodies.join('\n').indexOf('Upper limb تجميعات.pdf p3') !== -1, '');
+check('reporter decision is recorded with the question', !!q1 && (q1.decisions || []).some((d) => d.agent === 'reporter'), '');
+
+// Finish BATCH-002 (no excerpt): all-ok decisions — the only 'human'
+// is the general-reviewer brief, which must NOT route it to a human.
+seenBodies.length = 0;
+for (let i = 0; i < 7; i++) { t = await tickBatch(); }
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
+const q2 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-002');
+check('BATCH-002 finished clean (general-reviewer brief does not route to a human)', !!q2 && !!q2.outcome && q2.outcome.needsHuman === false && q2.decisions.length === 7, JSON.stringify(q2 && { outcome: q2.outcome, steps: q2.decisions.length }));
+check('solver call for the excerpt-less question carries the none-attached note', seenBodies.join('\n').indexOf('Curriculum reference: none attached') !== -1, '');
+c = await batchStatus();
+check('batch finished: 2 questions done, 1 needs-human', c.status === 200 && c.json && c.json.batch.status === 'finished' && c.json.batch.stats.questionsDone === 2 && c.json.batch.stats.questionsNeedsHuman === 1, JSON.stringify(c.json && c.json.batch && { status: c.json.batch.status, stats: c.json.batch.stats }));
+
+// Pause / resume / stop on a fresh batch, then create again.
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: batchEnv });
+check('create after a finished batch succeeds', c.status === 200 && c.json && c.json.ok === true, 'status=' + c.status);
+c = await callWorker({ method: 'POST', path: '/batch/pause', body: {}, env: batchEnv });
+check('pause stops the batch', c.status === 200 && c.json && c.json.status === 'paused', JSON.stringify(c.json));
+seenUrls.length = 0;
+t = await tickBatch();
+check('tick while paused is a no-op (no model call)', t && t.ok === true && t.noop === true && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 0, JSON.stringify(t));
+c = await callWorker({ method: 'POST', path: '/batch/resume', body: {}, env: batchEnv });
+check('resume re-activates the batch', c.status === 200 && c.json && c.json.status === 'active', JSON.stringify(c.json));
+c = await callWorker({ method: 'POST', path: '/batch/stop', body: {}, env: batchEnv });
+check('stop ends the batch terminally', c.status === 200 && c.json && c.json.status === 'stopped', JSON.stringify(c.json));
+t = await tickBatch();
+check('tick after stop is a no-op', t && t.ok === true && t.noop === true, JSON.stringify(t));
+
+// Model errors: 3 failed attempts on one step record an 'error'
+// decision (routed to a human) instead of retrying forever.
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: batchEnv });
+check('create for the error-retry batch succeeds', c.status === 200 && c.json && c.json.ok === true, 'status=' + c.status);
+let failLeft = 3;
+fetchBehaviour = () => {
+  if (failLeft > 0) { failLeft--; throw new Error('network down'); }
+  return geminiOk();
+};
+t = await tickBatch();
+check('failing tick 1 records an attempt, does not advance', t && t.ok === true && t.retried === true && t.attempts === 1, JSON.stringify(t));
+t = await tickBatch();
+check('failing tick 2 records attempt 2', t && t.ok === true && t.retried === true && t.attempts === 2, JSON.stringify(t));
+t = await tickBatch();
+check('3rd failure records an error decision and advances', t && t.ok === true && t.decision === 'error' && t.attempts === 3, JSON.stringify(t));
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
+const qe = c.json && c.json.questions && c.json.questions[0];
+check('error decision is stored with the 3-times reason', !!qe && (qe.decisions || []).some((d) => d.agent === 'extractor' && d.decision === 'error' && (d.reason || '').indexOf('3 times') !== -1), JSON.stringify(qe && qe.decisions && qe.decisions[0]));
+
+c = await callWorker({ method: 'GET', path: '/', env: batchEnv });
+check('GET / reports the batch tick (one agent step per cron tick)', c.status === 200 && c.json && c.json.batch && c.json.batch.tick === 'one agent step per cron tick' && c.json.batch.cron === '* * * * *', JSON.stringify(c.json && c.json.batch));
+check('wrangler.toml declares the 1-minute cron trigger', fs.readFileSync(path.join(root, 'worker', 'wrangler.toml'), 'utf8').indexOf('crons = ["* * * * *"]') !== -1, '');
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');

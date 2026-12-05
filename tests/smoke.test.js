@@ -1742,6 +1742,102 @@ async function loadPage(port, seedStorage, opts) {
     const runs24c = w24.MSK_APP._testAgentRuns();
     check('solver run on a question without an excerpt records used=false', ranSolver2 === true && runs24c[0] && runs24c[0].qid === 'PDF-TEST-1' && runs24c[0].curriculumExcerptUsed === false, runs24c[0] ? JSON.stringify({ qid: runs24c[0].qid, used: runs24c[0].curriculumExcerptUsed }) : 'no runs');
     check('solver row without an excerpt shows غير موجود', $24('agentRunsLog').textContent.indexOf('مقتطف المنهج: غير موجود') !== -1, $24('agentRunsLog').textContent.slice(0, 300));
+
+    // 41. Batch runner: eligibility, create, progress, sync-apply,
+    //     needs-human routing, review gate, idempotent sync. Fresh
+    //     page (w25); the Worker is a canned stub — create/status/sync
+    //     never leave the process.
+    const dom25 = await loadPage(port, {}, { skipGate: true });
+    const w25 = dom25.window; const d25 = w25.document;
+    errors = errors.concat(dom25._errors);
+    const $25 = (id) => d25.getElementById(id);
+    w25.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    w25.localStorage.setItem('msk-review-worker-token-v1', 'test-token');
+    let lastBatchCreateBody = null;
+    let batchStatusPayload25 = { ok: true, batch: null, questions: [] };
+    let batchSyncPayload25 = { ok: true, batch: null, questions: [] };
+    w25.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.indexOf('/batch/create') !== -1) {
+        lastBatchCreateBody = opts && opts.body ? JSON.parse(opts.body) : null;
+        batchStatusPayload25 = { ok: true, batch: { id: 'b-test-41', status: 'active', selection: lastBatchCreateBody.selection, qids: lastBatchCreateBody.questions.map((q) => q.qid), agentIds: ['extractor', 'classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter'], provider: 'auto', disabledAgents: [], pos: { qi: 0, ai: 0 }, stats: { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 }, stoppedReason: null, stoppedDay: null, createdAt: Date.now(), createdBy: 'admin', finishedAt: null }, questions: lastBatchCreateBody.questions.map((q) => ({ qid: q.qid, done: false, needsHuman: false, stepsDone: 0, lastAgent: null, outcome: null })) };
+        return { ok: true, status: 200, json: async () => ({ ok: true, batchId: 'b-test-41', questions: lastBatchCreateBody.questions.length, agents: batchStatusPayload25.batch.agentIds, status: 'active' }) };
+      }
+      if (s.indexOf('/batch/status') !== -1) return { ok: true, status: 200, json: async () => batchStatusPayload25 };
+      if (s.indexOf('/batch/sync') !== -1) return { ok: true, status: 200, json: async () => batchSyncPayload25 };
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    w25.MSK_APP._testSetBatchCache(null);
+    check('batch panel exists (scope + buttons + status)', !!$25('batchScopeSelect') && !!$25('batchStartBtn') && !!$25('batchPauseBtn') && !!$25('batchResumeBtn') && !!$25('batchStopBtn') && !!$25('batchSyncBtn') && !!$25('batchRefreshBtn') && !!$25('batchState'), '');
+    // Seed bank: 85 questions, 15 approved, 4 held-out, no pipeline
+    // stage yet → 66 eligible.
+    const elig25 = w25.MSK_APP._testBatchEligible();
+    check('eligible = 66 (85 - 15 approved - 4 held-out)', elig25.length === 66 && elig25.every((q) => !q.approved && !q.heldOut), String(elig25.length));
+    const approvedQ25 = w25.MSK_APP.getBank().questions.find((q) => q.approved);
+    check('an approved question is not eligible', !!approvedQ25 && elig25.every((q) => q.qid !== approvedQ25.qid), approvedQ25 ? approvedQ25.qid : 'none');
+    const heldQ25 = w25.MSK_APP.getBank().questions.find((q) => q.heldOut);
+    check('a held-out question is not eligible', !!heldQ25 && elig25.every((q) => q.qid !== heldQ25.qid), heldQ25 ? heldQ25.qid : 'none');
+    const stageQ25 = elig25[0];
+    w25.MSK_APP._testSetPipeline(stageQ25.qid, 'review', 'general-reviewer', 100);
+    check('a question at review stage is not eligible', w25.MSK_APP._testBatchEligible().every((q) => q.qid !== stageQ25.qid), stageQ25.qid);
+    const removedQ25 = w25.MSK_APP._testBatchEligible()[0];
+    w25.MSK_APP._testSetQuestionStatus(removedQ25.qid, 'removed');
+    check('a removed question is not eligible', w25.MSK_APP._testBatchEligible().every((q) => q.qid !== removedQ25.qid), removedQ25.qid);
+    const nhQ25 = w25.MSK_APP._testBatchEligible()[0];
+    w25.MSK_APP._testSetQuestionStatus(nhQ25.qid, 'needs-human');
+    check('a needs-human question is not eligible', w25.MSK_APP._testBatchEligible().every((q) => q.qid !== nhQ25.qid), nhQ25.qid);
+    const payloadQ25 = w25.MSK_APP._testBatchEligible()[0];
+    const pay25 = w25.MSK_APP._testBatchPayload(payloadQ25);
+    check('payload mirrors the site run input (qid + text + source, excerpt missing recorded)', !!pay25 && pay25.qid === payloadQ25.qid && pay25.question.indexOf(payloadQ25.qid) === 0 && pay25.originalFile === (payloadQ25.sourceFile || 'unknown') && pay25.curriculumExcerptMissing === true && pay25.curriculumVersion === '2026-12-03', JSON.stringify({ qid: pay25.qid, missing: pay25.curriculumExcerptMissing }));
+    // Scope select: switching to one file updates the eligible count.
+    const fileQ25 = w25.MSK_APP._testBatchEligible()[0].sourceFile;
+    const fileCount25 = w25.MSK_APP._testBatchEligible().filter((q) => (q.sourceFile || '') === fileQ25).length;
+    $25('batchScopeSelect').value = fileQ25;
+    $25('batchScopeSelect').dispatchEvent(new w25.Event('change', { bubbles: true }));
+    check('scope select to one file updates the eligible count', $25('batchEligibleCount').textContent.indexOf(String(fileCount25)) !== -1, $25('batchEligibleCount').textContent);
+    $25('batchScopeSelect').value = 'all';
+    $25('batchScopeSelect').dispatchEvent(new w25.Event('change', { bubbles: true }));
+    // Create (all eligible: 66 - 3 excluded above = 63).
+    const created25 = await w25.MSK_APP._testBatchCreate();
+    check('batch create sends the eligible payloads (63, none approved)', created25 !== false && !!lastBatchCreateBody && lastBatchCreateBody.questions.length === 63 && lastBatchCreateBody.questions.every((q) => q.qid && q.curriculumExcerptMissing === true), lastBatchCreateBody ? String(lastBatchCreateBody.questions.length) : 'no body');
+    check('panel shows the active batch + 0-of-63 progress', $25('batchState').textContent.indexOf('شغالة') !== -1 && $25('batchProgress').textContent.indexOf('0 من 63') !== -1, $25('batchState').textContent + ' | ' + $25('batchProgress').textContent);
+    check('start is disabled while a batch is active', $25('batchStartBtn').disabled === true, String($25('batchStartBtn').disabled));
+    // Sync: one needs-human question + one clean question, with the
+    // full 7 decisions each (stable batch ids, reporter perQuestion).
+    function syncDecision(agent, stage, decision, extra) {
+      return Object.assign({ id: 'b-test-41-QSYNC-' + agent, agent: agent, stage: stage, decision: decision, confidence: 90, reason: 'test reason ' + agent, result: {}, provider: 'groq', model: 'openai/gpt-oss-120b', serverMs: 1200, usage: { prompt: 100, completion: 50, total: 150, thoughts: null, cached: null }, curriculumVersion: '2026-12-03', curriculumExcerptUsed: false, ts: Date.now() }, extra || {});
+    }
+    const qSyncNH = w25.MSK_APP._testBatchEligible()[0].qid;
+    const qSyncClean = w25.MSK_APP._testBatchEligible()[1].qid;
+    batchSyncPayload25 = { ok: true, batch: batchStatusPayload25.batch, questions: [
+      { qid: qSyncNH, payload: {}, decisions: [
+        syncDecision('extractor', 1, 'ok'), syncDecision('classifier', 2, 'ok', { result: { limb: 'UL', chapter: 'Scapular Ms', status: 'verified' } }),
+        syncDecision('source-reviewer', 3, 'ok'), syncDecision('solver', 4, 'human', { result: { verified: false, answer: 'B' } }),
+        syncDecision('skeptic', 5, 'human', { result: { verdict: 'break', solutionVerified: false } }),
+        syncDecision('general-reviewer', 6, 'human', { result: { brief: {} } }),
+        syncDecision('reporter', 7, 'ok', { result: { perQuestion: [{ qid: qSyncNH, status: 'needs-human', classification: 'UL — Scapular Ms', source: 'mock', verified: { status: true, classification: true, information: true, source: true, solution: false }, solutionConfirmed: false, changes: [], finalStatus: 'needs-human' }], report: '# تقرير' } }),
+      ], attempts: {}, outcome: { needsHuman: true, reason: 'solver could not verify the answer', solutionVerified: false, finishedAt: Date.now() } },
+      { qid: qSyncClean, payload: {}, decisions: [
+        syncDecision('extractor', 1, 'ok'), syncDecision('classifier', 2, 'ok', { result: { limb: 'UL', chapter: 'Scapular Ms', status: 'verified' } }),
+        syncDecision('source-reviewer', 3, 'ok'), syncDecision('solver', 4, 'ok', { result: { verified: true, answer: 'A' } }),
+        syncDecision('skeptic', 5, 'ok', { result: { verdict: 'no-break', solutionVerified: true } }),
+        syncDecision('general-reviewer', 6, 'human', { result: { brief: {} } }),
+        syncDecision('reporter', 7, 'ok', { result: { perQuestion: [{ qid: qSyncClean, status: 'verified', classification: 'UL — Scapular Ms', source: 'mock', verified: { status: true, classification: true, information: true, source: true, solution: true }, solutionConfirmed: true, changes: [], finalStatus: 'in-review' }], report: '# تقرير' } }),
+      ], attempts: {}, outcome: { needsHuman: false, reason: '', solutionVerified: true, finishedAt: Date.now() } },
+    ] };
+    // Fix the stable ids (the helper above stamped the first qid).
+    batchSyncPayload25.questions[1].decisions.forEach(function (d) { d.id = 'b-test-41-' + qSyncClean + '-' + d.agent; });
+    const synced25 = await w25.MSK_APP._testBatchSync();
+    const nhAfter = w25.MSK_APP.getBank().questions.find((q) => q.qid === qSyncNH);
+    const cleanAfter = w25.MSK_APP.getBank().questions.find((q) => q.qid === qSyncClean);
+    check('sync applies the needs-human question: status needs-human, stage review, never approved', synced25 === true && !!nhAfter && nhAfter.status === 'needs-human' && nhAfter.pipeline && nhAfter.pipeline.stage === 'review' && nhAfter.approved !== true, nhAfter ? JSON.stringify({ status: nhAfter.status, stage: nhAfter.pipeline && nhAfter.pipeline.stage, approved: nhAfter.approved }) : 'missing');
+    check('needs-human question keeps its per-question summary', !!nhAfter && !!nhAfter.perQuestion && nhAfter.perQuestion.finalStatus === 'needs-human' && nhAfter.perQuestion.solutionConfirmed === false, nhAfter && nhAfter.perQuestion ? JSON.stringify(nhAfter.perQuestion.finalStatus) : 'none');
+    check('sync applies the clean question as in-review (not approved, not done)', !!cleanAfter && cleanAfter.status === 'in-review' && cleanAfter.pipeline && cleanAfter.pipeline.stage === 'review' && cleanAfter.approved !== true, cleanAfter ? JSON.stringify({ status: cleanAfter.status, stage: cleanAfter.pipeline && cleanAfter.pipeline.stage }) : 'missing');
+    check('review gate still blocks reported/done without approval', w25.MSK_APP._testSetPipeline(qSyncClean, 'reported', 'reporter', 100) === false && w25.MSK_APP.getBank().questions.find((q) => q.qid === qSyncClean).pipeline.stage === 'review', '');
+    check('run log holds the 14 batch decisions with stable batch ids', w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId && r.batchRunId.indexOf('b-test-41-') === 0).length === 14, String(w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId).length));
+    check('synced needs-human question drops out of eligibility', w25.MSK_APP._testBatchEligible().every((q) => q.qid !== qSyncNH), qSyncNH);
+    const syncedAgain25 = await w25.MSK_APP._testBatchSync();
+    check('second sync adds no duplicate run rows (idempotent)', syncedAgain25 === true && w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId && r.batchRunId.indexOf('b-test-41-') === 0).length === 14, String(w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId).length));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

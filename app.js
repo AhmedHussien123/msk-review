@@ -1867,6 +1867,221 @@
     next();
     return Promise.resolve(true);
   }
+  /* ---------- batch runner (Phase 3) ----------
+   * The pipeline over MANY questions, driven by the Worker's Cron
+   * Trigger — NOT by this tab. The site only CREATES the batch (it
+   * picks the eligible questions and sends their payloads to the
+   * Worker), MONITORS it (GET /batch/status), and APPLIES the results
+   * to the bank (GET /batch/sync). The model calls happen server-side,
+   * one agent step per cron tick; the tab never has to stay open.
+   *
+   * Eligibility (the rule, stated once here and in the PR body):
+   * a question enters a batch only when it is NOT approved, NOT
+   * removed, NOT already waiting for a human, NOT held out by the
+   * team, and its pipeline stage has not reached 'review' yet.
+   * Approved questions never re-enter; neither do removed ones.
+   *
+   * Applying (sync): each recorded decision is replayed through the
+   * SAME functions the single-question flow uses — setPipeline (so
+   * the review gate still blocks 'reported'/'done' without human
+   * approval), recordAgentRun (run log + Firebase mirror), and
+   * storePerQuestionSummary (the reporter's summary on the question
+   * record). A question whose outcome is needs-human gets
+   * q.status = 'needs-human' and waits for a human; a clean question
+   * waits at 'review' for the Muse loop + team approval. q.approved
+   * is NEVER set here. Decisions carry the stable batch id
+   * ('b-<batch>-<qid>-<agent>'), so a second sync skips rows already
+   * in the run log — sync is safe to run twice. */
+  var batchStatusCache = null;
+  var batchSyncing = false;
+  var lastBatchScopeOptions = '';
+  var BATCH_STATUS_LABEL = { active: 'شغالة', paused: 'موقوفة مؤقتًا', 'paused-cap': 'واقفة — حد الإنفاق اليومي', 'paused-error': 'واقفة — خطأ', finished: 'خلصت', stopped: 'اتوقفت نهائيًا' };
+  function batchAgentIds() {
+    return AGENTS_UI.filter(function (a) { return isAgentEnabled(a.id); }).map(function (a) { return a.id; });
+  }
+  function batchEligibleQuestions() {
+    return state.questions.filter(function (q) {
+      if (!q || !q.qid) return false;
+      if (q.approved) return false;
+      if (q.status === 'removed' || q.status === 'needs-human') return false;
+      if (q.heldOut) return false;
+      var st = q.pipeline && q.pipeline.stage;
+      if (st === 'review' || st === 'reported' || st === 'done') return false;
+      return true;
+    });
+  }
+  function batchQuestionPayload(q) {
+    var optText = ['A', 'B', 'C', 'D', 'E', 'F'].map(function (k) { return q['option' + k] ? k + ') ' + q['option' + k] : ''; }).filter(function (s) { return !!s; }).join('\n');
+    var p = {
+      qid: q.qid,
+      question: q.qid + '\n' + (q.question || '') + (optText ? '\n' + optText : ''),
+      text: (q.question || '') + (optText ? '\n' + optText : ''),
+      originalFile: q.sourceFile || 'unknown',
+      sourceType: q.sourceType || 'unknown',
+      curriculumVersion: CURRICULUM_VERSION
+    };
+    if (q.curriculumExcerpt && q.curriculumExcerpt.excerpt) {
+      p.curriculumExcerpt = q.curriculumExcerpt.excerpt;
+      p.curriculumCitation = curriculumCitationText(q.curriculumExcerpt);
+    } else {
+      p.curriculumExcerptMissing = true;
+    }
+    return p;
+  }
+  function batchCreate() {
+    if (!canDo('agents')) { toast('الدفعات للأدمن بس.'); return Promise.resolve(false); }
+    if (!getWorkerToken()) { toast('دخّل رمز تشغيل الوكلاء الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
+    var scope = $('batchScopeSelect') ? $('batchScopeSelect').value : 'all';
+    var list = batchEligibleQuestions();
+    if (scope !== 'all') list = list.filter(function (q) { return (q.sourceFile || '') === scope; });
+    if (!list.length) { toast('مفيش أسئلة مؤهلة في النطاق ده.'); return Promise.resolve(false); }
+    if (!batchAgentIds().length) { toast('كل الوكلاء موقوفين — شغّل واحد على الأقل الأول.'); return Promise.resolve(false); }
+    var body = {
+      questions: list.map(batchQuestionPayload),
+      selection: { rule: scope === 'all' ? 'all-eligible' : 'source-file', sourceFile: scope === 'all' ? null : scope },
+      provider: getRunProvider(),
+      disabledAgents: AGENTS_UI.filter(function (a) { return !isAgentEnabled(a.id); }).map(function (a) { return a.id; }),
+      createdBy: (typeof reviewer === 'string' && reviewer) ? reviewer : 'admin'
+    };
+    return guardFetch('/batch/create', { method: 'POST', body: body }).then(function (out) {
+      if (!out.res.ok || (out.data && out.data.error)) { toast('إنشاء الدفعة فشل: ' + workerErrorText(null, out.data, out.res.status)); return false; }
+      toast('اتعملت الدفعة — ' + out.data.questions + ' سؤال، والـ Worker هيمشيها لوحده (خطوة في الدقيقة).');
+      return batchRefresh();
+    }).catch(function (err) {
+      toast('إنشاء الدفعة فشل: ' + workerErrorText(err, null, 0));
+      return false;
+    });
+  }
+  function batchControl(path, doneMsg) {
+    if (!canDo('agents')) { toast('الدفعات للأدمن بس.'); return Promise.resolve(false); }
+    if (!getWorkerToken()) { toast('دخّل رمز تشغيل الوكلاء الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
+    return guardFetch(path, { method: 'POST', body: {} }).then(function (out) {
+      if (!out.res.ok || (out.data && out.data.error)) { toast(workerErrorText(null, out.data, out.res.status)); return false; }
+      if (doneMsg) toast(doneMsg);
+      return batchRefresh();
+    }).catch(function (err) {
+      toast(workerErrorText(err, null, 0));
+      return false;
+    });
+  }
+  function batchRefresh() {
+    if (!getWorkerToken()) { batchStatusCache = null; renderAgents(); return Promise.resolve(null); }
+    return guardFetch('/batch/status').then(function (out) {
+      if (!out.res.ok || (out.data && out.data.error)) { batchStatusCache = null; }
+      else batchStatusCache = out.data;
+      renderAgents();
+      return batchStatusCache;
+    }).catch(function () {
+      batchStatusCache = null;
+      renderAgents();
+      return null;
+    });
+  }
+  function batchApplyQuestion(qs) {
+    var q = state.questions.find(function (x) { return x.qid === qs.qid; });
+    if (!q || !qs.outcome) return 'skipped';
+    var applied = 0;
+    (qs.decisions || []).forEach(function (d) {
+      if (!d || !d.agent) return;
+      var dup = agentRuns.some(function (r) { return r.batchRunId === d.id; });
+      if (!dup) {
+        recordAgentRun(d.agent, qs.qid, { ok: d.decision !== 'error', decision: d.decision, confidence: typeof d.confidence === 'number' ? d.confidence : 0, reason: d.reason || '', result: d.result, provider: d.provider, model: d.model, serverMs: d.serverMs, usage: d.usage, curriculumVersion: d.curriculumVersion, curriculumExcerptUsed: false, curriculumCitation: null, batchRunId: d.id });
+        applied++;
+      }
+      var stage = PIPELINE_STAGES[(d.stage || 1) - 1] ? PIPELINE_STAGES[(d.stage || 1) - 1].id : null;
+      if (stage) setPipeline(qs.qid, stage, d.agent, typeof d.confidence === 'number' ? d.confidence : 0);
+    });
+    var rep = (qs.decisions || []).filter(function (d) { return d.agent === 'reporter' && d.result; })[0];
+    if (rep) storePerQuestionSummary(q, rep.result);
+    q.status = qs.outcome.needsHuman ? 'needs-human' : 'in-review';
+    if (qs.outcome.needsHuman) q.batchNeedsHumanReason = qs.outcome.reason || '';
+    else if (q.batchNeedsHumanReason) delete q.batchNeedsHumanReason;
+    return applied ? 'applied' : 'already';
+  }
+  function batchSync() {
+    if (!canDo('agents')) { toast('الدفعات للأدمن بس.'); return Promise.resolve(false); }
+    if (!getWorkerToken()) { toast('دخّل رمز تشغيل الوكلاء الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
+    if (batchSyncing) { toast('المزامنة شغالة دلوقتي — استنى تخلص.'); return Promise.resolve(false); }
+    batchSyncing = true;
+    renderAgents();
+    return guardFetch('/batch/sync').then(function (out) {
+      batchSyncing = false;
+      if (!out.res.ok || (out.data && out.data.error)) { toast('المزامنة فشلت: ' + workerErrorText(null, out.data, out.res.status)); renderAgents(); return false; }
+      var counts = { applied: 0, already: 0, skipped: 0, needsHuman: 0 };
+      (out.data.questions || []).forEach(function (qs) {
+        var r = batchApplyQuestion(qs);
+        counts[r === 'applied' ? 'applied' : r === 'already' ? 'already' : 'skipped']++;
+        if (qs.outcome && qs.outcome.needsHuman) counts.needsHuman++;
+      });
+      saveState();
+      renderAgents();
+      toast('المزامنة خلصت — ' + counts.applied + ' سؤال اتطبقوا، ' + counts.already + ' كانوا متطبقين قبل كده، ' + counts.needsHuman + ' محتاجين بشري.');
+      return true;
+    }).catch(function (err) {
+      batchSyncing = false;
+      toast('المزامنة فشلت: ' + workerErrorText(err, null, 0));
+      renderAgents();
+      return false;
+    });
+  }
+  function renderAgentsBatch() {
+    var admin = canDo('agents');
+    var b = batchStatusCache && batchStatusCache.batch;
+    var sel = $('batchScopeSelect');
+    if (sel) {
+      var files = {};
+      batchEligibleQuestions().forEach(function (q) { files[q.sourceFile || ''] = true; });
+      var opts = '<option value="all">كل الأسئلة المؤهلة</option>' + Object.keys(files).sort().map(function (f) { return '<option value="' + esc(f) + '">' + esc(f || 'من غير ملف') + '</option>'; }).join('');
+      if (opts !== lastBatchScopeOptions) { lastBatchScopeOptions = opts; sel.innerHTML = opts; }
+      sel.disabled = !admin;
+    }
+    var cnt = $('batchEligibleCount');
+    if (cnt) {
+      var scope = sel ? sel.value : 'all';
+      var n = batchEligibleQuestions().length;
+      if (scope !== 'all') n = batchEligibleQuestions().filter(function (q) { return (q.sourceFile || '') === scope; }).length;
+      cnt.textContent = n ? n + ' سؤال مؤهل في النطاق ده' : 'مفيش أسئلة مؤهلة في النطاق ده';
+    }
+    var st = $('batchState');
+    if (st) {
+      st.textContent = batchSyncing ? 'جارٍ المزامنة…' : (b ? ('دفعة ' + (BATCH_STATUS_LABEL[b.status] || b.status) + ' — ' + b.id) : 'مفيش دفعة شغالة');
+      st.className = 'badge ' + (!b ? '' : b.status === 'active' ? 'badge-green' : b.status === 'finished' ? 'badge-green' : (b.status && b.status.indexOf('paused') === 0 ? 'badge-amber' : 'badge-red'));
+    }
+    function dis(id, v) { var el = $(id); if (el) el.disabled = !!v; }
+    var resumable = !!(b && (b.status === 'active' || b.status === 'paused' || b.status === 'paused-cap' || b.status === 'paused-error'));
+    dis('batchStartBtn', !admin || resumable);
+    dis('batchPauseBtn', !admin || !b || b.status !== 'active');
+    dis('batchResumeBtn', !admin || !b || !(b.status === 'paused' || b.status === 'paused-cap' || b.status === 'paused-error'));
+    dis('batchStopBtn', !admin || !resumable);
+    dis('batchSyncBtn', !admin || !b || batchSyncing);
+    dis('batchRefreshBtn', !admin);
+    var sb = $('batchStatus');
+    if (sb) {
+      if (!b) { sb.textContent = ''; }
+      else {
+        var lines = ['الحالة: ' + (BATCH_STATUS_LABEL[b.status] || b.status) + ' · النطاق: ' + (b.selection && b.selection.rule === 'source-file' ? ('ملف ' + (b.selection.sourceFile || '')) : 'كل الأسئلة المؤهلة')];
+        if (b.stoppedReason) lines.push('سبب التوقف: ' + b.stoppedReason);
+        sb.textContent = lines.join(' — ');
+      }
+    }
+    var pr = $('batchProgress');
+    if (pr) {
+      if (!b) { pr.textContent = ''; }
+      else {
+        var s = b.stats || {};
+        var cur = (b.pos && b.qids && b.qids[b.pos.qi]) ? ('الحالي: ' + b.qids[b.pos.qi] + ' — ' + ((AGENTS_UI[b.pos.ai] && AGENTS_UI[b.pos.ai].name) || '')) : '';
+        pr.textContent = (s.questionsDone || 0) + ' من ' + b.qids.length + ' سؤال خلصوا · ' + (s.questionsNeedsHuman || 0) + ' محتاجين بشري · ' + (s.callsMade || 0) + ' مكالمة موديل · ' + (s.tokensUsed || 0) + ' توكن' + (cur ? ' · ' + cur : '');
+      }
+    }
+    var qbox = $('batchQuestions');
+    if (qbox) {
+      var qs = (batchStatusCache && batchStatusCache.questions) || [];
+      qbox.innerHTML = (!b || !qs.length) ? '' : qs.map(function (s) {
+        var badge = s.done ? (s.needsHuman ? '<span class="badge badge-amber">محتاج بشري</span>' : '<span class="badge badge-green">خلص</span>') : '<span class="badge">لسه</span>';
+        return '<div class="log-row"><span class="lg-main"><span class="mono" dir="ltr">' + esc(s.qid) + '</span> ' + badge + ' <span class="lg-detail">' + (s.stepsDone || 0) + ' خطوات' + (s.outcome && s.outcome.reason ? ' — ' + esc(s.outcome.reason) : '') + '</span></span></div>';
+      }).join('');
+    }
+  }
   function loadAudit() {
     try { var raw = localStorage.getItem(AUDIT_KEY); var a = raw ? JSON.parse(raw) : []; audit = Array.isArray(a) ? a : []; }
     catch (e) { audit = []; }
@@ -2135,6 +2350,10 @@
       curriculumVersion: (outcome && outcome.curriculumVersion) || null,
       curriculumExcerptUsed: outcome && outcome.curriculumExcerptUsed === true,
       curriculumCitation: (outcome && outcome.curriculumCitation) || null,
+      // Batch sync idempotency: a decision recorded from a batch
+      // carries its stable batch id ('b-<batch>-<qid>-<agent>') so a
+      // second sync skips it instead of logging it twice.
+      batchRunId: (outcome && outcome.batchRunId) || null,
       // Sanitized new fields from the approved prompts (status,
       // verified, solutionVerified, changes, perQuestion, ...) — the
       // raw result object is never stored.
@@ -2158,7 +2377,7 @@
         if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
         return;
       }
-      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck), curriculumVersion: e.curriculumVersion || null, curriculumExcerptUsed: e.curriculumExcerptUsed === true, curriculumCitation: e.curriculumCitation || null, details: sanitizeRunDetails(e) });
+      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck), curriculumVersion: e.curriculumVersion || null, curriculumExcerptUsed: e.curriculumExcerptUsed === true, curriculumCitation: e.curriculumCitation || null, batchRunId: e.batchRunId || null, details: sanitizeRunDetails(e) });
       changed = true;
     });
     if (changed) {
@@ -2455,6 +2674,7 @@
     renderAgentsCards(admin);
     renderAgentsHealth(admin);
     renderAgentsLog();
+    renderAgentsBatch();
     maybeFetchGuardStatus();
     var aas = $('adminAuthStatus');
     if (aas) {
@@ -4324,6 +4544,18 @@
     if (sc && !sc.disabled) { var ci = $('spendCapInput'); setSpendCap(ci ? ci.value : ''); return; }
     var pr = closest('[data-pipeline-run]');
     if (pr && !pr.disabled) { runPipelineOnCurrent(); return; }
+    var bs = closest('#batchStartBtn');
+    if (bs && !bs.disabled) { batchCreate(); return; }
+    var bp = closest('#batchPauseBtn');
+    if (bp && !bp.disabled) { batchControl('/batch/pause', 'اتوقفت الدفعة مؤقتًا.'); return; }
+    var br = closest('#batchResumeBtn');
+    if (br && !br.disabled) { batchControl('/batch/resume', 'استؤنفت الدفعة.'); return; }
+    var bt = closest('#batchStopBtn');
+    if (bt && !bt.disabled) { batchControl('/batch/stop', 'اتوقفت الدفعة نهائيًا.'); return; }
+    var by = closest('#batchSyncBtn');
+    if (by && !by.disabled) { batchSync(); return; }
+    var bf = closest('#batchRefreshBtn');
+    if (bf && !bf.disabled) { batchRefresh(); return; }
     var lf = closest('[data-log-filter]');
     if (lf) { logStatusFilter = lf.getAttribute('data-log-filter'); applyLogFilters(); return; }
     var csv = closest('[data-log-csv]');
@@ -4338,6 +4570,8 @@
   });
   var ls2 = $('logSearch');
   if (ls2) ls2.addEventListener('input', function () { logSearchTerm = ls2.value; applyLogFilters(); });
+  var bsc = $('batchScopeSelect');
+  if (bsc) bsc.addEventListener('change', function () { renderAgentsBatch(); });
   var al2 = $('agentsList');
   if (al2) al2.addEventListener('keydown', function (e) {
     if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -5721,6 +5955,21 @@
     _testSetSpendCap: setSpendCap,
     _testTodaySpendUsd: todaySpendUsd,
     _testSpendCapBlocks: spendCapBlocks,
+    _testBatchEligible: batchEligibleQuestions,
+    _testBatchPayload: batchQuestionPayload,
+    _testBatchAgentIds: batchAgentIds,
+    _testBatchApply: batchApplyQuestion,
+    _testSetQuestionStatus: function (qid, status) {
+      var q = state.questions.find(function (x) { return x.qid === qid; });
+      if (!q) return false;
+      q.status = status;
+      saveState();
+      return true;
+    },
+    _testBatchCache: function () { return batchStatusCache; },
+    _testSetBatchCache: function (v) { batchStatusCache = v || null; renderAgents(); },
+    _testBatchCreate: batchCreate,
+    _testBatchSync: batchSync,
     _testWorkerStatus: function () { return workerStatus; },
     _testAgentsList: function () { return AGENTS_UI; },
     _testCounts: counts,

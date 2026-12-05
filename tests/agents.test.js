@@ -239,5 +239,20 @@ const regSrcRev = (agents.agents || []).find((a) => a.id === 'source-reviewer');
 check('registry solver/skeptic/source-reviewer inputs mention the curriculum excerpt', !!regSolver && !!regSkeptic && !!regSrcRev && regSolver.input.indexOf('curriculum excerpt') !== -1 && regSkeptic.input.indexOf('curriculum excerpt') !== -1 && regSrcRev.input.indexOf('curriculum excerpt') !== -1);
 check('registry classifier input does not mention the curriculum excerpt', (agents.agents || []).find((a) => a.id === 'classifier').input.indexOf('curriculum excerpt') === -1);
 
+// 41. Batch runner: one Worker cron tick per agent step; the site
+//     creates, monitors and applies; the Worker never writes to
+//     Firebase; no question is auto-approved.
+const batch = agents.batch || {};
+check('registry has a batch object with the cron + tick', !!batch && batch.cron === '* * * * *' && batch.tick === 'one agent step per invocation' && batch.driver && batch.driver.indexOf('Cron Trigger') !== -1, JSON.stringify(batch && { cron: batch.cron, tick: batch.tick }));
+check('batch agents are the 7 pipeline agents in stage order, no crosscheck', JSON.stringify(batch.agents || []) === JSON.stringify(['extractor', 'classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter']) && batch.crosscheck === false, JSON.stringify(batch.agents));
+check('batch eligibility excludes approved/removed/needs-human/held-out/review-stage', typeof batch.eligibility === 'string' && batch.eligibility.indexOf('not approved') !== -1 && batch.eligibility.indexOf('not removed') !== -1 && batch.eligibility.indexOf('not needs-human') !== -1 && batch.eligibility.indexOf('not held-out') !== -1 && batch.eligibility.indexOf("before 'review'") !== -1, String(batch.eligibility));
+check('batch review gate: no reported/done without human approval', typeof batch.reviewGate === 'string' && batch.reviewGate.indexOf('without human approval') !== -1 && batch.reviewGate.indexOf('never auto-approved') !== -1, String(batch.reviewGate));
+check('batch state lives in the same KV namespace, Worker never writes Firebase', typeof batch.state === 'string' && batch.state.indexOf('msk-review-guard') !== -1 && typeof batch.sync === 'string' && batch.sync.indexOf('never writes to Firebase') !== -1, String(batch.state));
+check('worker has the batch endpoints + scheduled tick', workerSrc.indexOf("path === '/batch/create'") !== -1 && workerSrc.indexOf("path === '/batch/status'") !== -1 && workerSrc.indexOf("path === '/batch/sync'") !== -1 && workerSrc.indexOf('async scheduled(event, env, ctx)') !== -1 && workerSrc.indexOf('batchTick(env)') !== -1, '');
+check('worker tick is one agent step with idempotent resume + cap pause', workerSrc.indexOf('function batchTick') !== -1 && workerSrc.indexOf('already') !== -1 && workerSrc.indexOf("status = 'paused-cap'") !== -1 && workerSrc.indexOf('BATCH_MAX_ATTEMPTS') !== -1, '');
+check('worker batch outcome is needs-human only, never a pipeline stage', workerSrc.includes('function batchQuestionOutcome') && workerSrc.includes('qs.outcome = batchQuestionOutcome(qs)') && workerSrc.indexOf('qs.pipeline') === -1, '');
+check('site has the batch panel + eligibility + apply (no auto-approve)', appSrc.includes('function batchEligibleQuestions') && appSrc.includes('function batchApplyQuestion') && appSrc.includes('function renderAgentsBatch') && appSrc.includes("q.status = qs.outcome.needsHuman ? 'needs-human' : 'in-review'") && appSrc.indexOf('q.approved = true') === -1, '');
+check('site sync replays decisions through setPipeline (gate enforced)', appSrc.includes('setPipeline(qs.qid, stage, d.agent') && appSrc.includes('batchRunId'), '');
+
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);
