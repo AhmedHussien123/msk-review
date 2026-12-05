@@ -1876,7 +1876,7 @@ async function loadPage(port, seedStorage, opts) {
     const planAuto26 = w26.MSK_APP._testPipelinePlan('auto', ['classifier', 'solver']);
     check('auto plan: sequential like gemini', planAuto26.parallel === false && planAuto26.gapMs === 13000 && planAuto26.waves.length === 2, JSON.stringify(planAuto26));
     check('pipeline gap is 2000 for openrouter, 13000 for gemini', w26.MSK_APP._testPipelineGapMs('openrouter') === 2000 && w26.MSK_APP._testPipelineGapMs('gemini') === 13000, '');
-    check('batch agent list excludes the extractor (6 agents)', w26.MSK_APP._testBatchAgentIds().indexOf('extractor') === -1 && w26.MSK_APP._testBatchAgentIds().length === 6, w26.MSK_APP._testBatchAgentIds().join(','));
+    check('batch agent list excludes the extractor and the reporter (5 agents)', w26.MSK_APP._testBatchAgentIds().indexOf('extractor') === -1 && w26.MSK_APP._testBatchAgentIds().indexOf('reporter') === -1 && w26.MSK_APP._testBatchAgentIds().length === 5, w26.MSK_APP._testBatchAgentIds().join(','));
     const qPay26 = w26.MSK_APP.getBank().questions.find((q) => !q.approved);
     const pay26 = w26.MSK_APP._testBatchPayload(qPay26);
     check('batch payload carries no text field (dedup)', !!pay26 && pay26.text === undefined && !!pay26.question, JSON.stringify(pay26 && Object.keys(pay26)));
@@ -1912,6 +1912,68 @@ async function loadPage(port, seedStorage, opts) {
     check('run record stores the rate limit from the worker', !!solverRun26 && solverRun26.rateLimit && solverRun26.rateLimit.remainingRequests === 27 && solverRun26.rateLimit.remainingTokens === 6200, JSON.stringify(solverRun26 && solverRun26.rateLimit));
     const logHtml26 = $26('agentRunsLog') ? $26('agentRunsLog').innerHTML : '';
     check('expanded run row shows cached tokens + remaining rate limit', logHtml26.indexOf('مخزّن 780') !== -1 && logHtml26.indexOf('حد المعدل المتبقي') !== -1 && logHtml26.indexOf('27 طلب') !== -1, logHtml26.slice(0, 300));
+    // 43. Speedup S2: reporter once per batch + skeptic wiring fix.
+    //     Fresh page (w27); fetch is stubbed so the solver returns a
+    //     real answer the skeptic must then receive.
+    const dom27 = await loadPage(port, {}, { skipGate: true });
+    const w27 = dom27.window; const d27 = w27.document;
+    errors = errors.concat(dom27._errors);
+    const $27 = (id) => d27.getElementById(id);
+    w27.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    w27.localStorage.setItem('msk-review-worker-token-v1', 'test-token');
+    let runBodies27 = [];
+    w27.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.indexOf('/run/') !== -1) {
+        const agent = s.split('/run/')[1];
+        runBodies27.push({ agent: agent, body: opts && opts.body ? JSON.parse(opts.body) : null });
+        const result = agent === 'solver' ? { answer: 'B', reason: 'the excerpt points at the deltoid', verified: true, verification: 'curriculum', curriculumRef: 'تجميعات UL p3' } : {};
+        return { ok: true, status: 200, json: async () => ({ agent: agent, stage: 4, decision: 'ok', reason: agent === 'solver' ? 'the excerpt points at the deltoid' : 'ok', confidence: 90, result: result, provider: 'groq', model: 'openai/gpt-oss-120b', serverMs: 60, usage: { prompt: 100, completion: 50, total: 150, thoughts: null, cached: null } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const qPay27 = w27.MSK_APP.getBank().questions.find((q) => !q.approved);
+    const pay27 = w27.MSK_APP._testBatchPayload(qPay27);
+    check('batch payload carries the option count (Speedup S2)', !!pay27 && typeof pay27.optionCount === 'number' && pay27.optionCount >= 2, JSON.stringify(pay27 && pay27.optionCount));
+    // The derived per-question summary, from recorded decisions only.
+    const sum27 = w27.MSK_APP._testBuildPerQuestionSummary(
+      { qid: 'Q-SUM', optionA: 'x', optionB: 'y', optionC: 'z', optionD: 'w' },
+      { outcome: { needsHuman: false }, decisions: [
+        { agent: 'classifier', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+        { agent: 'source-reviewer', result: { sourceType: 'mock', originalFile: 'Upper limb test.pdf' } },
+        { agent: 'solver', result: { answer: 'A', verified: true, verification: 'curriculum', changes: [{ what: 'fixed wording', why: 'typo' }] } },
+        { agent: 'skeptic', result: { solutionVerified: true } },
+        { agent: 'general-reviewer', result: { brief: {} } }
+      ] });
+    check('derived per-question summary carries classification + source + verifications', !!sum27 && sum27.classification === 'UL — Scapular Ms' && sum27.source === 'mock — Upper limb test.pdf' && sum27.verified && sum27.verified.source === true && sum27.verified.curriculum === true && sum27.verified.options === true && sum27.solutionConfirmed === true && Array.isArray(sum27.changes) && sum27.changes.length === 1 && sum27.finalStatus === 'in-review', JSON.stringify(sum27));
+    // Sync applies the stored per-question summary (no reporter
+    // decision in an S2 batch) — and falls back to the derived one.
+    const qApply27 = w27.MSK_APP._testBatchEligible()[0];
+    const applied27 = w27.MSK_APP._testBatchApply({ qid: qApply27.qid, outcome: { needsHuman: false, reason: '', solutionVerified: true, finishedAt: Date.now() }, perQuestion: { qid: qApply27.qid, status: 'in-review', classification: 'UL — Scapular Ms', source: 'mock', verified: { source: true, duplicate: true, curriculum: true, wording: true, options: true }, solutionConfirmed: true, changes: [], finalStatus: 'in-review' }, decisions: [
+      { id: 'b-s2-1-classifier', agent: 'classifier', stage: 2, decision: 'ok', confidence: 90, reason: 'r', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+      { id: 'b-s2-1-solver', agent: 'solver', stage: 4, decision: 'ok', confidence: 90, reason: 'r', result: { answer: 'A', verified: true } }
+    ] });
+    const afterApply27 = w27.MSK_APP.getBank().questions.find((q) => q.qid === qApply27.qid);
+    check('sync applies the stored per-question summary without a reporter decision', applied27 === 'applied' && !!afterApply27 && !!afterApply27.perQuestion && afterApply27.perQuestion.classification === 'UL — Scapular Ms' && afterApply27.perQuestion.solutionConfirmed === true, afterApply27 && afterApply27.perQuestion ? JSON.stringify(afterApply27.perQuestion) : 'none');
+    const qApply2_27 = w27.MSK_APP._testBatchEligible()[1];
+    w27.MSK_APP._testBatchApply({ qid: qApply2_27.qid, outcome: { needsHuman: false, reason: '', solutionVerified: true, finishedAt: Date.now() }, decisions: [
+      { id: 'b-s2-2-classifier', agent: 'classifier', stage: 2, decision: 'ok', confidence: 90, reason: 'r', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+      { id: 'b-s2-2-solver', agent: 'solver', stage: 4, decision: 'ok', confidence: 90, reason: 'r', result: { answer: 'A', verified: true, verification: 'curriculum' } },
+      { id: 'b-s2-2-skeptic', agent: 'skeptic', stage: 5, decision: 'ok', confidence: 90, reason: 'r', result: { solutionVerified: true } }
+    ] });
+    const afterApply2_27 = w27.MSK_APP.getBank().questions.find((q) => q.qid === qApply2_27.qid);
+    check('sync without a stored summary derives it from the decisions', !!afterApply2_27 && !!afterApply2_27.perQuestion && afterApply2_27.perQuestion.classification === 'UL — Scapular Ms' && afterApply2_27.perQuestion.solutionConfirmed === true && afterApply2_27.perQuestion.verified.curriculum === true, afterApply2_27 && afterApply2_27.perQuestion ? JSON.stringify(afterApply2_27.perQuestion) : 'none');
+    // The batch-end report renders on the Agents page.
+    w27.MSK_APP._testSetBatchCache({ ok: true, batch: { id: 'b-s2-report', status: 'finished', selection: { rule: 'all-eligible' }, qids: [], agentIds: ['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer'], provider: 'auto', disabledAgents: [], pos: { qi: 0, ai: 0 }, stats: { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 }, reportStatus: 'done', report: { report: '# تقرير الدفعة\n\nسؤال واحد خلص.', perQuestion: [], provider: 'groq', model: 'openai/gpt-oss-120b' } }, questions: [] });
+    check('batch-end report renders on the Agents page', !!$27('batchReport') && $27('batchReport').innerHTML.indexOf('تقرير الدفعة') !== -1, $27('batchReport') ? $27('batchReport').innerHTML.slice(0, 200) : 'no batchReport div');
+    // The manual skeptic run receives the solver's answer.
+    const qSkep27 = w27.MSK_APP.getBank().questions.find((q) => q.approved);
+    w27.MSK_APP._testJumpToQid(qSkep27.qid);
+    const solverOk27 = await w27.MSK_APP._testRunAgent('solver');
+    check('manual solver run succeeds first', solverOk27 === true, String(solverOk27));
+    const skepOk27 = await w27.MSK_APP._testRunAgent('skeptic');
+    const skepBody27 = runBodies27.find((b) => b.agent === 'skeptic');
+    check('manual skeptic run carries the solver answer to check', skepOk27 === true && !!skepBody27 && skepBody27.body && skepBody27.body.input && skepBody27.body.input.solverAnswer && skepBody27.body.input.solverAnswer.answer === 'B' && skepBody27.body.input.solverAnswer.reason === 'the excerpt points at the deltoid', JSON.stringify(skepBody27 && skepBody27.body && skepBody27.body.input && skepBody27.body.input.solverAnswer));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

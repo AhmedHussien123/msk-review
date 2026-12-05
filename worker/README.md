@@ -152,25 +152,45 @@ the cron pace is never it.
 
 **State** (same `msk-review-guard` KV namespace, no new binding):
 `batch:active` (the batch the ticks advance), `batch:<id>` (record:
-status, selection, qids, agent ids, position, stats, stop reason),
-`batch:<id>:q:<qid>` (payload + recorded decisions + attempts +
-outcome). Only one batch is resumable at a time; create refuses
-with `409 BATCH_ACTIVE` while one is.
+status, selection, qids, agent ids, position, stats, stop reason,
+report, reportStatus, reportAttempts, reportError), `batch:<id>:q:<qid>`
+(payload + recorded decisions + attempts + outcome + perQuestion).
+Only one batch is resumable at a time; create refuses with
+`409 BATCH_ACTIVE` while one is.
 
 **Tick:** reads the position; skips already-recorded steps without
 a model call (idempotent resume); builds the agent input exactly
 like the site (excerpt to solver/skeptic/source-reviewer only,
-missing excerpt recorded as missing); calls `runAgent` in-process
-(same guard, same failover, no crosscheck). A guard error pauses
-the batch at that exact step (`paused-cap`, auto-resumes the next
-UTC day); a model error retries next tick, up to 3 attempts, then
-records an `error` decision. When a question's steps finish, the
-outcome is derived: needs-human when any step but the
-general-reviewer (whose `human` decision is only a brief for Muse)
-came back `human` or `error`. The tick never marks a question
+missing excerpt recorded as missing; Speedup S2: the skeptic also
+gets the solver's recorded answer, `solverAnswer`, so it checks the
+proposed answer instead of re-solving blind — `solverAnswerMissing`
+when there is none); calls `runAgent` in-process (same guard, same
+failover, no crosscheck). A guard error pauses the batch at that
+exact step (`paused-cap`, auto-resumes the next UTC day); a model
+error retries next tick, up to 3 attempts, then records an `error`
+decision. When a question's steps finish, the outcome is derived:
+needs-human when any step but the general-reviewer (whose `human`
+decision is only a brief for Muse) came back `human` or `error` —
+and the deterministic per-question summary (`perQuestion`) is stored
+with the question, derived from the recorded decisions (no reporter
+call per question). The tick never marks a question
 `reported`/`done` — those transitions happen only on the site at
 sync, through the same review gate the single-question flow uses,
 and only after human approval.
+
+**Batch-end reporter (Speedup S2):** the reporter runs ONCE per
+batch, not per question — 5 agents per question instead of 6
+(the extractor was already out since Speedup S1). When every
+question is done, the next tick runs the reporter once on the
+compact batch summary (counts + the stored per-question entries,
+capped at 120 — above that only the problem questions are listed)
+and stores the overall report on the batch record
+(`report`/`reportStatus`); only then is the batch `finished`.
+Cap errors pause like a normal step; model errors retry up to 3
+times, then `reportStatus` is `error` and the batch finishes
+anyway (the per-question summaries are already stored); a disabled
+reporter gives `reportStatus: 'skipped'`. The site shows the report
+on the Agents page; it is not applied to the bank.
 
 **Endpoints** (all require the `x-worker-token` header):
 `POST /batch/create` `{questions: [{qid, question, text,
@@ -194,10 +214,11 @@ endpoints work but no tick runs — the batch simply waits.
 
 **KV write math (worst case, 40 questions/day):** creation ~1 put
 per question + 2 batch puts + 1 guard-count put per model call
-(6/question — the general-reviewer calls no model) ≈ 840 puts/day
-against the 1,000/day free cap. Under, but not by much; the token
-budget bounds the calls, and a put failure pauses the batch with a
-clear error instead of losing decisions.
+(5/question — the general-reviewer calls no model, and the reporter
+runs once per batch instead of per question) ≈ 720 puts/day against
+the 1,000/day free cap. Under, but not by much; the token budget
+bounds the calls, and a put failure pauses the batch with a clear
+error instead of losing decisions.
 
 ## Run token + rate limit
 

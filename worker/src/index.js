@@ -817,18 +817,25 @@ async function guardStatus(env) {
  * - batch:active = batchId of the batch the ticks advance, or absent.
  * - batch:<id> = batch record: {id, status, selection, qids,
  *   agentIds, provider, disabledAgents, pos:{qi,ai}, stats,
- *   stoppedReason, stoppedDay, createdAt, createdBy, finishedAt}.
+ *   stoppedReason, stoppedDay, createdAt, createdBy, finishedAt,
+ *   report, reportStatus, reportAttempts, reportError} — the report
+ *   fields are the Speedup S2 batch-end reporter: reportStatus is
+ *   'pending' until the reporter runs once at batch end, then
+ *   'done' / 'error' / 'skipped'; report holds the overall report.
  *   status: active | paused | paused-cap | paused-error | finished |
  *   stopped. Only one batch is active/paused at a time; create refuses
  *   with 409 BATCH_ACTIVE while one is resumable.
  * - batch:<id>:q:<qid> = question state: {qid, payload, decisions[],
- *   attempts{}, outcome}. payload is the question as the site sent it
+ *   attempts{}, outcome, perQuestion}. payload is the question as the site sent it
  *   (qid/question/text/originalFile/sourceType/curriculumExcerpt?/
  *   curriculumCitation?/curriculumVersion). decisions are the sanitized
  *   runAgent responses, one per agent step, each with a stable id so
  *   the site can apply them exactly once. outcome is derived when the
  *   question's agent list finishes: {needsHuman, reason,
- *   solutionVerified, finishedAt}.
+ *   solutionVerified, finishedAt}. perQuestion is the deterministic
+ *   summary (Speedup S2), derived from the decisions when the
+ *   question finishes; it is what the site applies to the bank
+ *   record, and what the batch-end report is built from.
  *
  * TICK (one agent step per cron invocation, at-least-once):
  * 1. Read the active batch; non-active statuses exit (paused-cap
@@ -839,7 +846,10 @@ async function guardStatus(env) {
  *    never burns a second call).
  * 3. Build the agent input exactly like the site's runAgentOnCurrent
  *    (same fields, excerpt to the 3 excerpt agents only, missing
- *    excerpt recorded as missing, never invented).
+ *    excerpt recorded as missing, never invented). Speedup S2: the
+ *    skeptic also gets the solver's recorded answer (solverAnswer)
+ *    so it checks the proposed answer instead of re-solving blind;
+ *    when there is none, solverAnswerMissing is sent instead.
  * 4. Call runAgent in-process (no HTTP, no token, no rate limit —
  *    one call a minute is far below it). The guard runs inside
  *    runAgent, so caps are the same single source of truth.
@@ -857,11 +867,23 @@ async function guardStatus(env) {
  *    setPipeline/reviewGateAllows the single-question flow uses, and
  *    only after human approval. A question whose outcome is
  *    needs-human waits for a human; it is never auto-approved.
+ *    Speedup S2: when a question finishes, the deterministic
+ *    per-question summary is stored with it (no reporter call per
+ *    question), and when the LAST question finishes the batch is
+ *    NOT marked finished — the next tick runs the reporter ONCE
+ *    for the whole batch (step 7) and only then finishes it.
+ * 7. (Speedup S2) When every question is done, the reporter runs
+ *    once on the compact batch summary (counts + the stored
+ *    per-question entries) and writes the overall report; cap
+ *    errors pause like a normal step, model errors retry up to 3
+ *    times, then the report is 'error' and the batch finishes
+ *    anyway — the per-question summaries are already stored.
  *
  * KV WRITE MATH (worst case, 40 questions/day): creation ~1 put per
  * question (<=500) + 2 batch puts + 1 guard-count put per model call
- * (6 model calls/question — the general-reviewer calls no model).
- * 40 questions ≈ 40 + 240 x 3 + 40 x 2 ≈ 840 puts/day against the
+ * (5 model calls/question — the general-reviewer calls no model, and
+ * the reporter runs once per batch instead of per question).
+ * 40 questions ≈ 40 + 200 x 3 + 40 x 2 + 1 ≈ 720 puts/day against the
  * 1,000/day KV free cap. Under, but not by much: the token budget
  * bounds the calls, and a put failure pauses the batch with a clear
  * error instead of losing decisions (the idempotency check in step 2
@@ -874,6 +896,12 @@ const BATCH_MAX_QUESTIONS = 500;
 const BATCH_MAX_ATTEMPTS = 3;
 const BATCH_TICK_CRON = '* * * * *';
 const BATCH_EXCERPT_AGENTS = ['solver', 'skeptic', 'source-reviewer'];
+// Speedup S2: the reporter runs ONCE per batch, at batch end — the
+// overall report is built from the compact per-question summaries,
+// not from the full decision dumps (too big for one call). Above
+// this many entries the report shows only the problem questions
+// (needs-human / unverified / changed) plus the counts.
+const BATCH_REPORT_MAX_ENTRIES = 120;
 
 function batchKey(id) { return 'batch:' + id; }
 function batchQuestionKey(id, qid) { return 'batch:' + id + ':q:' + qid; }
@@ -912,7 +940,11 @@ function batchQuestionSummary(qs) {
     needsHuman: !!(qs.outcome && qs.outcome.needsHuman),
     stepsDone: Array.isArray(qs.decisions) ? qs.decisions.length : 0,
     lastAgent: Array.isArray(qs.decisions) && qs.decisions.length ? qs.decisions[qs.decisions.length - 1].agent : null,
-    outcome: qs.outcome || null
+    outcome: qs.outcome || null,
+    // Speedup S2: the deterministic per-question summary, so the
+    // site can apply it to the bank record at sync without a
+    // reporter call per question.
+    perQuestion: qs.perQuestion || null
   };
 }
 
@@ -937,6 +969,91 @@ function batchQuestionOutcome(qs) {
   return { needsHuman: needsHuman, reason: reason, solutionVerified: solutionVerified, finishedAt: Date.now() };
 }
 
+// Speedup S2 — the deterministic per-question summary. The
+// reporter's perQuestion fields are ALL derived from the recorded
+// decisions (proposal §3): no model call is needed for them. The
+// Worker stores the entry on the question record when the question
+// finishes (the batch-end report is built from these entries, and
+// the site applies them at sync); the site derives the same fields
+// locally only as a fallback. Shape matches the reporter's
+// perQuestion schema, so the stored entry is interchangeable with
+// what the reporter would have written for this question.
+function batchPerQuestionSummary(qs) {
+  var byAgent = {};
+  (qs.decisions || []).forEach(function (d) { if (d && d.agent) byAgent[d.agent] = d; });
+  var entry = { qid: qs.qid };
+  entry.status = (qs.outcome && qs.outcome.needsHuman) ? 'needs-human' : 'in-review';
+  var cls = byAgent.classifier && byAgent.classifier.result;
+  if (cls && typeof cls === 'object') {
+    var cparts = [];
+    if (typeof cls.limb === 'string' && cls.limb) cparts.push(cls.limb);
+    if (typeof cls.chapter === 'string' && cls.chapter) cparts.push(cls.chapter);
+    if (cparts.length) entry.classification = cparts.join(' — ');
+  }
+  var src = byAgent['source-reviewer'] && byAgent['source-reviewer'].result;
+  if (src && typeof src === 'object') {
+    var sparts = [];
+    if (typeof src.sourceType === 'string' && src.sourceType) sparts.push(src.sourceType);
+    if (typeof src.originalFile === 'string' && src.originalFile) sparts.push(src.originalFile);
+    if (sparts.length) entry.source = sparts.join(' — ');
+  }
+  var sol = byAgent.solver && byAgent.solver.result;
+  var skp = byAgent.skeptic && byAgent.skeptic.result;
+  var verified = {
+    source: !!byAgent['source-reviewer'],
+    duplicate: !!byAgent['source-reviewer'],
+    curriculum: !!(sol && sol.verification === 'curriculum'),
+    wording: !!byAgent.solver
+  };
+  // Options completeness comes from the payload's option count (the
+  // site sends it with every question); when it is missing the flag
+  // is left out rather than guessed.
+  if (qs.payload && typeof qs.payload.optionCount === 'number') verified.options = qs.payload.optionCount >= 4;
+  entry.verified = verified;
+  entry.solutionConfirmed = !!(sol && sol.verified === true) && !(skp && skp.solutionVerified === false);
+  if (sol && Array.isArray(sol.changes) && sol.changes.length) entry.changes = sol.changes;
+  entry.finalStatus = entry.status;
+  return entry;
+}
+
+// Speedup S2 — the compact batch summary the reporter writes the
+// overall report from: counts + the stored per-question entries.
+// Above BATCH_REPORT_MAX_ENTRIES only the problem questions are
+// listed (needs-human / unverified / changed); the counts still
+// cover the whole batch, and `truncated` says so.
+function batchReportInput(rec, records) {
+  var entries = [];
+  var counts = { total: records.length, needsHuman: 0, solutionConfirmed: 0, withChanges: 0, errorDecisions: 0 };
+  records.forEach(function (qs) {
+    if (!qs || typeof qs !== 'object') return;
+    var e = qs.perQuestion || null;
+    if (e) {
+      entries.push(e);
+      if (e.finalStatus === 'needs-human') counts.needsHuman++;
+      if (e.solutionConfirmed === true) counts.solutionConfirmed++;
+      if (Array.isArray(e.changes) && e.changes.length) counts.withChanges++;
+    }
+    (qs.decisions || []).forEach(function (d) { if (d && d.decision === 'error') counts.errorDecisions++; });
+  });
+  var truncated = false;
+  var shown = entries;
+  if (entries.length > BATCH_REPORT_MAX_ENTRIES) {
+    truncated = true;
+    shown = entries.filter(function (e) {
+      return e.finalStatus === 'needs-human' || e.solutionConfirmed !== true || (Array.isArray(e.changes) && e.changes.length);
+    });
+  }
+  return {
+    batchId: rec.id,
+    selection: rec.selection || null,
+    curriculumVersion: rec.curriculumVersion || CURRICULUM_VERSION,
+    counts: counts,
+    truncated: truncated,
+    questions: shown,
+    stats: rec.stats || null
+  };
+}
+
 // Build one agent's input exactly like the site's runAgentOnCurrent:
 // same fields, the stored excerpt to the 3 excerpt agents only, a
 // missing excerpt recorded as missing — never invented. Speedup S1:
@@ -958,6 +1075,28 @@ function batchAgentInput(qs, agentId) {
       if (p.curriculumCitation) input.curriculumCitation = p.curriculumCitation;
     } else {
       input.curriculumExcerptMissing = true;
+    }
+  }
+  // Speedup S2: the skeptic checks the solver's proposed answer —
+  // the solver ran at stage 4, so its recorded decision is in
+  // qs.decisions by the time the skeptic tick runs. The skeptic
+  // prompt JSON-stringifies the whole input, so the field reaches
+  // the model; no prompt wording changes. When there is no solver
+  // answer to check (solver disabled or errored), the missing flag
+  // is sent instead — never invented.
+  if (agentId === 'skeptic') {
+    var solverD = null;
+    (qs.decisions || []).forEach(function (d) { if (d && d.agent === 'solver') solverD = d; });
+    if (solverD && solverD.result && typeof solverD.result === 'object') {
+      input.solverAnswer = {
+        answer: typeof solverD.result.answer === 'string' ? solverD.result.answer : null,
+        reason: typeof solverD.result.reason === 'string' ? solverD.result.reason : '',
+        verified: typeof solverD.result.verified === 'boolean' ? solverD.result.verified : null,
+        verification: typeof solverD.result.verification === 'string' ? solverD.result.verification : null,
+        curriculumRef: typeof solverD.result.curriculumRef === 'string' ? solverD.result.curriculumRef : null
+      };
+    } else {
+      input.solverAnswerMissing = true;
     }
   }
   return input;
@@ -1002,10 +1141,18 @@ async function batchTick(env) {
   if (rec.status !== 'active') return { ok: true, noop: true, reason: 'batch ' + rec.status };
   var pos = rec.pos || { qi: 0, ai: 0 };
   if (pos.qi >= rec.qids.length) {
-    rec.status = 'finished';
-    rec.finishedAt = Date.now();
-    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
-    return { ok: true, finished: true };
+    // Speedup S2: all questions are done — the reporter runs ONCE
+    // for the whole batch before it is marked finished. A terminal
+    // report state means the report already ran (or failed finally).
+    if (rec.reportStatus === 'done' || rec.reportStatus === 'error' || rec.reportStatus === 'skipped') {
+      if (rec.status !== 'finished') {
+        rec.status = 'finished';
+        rec.finishedAt = rec.finishedAt || Date.now();
+        try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+      }
+      return { ok: true, finished: true };
+    }
+    return batchTickRunReport(env, rec);
   }
   var qid = rec.qids[pos.qi];
   var agentId = rec.agentIds[pos.ai];
@@ -1034,6 +1181,27 @@ async function batchTick(env) {
     advanceBatchPos(rec);
     try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
     return { ok: true, skipped: true, qid: qid, agent: agentId, reason: 'extractor skipped in per-question pipeline' };
+  }
+  // Speedup S2: the reporter runs once per batch, at batch end —
+  // never per question. Batches created before this change may
+  // still list it: skip the step without a model call and without
+  // recording a decision. If it was the question's last step, the
+  // outcome and the deterministic per-question summary still get
+  // recorded (the question is done; only the reporter's step was
+  // skipped).
+  if (agentId === 'reporter') {
+    var repWasLast = (pos.ai + 1) >= rec.agentIds.length;
+    if (repWasLast) {
+      qs.outcome = batchQuestionOutcome(qs);
+      qs.perQuestion = batchPerQuestionSummary(qs);
+      rec.stats = rec.stats || { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 };
+      rec.stats.questionsDone++;
+      if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
+      try { await kv.put(batchQuestionKey(rec.id, qid), JSON.stringify(qs)); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    }
+    advanceBatchPos(rec);
+    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    return { ok: true, skipped: true, qid: qid, agent: agentId, reason: 'reporter runs once per batch, not per question' };
   }
   var body = { input: batchAgentInput(qs, agentId), disabledAgents: rec.disabledAgents || [] };
   if (rec.provider && rec.provider !== 'auto') body.provider = rec.provider;
@@ -1086,14 +1254,17 @@ async function batchTick(env) {
   var questionDone = (pos.ai + 1) >= rec.agentIds.length;
   if (questionDone) {
     qs.outcome = batchQuestionOutcome(qs);
+    // Speedup S2: the per-question summary is derived from the
+    // recorded decisions and stored on the question record — the
+    // reporter is no longer run per question to produce it.
+    qs.perQuestion = batchPerQuestionSummary(qs);
     rec.stats.questionsDone++;
     if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
   }
   advanceBatchPos(rec);
-  if (rec.pos.qi >= rec.qids.length) {
-    rec.status = 'finished';
-    rec.finishedAt = Date.now();
-  }
+  // Speedup S2: the batch is NOT finished when the last question
+  // ends — the reporter still has to run once (next tick), so the
+  // status stays 'active' and the tick reaches the report step.
   try {
     await kv.put(batchQuestionKey(rec.id, qid), JSON.stringify(qs));
     await batchPutRecord(env, rec);
@@ -1153,14 +1324,14 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
   var questionDone = (rec.pos.ai + 1) >= rec.agentIds.length;
   if (questionDone) {
     qs.outcome = batchQuestionOutcome(qs);
+    // Speedup S2: same deterministic summary as the success path.
+    qs.perQuestion = batchPerQuestionSummary(qs);
     rec.stats.questionsDone++;
     if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
   }
   advanceBatchPos(rec);
-  if (rec.pos.qi >= rec.qids.length) {
-    rec.status = 'finished';
-    rec.finishedAt = Date.now();
-  }
+  // Speedup S2: the batch is NOT finished when the last question
+  // ends — the reporter still has to run once (next tick).
   try {
     await kv.put(batchQuestionKey(rec.id, qs.qid), JSON.stringify(qs));
     await batchPutRecord(env, rec);
@@ -1168,6 +1339,97 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
     return { ok: false, error: 'BATCH_WRITE_FAILED' };
   }
   return { ok: true, qid: qs.qid, agent: agentId, decision: 'error', attempts: tries, questionDone: questionDone };
+}
+
+// Speedup S2 — the batch-end reporter. Runs once, when every
+// question is done, and writes the overall report. It is the only
+// reporter call in a batch: the per-question summaries it draws on
+// were already derived and stored by batchPerQuestionSummary, so
+// its input is the compact counts + entries from batchReportInput
+// (never the full decision dumps). A cap error pauses the batch
+// like a normal step; model errors retry up to 3 times, then the
+// report is 'error' and the batch finishes anyway — the
+// per-question summaries are already stored.
+async function batchTickRunReport(env, rec) {
+  var kv = guardKv(env);
+  if (!kv) return { ok: false, error: 'GUARD_STORE_UNAVAILABLE' };
+  if (rec.disabledAgents && rec.disabledAgents.indexOf('reporter') !== -1) {
+    rec.reportStatus = 'skipped';
+    rec.status = 'finished';
+    rec.finishedAt = rec.finishedAt || Date.now();
+    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    return { ok: true, finished: true, reportSkipped: true };
+  }
+  var records = [];
+  for (var i = 0; i < rec.qids.length; i++) {
+    var raw;
+    try { raw = await kv.get(batchQuestionKey(rec.id, rec.qids[i])); } catch (e) { return { ok: false, error: 'BATCH_READ_FAILED' }; }
+    if (!raw) return { ok: false, error: 'BATCH_QUESTION_MISSING', qid: rec.qids[i] };
+    try { records.push(JSON.parse(raw)); } catch (e) { return { ok: false, error: 'BATCH_QUESTION_CORRUPT', qid: rec.qids[i] }; }
+  }
+  var detail = { input: batchReportInput(rec, records), disabledAgents: rec.disabledAgents || [] };
+  if (rec.provider && rec.provider !== 'auto') detail.provider = rec.provider;
+  return batchTickReportAttempt(env, rec, detail);
+}
+
+async function batchTickReportAttempt(env, rec, detail) {
+  var agent = findAgent('reporter');
+  var out;
+  try {
+    var res = await runAgent(agent, detail, env, null);
+    out = await res.json();
+  } catch (e) {
+    return batchTickReportFailed(env, rec, 'runAgent threw: ' + (e && e.message ? e.message : String(e)));
+  }
+  if (out && out.error) {
+    if (out.error === 'PROVIDER_STOPPED' || out.error === 'DAILY_CAP_REACHED') {
+      rec.status = 'paused-cap';
+      rec.stoppedReason = out.detail || out.error;
+      rec.stoppedDay = utcDay();
+      try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+      return { ok: true, paused: true, reason: out.error };
+    }
+    if (out.error === 'GUARD_STORE_UNAVAILABLE' || out.error === 'NO_API_KEY') {
+      rec.status = 'paused-error';
+      rec.stoppedReason = out.detail || out.error;
+      rec.stoppedDay = utcDay();
+      try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+      return { ok: true, paused: true, reason: out.error };
+    }
+    return batchTickReportFailed(env, rec, out.error + (out.detail ? ': ' + out.detail : ''));
+  }
+  var reportText = out && out.result && typeof out.result.report === 'string' ? out.result.report : null;
+  if (!reportText) return batchTickReportFailed(env, rec, 'reporter returned no report');
+  rec.report = {
+    report: reportText,
+    perQuestion: Array.isArray(out.result.perQuestion) ? out.result.perQuestion : [],
+    provider: out.provider || null,
+    model: out.model || null,
+    serverMs: typeof out.serverMs === 'number' ? out.serverMs : null,
+    usage: out.usage || null,
+    ts: Date.now()
+  };
+  rec.reportStatus = 'done';
+  rec.reportError = null;
+  rec.status = 'finished';
+  rec.finishedAt = Date.now();
+  try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+  return { ok: true, finished: true, reportDone: true };
+}
+
+async function batchTickReportFailed(env, rec, message) {
+  rec.reportAttempts = (rec.reportAttempts || 0) + 1;
+  rec.reportError = message;
+  if (rec.reportAttempts >= BATCH_MAX_ATTEMPTS) {
+    // The report is lost, but the per-question summaries are
+    // already stored — finish the batch anyway, with the error
+    // recorded so the site can say so.
+    rec.reportStatus = 'error';
+    rec.status = 'finished';
+    rec.finishedAt = Date.now();
+  }
+  try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+  return { ok: true, qid: null, agent: 'reporter', decision: 'error', attempts: rec.reportAttempts, reportFailed: true };
 }
 
 /**
@@ -1407,7 +1669,7 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS } });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' } });
     } else if (request.method === 'GET' && path === '/agents') {
       res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
@@ -1507,9 +1769,14 @@ export default {
             // question — the per-question pipeline is the other 6
             // agents. (The site excludes it too; the tick below also
             // skips it defensively for batches created before this.)
+            // Speedup S2: the reporter runs ONCE per batch, at batch
+            // end — never per question (same treatment as the
+            // extractor: excluded here, skipped defensively by the
+            // tick for older batches). The per-question pipeline is
+            // now 5 agents.
             var agentIds = AGENTS.filter(function (a) { return a.enabled !== false; }).map(function (a) { return a.id; });
             var disabled = Array.isArray(bbody.disabledAgents) ? bbody.disabledAgents.filter(function (id) { return typeof id === 'string'; }) : [];
-            agentIds = agentIds.filter(function (id) { return id !== 'extractor' && disabled.indexOf(id) === -1; });
+            agentIds = agentIds.filter(function (id) { return id !== 'extractor' && id !== 'reporter' && disabled.indexOf(id) === -1; });
             if (!agentIds.length) {
               res = json({ error: 'INVALID_BATCH', problems: ['all agents are disabled — enable at least one'] }, 400);
             } else {
@@ -1528,17 +1795,24 @@ export default {
                 stoppedDay: null,
                 createdAt: Date.now(),
                 createdBy: bbody.createdBy || 'admin',
-                finishedAt: null
+                finishedAt: null,
+                // Speedup S2: the batch-end reporter state. 'pending'
+                // until the reporter runs (done / error / skipped).
+                report: null,
+                reportStatus: 'pending',
+                reportAttempts: 0,
+                reportError: null
               };
               var kv = guardKv(env);
               for (var qi = 0; qi < bbody.questions.length; qi++) {
                 var qq = bbody.questions[qi];
                 await kv.put(batchQuestionKey(batchId, qq.qid), JSON.stringify({
                   qid: qq.qid,
-                  payload: { qid: qq.qid, question: qq.question, originalFile: qq.originalFile || 'unknown', sourceType: qq.sourceType || 'unknown', curriculumExcerpt: qq.curriculumExcerpt || null, curriculumCitation: qq.curriculumCitation || null, curriculumExcerptMissing: qq.curriculumExcerptMissing === true, curriculumVersion: qq.curriculumVersion || CURRICULUM_VERSION },
+                  payload: { qid: qq.qid, question: qq.question, originalFile: qq.originalFile || 'unknown', sourceType: qq.sourceType || 'unknown', curriculumExcerpt: qq.curriculumExcerpt || null, curriculumCitation: qq.curriculumCitation || null, curriculumExcerptMissing: qq.curriculumExcerptMissing === true, curriculumVersion: qq.curriculumVersion || CURRICULUM_VERSION, optionCount: typeof qq.optionCount === 'number' ? qq.optionCount : null },
                   decisions: [],
                   attempts: {},
-                  outcome: null
+                  outcome: null,
+                  perQuestion: null
                 }));
               }
               await kv.put(batchKey(batchId), JSON.stringify(rec));
