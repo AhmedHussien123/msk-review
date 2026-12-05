@@ -73,16 +73,18 @@ then `nvidia/nemotron-3.5-lightning:free`, else the first free model
 If the list cannot be read, the documented default
 `google/gemma-4-31b-it:free` (verified free on 2026-12-04) is used.
 
-Groq model: the default is `openai/gpt-oss-120b`. `body.groqModel`
-overrides it per run (S3 measurement: per-model budget test +
-quality A/B on `openai/gpt-oss-20b` and `qwen/qwen3.8-27b`). An
-unknown id fails upstream and surfaces as `MODEL_ERROR`, the same
-as an unknown `body.openrouterModel`.
+Groq model: the Worker routes per agent — classifier and
+excerpt-grounded solver on `qwen/qwen3.8-27b` →
+`openai/gpt-oss-20b` → `openai/gpt-oss-120b` (in-Groq failover on
+5xx); solver WITHOUT a curriculum excerpt stays on
+`openai/gpt-oss-120b` only. There is no per-run model override:
+the measurement-only `body.groqModel` override was removed
+(review fixes, 2026-12-05) — it was the only bypass around the
+fabrication protection.
 
 **Speedup S3 — multi-model split (measured 2026-12-05, 20 live Groq
 calls; full record in the goal workspace,
-`s3-measurements-2026-12-05.md`):** without a `body.groqModel`
-override, the Worker routes per agent — classifier and
+`s3-measurements-2026-12-05.md`):** the Worker routes per agent — classifier and
 excerpt-grounded solver on `qwen/qwen3.8-27b` → `openai/gpt-oss-20b`
 → `openai/gpt-oss-120b` (in-Groq failover on 5xx); solver WITHOUT a
 curriculum excerpt stays on `openai/gpt-oss-120b` only (the smaller
