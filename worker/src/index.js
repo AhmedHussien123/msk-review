@@ -20,9 +20,10 @@
  * secrets env.GROQ_API_KEY / env.OPENROUTER_API_KEY only — the site
  * never holds them, and no key is ever logged or returned.
  *
- * Multi-key rotation (2026-12-05): Groq and Gemini each take up to
- * three keys — slot 0 is the original secret, slots 1-2 are the
- * _2 / _3 secrets the team sent. Calls rotate across the configured
+ * Multi-key rotation (2026-12-05, extended to 20 slots 2026-12-05):
+ * Groq and Gemini each take up to 20 keys — slot 0 is the original
+ * secret, slots 1-19 are the _2 ... _20 secrets the team sent. Calls
+ * rotate across the configured
  * keys in round-robin order (the start slot advances by one per
  * call, derived from the guard counts — no extra KV write); a key
  * that is rate-limited (429) or over its daily cap is skipped and
@@ -254,7 +255,7 @@ async function callGemini(apiKey, prompt) {
  * Groq (verified 2026-12-04, console.groq.com/docs/rate-limits):
  * model openai/gpt-oss-120b, free tier 30 RPM / 1,000 RPD / 8,000 TPM /
  * 200,000 TPD, limits per organization. Keys: env.GROQ_API_KEY /
- * GROQ_API_KEY_2 / GROQ_API_KEY_3 (multi-key rotation, 2026-12-05 —
+ * GROQ_API_KEY_2 ... GROQ_API_KEY_20 (multi-key rotation, 2026-12-05 —
  * round-robin, failover on 429/cap; caps are PER KEY per model).
  * 200,000 TPD is the shared token cap across all keys and models
  * (per-key TPD unverified — see the guard section).
@@ -714,12 +715,12 @@ const PROMPTS = {
 /**
  * Key resolution + multi-key rotation (2026-12-05). Each provider
  * keeps a LIST of key slots, not one key:
- * - Groq: env GROQ_API_KEY (slot 0), GROQ_API_KEY_2 (slot 1),
- *   GROQ_API_KEY_3 (slot 2) — Worker secrets only, no body/header
- *   override (the site never holds these keys).
+ * - Groq: env GROQ_API_KEY (slot 0) through GROQ_API_KEY_20
+ *   (slot 19) — Worker secrets only, no body/header override (the
+ *   site never holds these keys).
  * - Gemini: the caller-supplied key first (request body apiKey, then
- *   the x-gemini-key header), then the env secrets GEMINI_API_KEY,
- *   GEMINI_API_KEY_2, GEMINI_API_KEY_3. The caller key takes slot 0
+ *   the x-gemini-key header), then the env secrets GEMINI_API_KEY
+ *   through GEMINI_API_KEY_20. The caller key takes slot 0
  *   (the long-standing precedence — caller wins over the env slot-0
  *   secret) unless it equals one of the env secrets, in which case
  *   it keeps that secret's slot, so one physical key never gets two
@@ -733,8 +734,17 @@ const PROMPTS = {
  * argument. No key value is ever logged or returned — traces carry
  * only the slot number (keySlot).
  */
-const GROQ_KEY_ENVS = ['GROQ_API_KEY', 'GROQ_API_KEY_2', 'GROQ_API_KEY_3'];
-const GEMINI_KEY_ENVS = ['GEMINI_API_KEY', 'GEMINI_API_KEY_2', 'GEMINI_API_KEY_3'];
+// Up to 20 key slots per provider (slots 0-19): the base secret plus
+// _2 ... _20. Only configured slots are used — a missing secret is
+// simply skipped, never an error.
+const MAX_KEY_SLOTS = 20;
+function keyEnvNames(base) {
+  var names = [base];
+  for (var i = 2; i <= MAX_KEY_SLOTS; i++) names.push(base + '_' + i);
+  return names;
+}
+const GROQ_KEY_ENVS = keyEnvNames('GROQ_API_KEY');
+const GEMINI_KEY_ENVS = keyEnvNames('GEMINI_API_KEY');
 
 function callerGeminiKey(body, request) {
   if (body && body.apiKey) return body.apiKey;
@@ -742,7 +752,7 @@ function callerGeminiKey(body, request) {
   return headerKey || '';
 }
 
-// Env secrets as {slot, key}, slot = the env position (0, 1, 2).
+// Env secrets as {slot, key}, slot = the env position (0..19).
 // Unconfigured slots are absent; a value pasted twice counts once.
 function envKeySlots(env, names) {
   var slots = [];
@@ -879,7 +889,7 @@ function checkRateLimit(request) {
  *   guard:cap:groq:<120b|20b|qwen>.
  * - Multi-key rotation (2026-12-05): counts and caps are PER KEY
  *   SLOT as well. Slot 0 keeps the legacy keys above (today's
- *   counts carry over a deploy); slots 1-2 use
+ *   counts carry over a deploy); slots 1-19 use
  *   guard:count:groq:key<N>:<model>:<day> /
  *   guard:count:<provider>:key<N>:<day> and the matching cap keys
  *   (N = slot + 1, so key 2 is the _2 secret). Each Groq key gets
@@ -889,7 +899,7 @@ function checkRateLimit(request) {
  *   2026-12-05). The Groq token cap does NOT multiply: it stays
  *   SHARED at 200,000/day across all keys and models (TPD per-key
  *   is unverified — Groq answers no TPD header — so never claim
- *   per-key token budgets or 3-4x questions/day as fact).
+ *   per-key token budgets or 20x questions/day as fact).
  *
  * Defaults are the free-tier daily request caps (verified 2026-12-04):
  * Gemini 20/day, Groq 1,000/day, OpenRouter 50/day. All three
@@ -931,8 +941,8 @@ function guardCountKey(provider, day, modelKey, slot) {
   // The legacy key guard:count:groq:<day> is no longer written.
   // Multi-key rotation: counts are PER KEY SLOT as well. Slot 0
   // keeps the legacy key (today's counts carry over a deploy);
-  // slots 1-2 get their own keys. A slot is the env position of
-  // the key (0 = the original secret, 1 = _2, 2 = _3).
+  // slots 1-19 get their own keys. A slot is the env position of
+  // the key (0 = the original secret, 1 = _2, ..., 19 = _20).
   slot = slot || 0;
   if (provider === 'groq' && modelKey) {
     if (slot === 0) return 'guard:count:groq:' + modelKey + ':' + day;
@@ -1173,11 +1183,14 @@ async function guardStatus(env) {
  * - ONE agent step per tick fits: ~10 subrequests (guard gets +
  *   count put + token put + 2 batch puts + 1 model fetch), ~2-4 ms
  *   CPU — a full 3-model Groq failover chain is ~30 subrequests,
- *   still under the 50 cap; with multi-key rotation (3 keys) the
- *   worst case is 3 models x 3 keys x ~5 subrequests + 2 batch
- *   puts ≈ 47, still under the cap but tight — and only when every
- *   model fails on every key. The common path (the first key
- *   answers) is unchanged at ~10 subrequests. At the 1-minute
+ *   still under the 50 cap; with multi-key rotation (up to 20 keys)
+ *   the worst case is 3 models x 20 keys x ~5 subrequests ≈ 300 —
+ *   far OVER the cap, so a tick where every model fails on every key
+ *   dies on the subrequest limit instead of pausing cleanly. That
+ *   needs every key to fail at once; the common path (the first key
+ *   answers) is unchanged at ~10 subrequests, and guard-blocked
+ *   attempts are cheap (no model fetch). If the team ever configures
+ *   many keys, bound the failover attempts per request. At the 1-minute
  *   cron cadence that is 60 steps/hour — far more than the Groq token
  *   budget allows anyway (25-40 questions/day = 150-280 steps/day),
  *   so the cron pace is never the bottleneck; the budget is.
@@ -2361,7 +2374,7 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, sharedTokenCap: GROQ_SHARED_TOKEN_CAP, tokenCapNote: 'TPD per-model is unverified (no TPD header) — the token cap is shared across Groq models and keys (conservative). Only the 3x request budget (RPD per-model, measured 2026-12-05) is verified.' }, rotation: { groqKeys: groqKeyList(env).length, geminiKeys: envGeminiKeyList(env).length, perKeyRequestCap: { groqPerModel: GROQ_REQUEST_CAP_PER_MODEL, gemini: DAILY_CAPS.gemini }, tokenCapNote: 'Groq token cap stays SHARED 200,000/day across all keys and models (TPD per-key unverified) — the request caps multiply per key, the token cap does not.' } });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, sharedTokenCap: GROQ_SHARED_TOKEN_CAP, tokenCapNote: 'TPD per-model is unverified (no TPD header) — the token cap is shared across Groq models and keys (conservative). Only the per-key request budget (RPD per-model, measured 2026-12-05) is verified — the total scales with the number of configured keys.' }, rotation: { groqKeys: groqKeyList(env).length, geminiKeys: envGeminiKeyList(env).length, perKeyRequestCap: { groqPerModel: GROQ_REQUEST_CAP_PER_MODEL, gemini: DAILY_CAPS.gemini }, tokenCapNote: 'Groq token cap stays SHARED 200,000/day across all keys and models (TPD per-key unverified) — the request caps multiply per key, the token cap does not.' } });
     } else if (request.method === 'GET' && path === '/agents') {
       res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini, keys: envGeminiKeyList(env).length, perKeyDailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq, dailyCapPerModel: true, keys: groqKeyList(env).length, perKeyDailyCap: GROQ_REQUEST_CAP_PER_MODEL, models: GROQ_MODEL_KEYS.map(function (k) { return { key: k, model: GROQ_MODELS[k], dailyCap: GROQ_REQUEST_CAP_PER_MODEL }; }), sharedTokenCap: GROQ_SHARED_TOKEN_CAP }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
@@ -2415,8 +2428,8 @@ export default {
         res = json({ ok: true, provider: gbody.provider, stopped: false });
       } else if (gbody.provider === 'groq' && gbody.model !== undefined && gbody.model !== null && GROQ_MODEL_KEYS.indexOf(gbody.model) === -1) {
         res = json({ error: 'INVALID_MODEL', detail: 'model must be one of: ' + GROQ_MODEL_KEYS.join(', ') }, 400);
-      } else if (gbody.key !== undefined && gbody.key !== null && (typeof gbody.key !== 'number' || Math.floor(gbody.key) !== gbody.key || gbody.key < 1 || gbody.key > 3 || (gbody.provider === 'openrouter' && gbody.key !== 1))) {
-        res = json({ error: 'INVALID_KEY', detail: 'key must be 1, 2 or 3 (1 = the original secret, 2 = _2, 3 = _3); openrouter has one key, so key must be 1.' }, 400);
+      } else if (gbody.key !== undefined && gbody.key !== null && (typeof gbody.key !== 'number' || Math.floor(gbody.key) !== gbody.key || gbody.key < 1 || gbody.key > MAX_KEY_SLOTS || (gbody.provider === 'openrouter' && gbody.key !== 1))) {
+        res = json({ error: 'INVALID_KEY', detail: 'key must be 1..' + MAX_KEY_SLOTS + ' (1 = the original secret, 2 = _2, ' + MAX_KEY_SLOTS + ' = _' + MAX_KEY_SLOTS + '); openrouter has one key, so key must be 1.' }, 400);
       } else {
         // /guard/cap: body {provider, cap, model?, key?} — cap is an
         // integer >= 0 (0 blocks the provider entirely); cap null
@@ -2424,7 +2437,7 @@ export default {
         // is PER MODEL (Speedup S3 — RPD is per-model, measured
         // 2026-12-05): without `model` it sets all three models'
         // caps; with `model` ('120b' | '20b' | 'qwen') it sets one
-        // model's cap. Multi-key rotation: `key` (1, 2 or 3) scopes
+        // model's cap. Multi-key rotation: `key` (1..20) scopes
         // the override to one key slot (1 = the original secret);
         // without `key` it sets slot 0, exactly as before rotation.
         var capSlot = (typeof gbody.key === 'number') ? gbody.key - 1 : 0;
