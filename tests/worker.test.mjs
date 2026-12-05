@@ -847,6 +847,31 @@ check('disabled reporter batch has reportStatus skipped', c.status === 200 && c.
 c = await callWorker({ method: 'GET', path: '/', env: s2Env });
 check('GET / reports the batch-end reporter', c.status === 200 && c.json && c.json.batch && c.json.batch.reporter === 'once per batch, at batch end (not per question)', JSON.stringify(c.json && c.json.batch));
 
+// 16. Groq model override (S3 prerequisite): body.groqModel wins,
+// default stays openai/gpt-oss-120b, unknown id fails upstream as
+// MODEL_ERROR — the same handling as an unknown openrouterModel
+// (no validation in the Worker; the upstream error surfaces).
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+seenUrls.length = 0;
+seenBodies.length = 0;
+r = await runSolver({ ip: '127.0.0.16', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'openai/gpt-oss-20b', input: { question: 'Q?' } } });
+check('body.groqModel overrides the default model', r.status === 200 && r.json.model === 'openai/gpt-oss-20b', String(r.json.model));
+check('groqModel override is the model actually sent to Groq', seenBodies.some((b) => { try { return JSON.parse(b).model === 'openai/gpt-oss-20b'; } catch (e) { return false; } }), seenBodies.join(' | ').slice(0, 300));
+r = await runSolver({ ip: '127.0.0.16', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('groqModel absent keeps the default openai/gpt-oss-120b', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', String(r.json.model));
+fetchBehaviour = (url, init) => {
+  if (String(url).indexOf('api.groq.com') !== -1) {
+    var sentModel = null;
+    try { sentModel = JSON.parse(String((init && init.body) || '{}')).model; } catch (e) { sentModel = null; }
+    if (sentModel === 'openai/not-a-model') return new Response(JSON.stringify({ error: { message: 'model not found', type: 'invalid_request_error' } }), { status: 404, headers: { 'content-type': 'application/json' } });
+    return openAiOk();
+  }
+  return geminiOk();
+};
+r = await runSolver({ ip: '127.0.0.16', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'openai/not-a-model', input: { question: 'Q?' } } });
+check('unknown groqModel fails upstream as MODEL_ERROR, like an unknown openrouterModel', r.status === 502 && r.json.error === 'MODEL_ERROR', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
+fetchBehaviour = null;
+
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);
