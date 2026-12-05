@@ -563,12 +563,14 @@ check('second create while a batch is active returns 409 BATCH_ACTIVE', c.status
 c = await batchStatus();
 check('batch status shows the active batch with 2 question summaries', c.status === 200 && c.json && c.json.batch && c.json.batch.id === batchId && c.json.questions.length === 2 && c.json.batch.status === 'active', 'status=' + c.status);
 
-// Tick 1: extractor on BATCH-001 — one model call, one step recorded.
+// Tick 1: classifier on BATCH-001 — one model call, one step recorded.
+// (Speedup S1: the extractor runs at PDF import, never per question,
+// so the batch starts at the classifier.)
 seenUrls.length = 0;
 let t = await tickBatch();
-check('tick 1 runs the extractor on BATCH-001 (one model call)', t && t.ok === true && t.qid === 'BATCH-001' && t.agent === 'extractor' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 1, JSON.stringify(t));
+check('tick 1 runs the classifier on BATCH-001 (one model call)', t && t.ok === true && t.qid === 'BATCH-001' && t.agent === 'classifier' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 1, JSON.stringify(t));
 let rec = await batchRecord();
-check('position advanced to the classifier after tick 1', !!rec && rec.pos.qi === 0 && rec.pos.ai === 1 && rec.stats.stepsDone === 1, JSON.stringify(rec && rec.pos));
+check('position advanced to the source-reviewer after tick 1', !!rec && rec.pos.qi === 0 && rec.pos.ai === 1 && rec.stats.stepsDone === 1, JSON.stringify(rec && rec.pos));
 
 // Idempotent resume: rewind the position to the recorded step — the
 // tick must skip it WITHOUT a second model call.
@@ -599,17 +601,17 @@ rec.stoppedDay = '2000-01-01';
 await batchKv.put('batch:' + batchId, JSON.stringify(rec));
 seenUrls.length = 0;
 t = await tickBatch();
-check('next-day tick auto-resumes and runs the pending classifier once', t && t.ok === true && t.qid === 'BATCH-001' && t.agent === 'classifier' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 1, JSON.stringify(t));
+check('next-day tick auto-resumes and runs the pending source-reviewer once', t && t.ok === true && t.qid === 'BATCH-001' && t.agent === 'source-reviewer' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 1, JSON.stringify(t));
 
-// Finish BATCH-001: the solver (4th model call) returns verified:false,
+// Finish BATCH-001: the solver (3rd model call) returns verified:false,
 // so the question must route to a human — while the general-reviewer
 // brief (decision 'human' by design) must NOT count toward that.
 let modelCalls = 0;
 fetchBehaviour = (url) => {
   modelCalls++;
-  // 2nd model call after this point is the solver (source-reviewer is
-  // 1st, skeptic 3rd, reporter 4th; the general-reviewer calls no model).
-  if (modelCalls === 2) return geminiText('{"answer":"B","reason":"excerpt does not support it","verified":false,"confidence":90}');
+  // 1st model call after this point is the solver (skeptic 2nd,
+  // reporter 3rd; the general-reviewer calls no model).
+  if (modelCalls === 1) return geminiText('{"answer":"B","reason":"excerpt does not support it","verified":false,"confidence":90}');
   return geminiOk();
 };
 seenBodies.length = 0;
@@ -617,7 +619,7 @@ for (let i = 0; i < 5; i++) { t = await tickBatch(); }
 fetchBehaviour = null;
 c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
 const q1 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-001');
-check('BATCH-001 finished with needsHuman (solver verified:false)', !!q1 && !!q1.outcome && q1.outcome.needsHuman === true && q1.decisions.length === 7, JSON.stringify(q1 && { outcome: q1.outcome, steps: q1.decisions.length }));
+check('BATCH-001 finished with needsHuman (solver verified:false)', !!q1 && !!q1.outcome && q1.outcome.needsHuman === true && q1.decisions.length === 6, JSON.stringify(q1 && { outcome: q1.outcome, steps: q1.decisions.length }));
 check('solver decision carries verified:false in its result', !!q1 && (q1.decisions || []).some((d) => d.agent === 'solver' && d.result && d.result.verified === false), '');
 check('solver call carried the stored excerpt + citation', seenBodies.join('\n').indexOf('Supraspinatus initiates abduction from 0 to 18 degrees.') !== -1 && seenBodies.join('\n').indexOf('Upper limb تجميعات.pdf p3') !== -1, '');
 check('reporter decision is recorded with the question', !!q1 && (q1.decisions || []).some((d) => d.agent === 'reporter'), '');
@@ -625,10 +627,10 @@ check('reporter decision is recorded with the question', !!q1 && (q1.decisions |
 // Finish BATCH-002 (no excerpt): all-ok decisions — the only 'human'
 // is the general-reviewer brief, which must NOT route it to a human.
 seenBodies.length = 0;
-for (let i = 0; i < 7; i++) { t = await tickBatch(); }
+for (let i = 0; i < 6; i++) { t = await tickBatch(); }
 c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
 const q2 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-002');
-check('BATCH-002 finished clean (general-reviewer brief does not route to a human)', !!q2 && !!q2.outcome && q2.outcome.needsHuman === false && q2.decisions.length === 7, JSON.stringify(q2 && { outcome: q2.outcome, steps: q2.decisions.length }));
+check('BATCH-002 finished clean (general-reviewer brief does not route to a human)', !!q2 && !!q2.outcome && q2.outcome.needsHuman === false && q2.decisions.length === 6, JSON.stringify(q2 && { outcome: q2.outcome, steps: q2.decisions.length }));
 check('solver call for the excerpt-less question carries the none-attached note', seenBodies.join('\n').indexOf('Curriculum reference: none attached') !== -1, '');
 c = await batchStatus();
 check('batch finished: 2 questions done, 1 needs-human', c.status === 200 && c.json && c.json.batch.status === 'finished' && c.json.batch.stats.questionsDone === 2 && c.json.batch.stats.questionsNeedsHuman === 1, JSON.stringify(c.json && c.json.batch && { status: c.json.batch.status, stats: c.json.batch.stats }));
@@ -666,11 +668,65 @@ check('3rd failure records an error decision and advances', t && t.ok === true &
 fetchBehaviour = null;
 c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
 const qe = c.json && c.json.questions && c.json.questions[0];
-check('error decision is stored with the 3-times reason', !!qe && (qe.decisions || []).some((d) => d.agent === 'extractor' && d.decision === 'error' && (d.reason || '').indexOf('3 times') !== -1), JSON.stringify(qe && qe.decisions && qe.decisions[0]));
+check('error decision is stored with the 3-times reason', !!qe && (qe.decisions || []).some((d) => d.agent === 'classifier' && d.decision === 'error' && (d.reason || '').indexOf('3 times') !== -1), JSON.stringify(qe && qe.decisions && qe.decisions[0]));
 
 c = await callWorker({ method: 'GET', path: '/', env: batchEnv });
 check('GET / reports the batch tick (one agent step per cron tick)', c.status === 200 && c.json && c.json.batch && c.json.batch.tick === 'one agent step per cron tick' && c.json.batch.cron === '* * * * *', JSON.stringify(c.json && c.json.batch));
 check('wrangler.toml declares the 1-minute cron trigger', fs.readFileSync(path.join(root, 'worker', 'wrangler.toml'), 'utf8').indexOf('crons = ["* * * * *"]') !== -1, '');
+
+// 14. Speedup S1: cache instrumentation + extractor skip + text dedup.
+//     Groq answers prompt_tokens_details.cached_tokens and
+//     x-ratelimit-* headers; the run trace must surface both, and the
+//     per-question pipeline must not run the extractor or send the
+//     question text twice.
+function openAiTextCached(text, cached) {
+  return new Response(JSON.stringify({ choices: [{ message: { content: text } }], usage: { prompt_tokens: 1000, completion_tokens: 200, total_tokens: 1200, prompt_tokens_details: { cached_tokens: cached } } }), { status: 200, headers: { 'content-type': 'application/json', 'x-ratelimit-limit-requests': '30', 'x-ratelimit-remaining-requests': '27', 'x-ratelimit-limit-tokens': '8000', 'x-ratelimit-remaining-tokens': '6200' } });
+}
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1
+  ? openAiTextCached('{"answer":"A","reason":"ok","verified":true,"confidence":90}', 780)
+  : geminiOk();
+r = await runSolver({ ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('groq run surfaces usage.cached from prompt_tokens_details', r.status === 200 && r.json.usage && r.json.usage.cached === 780 && r.json.usage.prompt === 1000 && r.json.usage.total === 1200, 'status=' + r.status + ' ' + JSON.stringify(r.json.usage));
+check('groq run surfaces the rate-limit headers in rateLimit', r.status === 200 && r.json.rateLimit && r.json.rateLimit.limitRequests === 30 && r.json.rateLimit.remainingRequests === 27 && r.json.rateLimit.limitTokens === 8000 && r.json.rateLimit.remainingTokens === 6200, JSON.stringify(r.json.rateLimit));
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiText('{"answer":"A","reason":"ok","verified":true,"confidence":90}') : geminiOk();
+r = await runSolver({ ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('groq run without cache details or headers reads cached null + rateLimit nulls', r.status === 200 && r.json.usage && r.json.usage.cached === null && r.json.rateLimit && r.json.rateLimit.remainingRequests === null && r.json.rateLimit.remainingTokens === null, JSON.stringify({ usage: r.json.usage, rateLimit: r.json.rateLimit }));
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1
+  ? openAiTextCached('{"answer":"A","reason":"ok","verified":true,"confidence":90}', 780)
+  : geminiText('{"answer":"A","reason":"ok","verified":true,"confidence":90}');
+r = await runSolver({ ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123', GROQ_API_KEY: 'groq-key-1' }, body: { crosscheck: true, input: { question: 'Q?' } } });
+check('cross-check groq leg carries usage.cached + rateLimit', r.status === 200 && r.json.crosscheck && r.json.crosscheck.runs[1] && r.json.crosscheck.runs[1].usage && r.json.crosscheck.runs[1].usage.cached === 780 && r.json.crosscheck.runs[1].rateLimit && r.json.crosscheck.runs[1].rateLimit.remainingRequests === 27, JSON.stringify(r.json.crosscheck && r.json.crosscheck.runs[1]));
+fetchBehaviour = null;
+
+// Batch dedup + extractor skip, on a fresh KV so the finished
+// section-13 batches do not interfere.
+const s1Kv = mockKv();
+const s1Env = { MSK_GUARD_KV: s1Kv, GEMINI_API_KEY: 'env-key-123' };
+const s1Tick = () => worker.scheduled({ cron: '* * * * *' }, s1Env, {});
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [{ qid: 'BATCH-NOTEXT', question: 'BATCH-NOTEXT\nQ?' }], selection: { rule: 'all-eligible' } }, env: s1Env });
+check('batch create accepts a question without text (extractor never runs in batches)', c.status === 200 && c.json && c.json.ok === true, 'status=' + c.status + ' ' + JSON.stringify(c.json));
+c = await callWorker({ method: 'POST', path: '/batch/stop', body: {}, env: s1Env });
+check('stop clears the no-text batch for the next create', c.status === 200 && c.json && c.json.status === 'stopped', JSON.stringify(c.json));
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: s1Env });
+check('create for the dedup batch succeeds', c.status === 200 && c.json && c.json.ok === true && JSON.stringify(c.json.agents) === JSON.stringify(['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter']), JSON.stringify(c.json && c.json.agents));
+seenBodies.length = 0;
+t = await s1Tick();
+check('dedup batch tick 1 runs the classifier, not the extractor', t && t.ok === true && t.agent === 'classifier', JSON.stringify(t));
+t = await s1Tick();
+t = await s1Tick();
+const solverBody = seenBodies.find((b) => b.indexOf('You are the Solver') !== -1) || '';
+const stemCount = solverBody.split('Which muscle initiates shoulder abduction?').length - 1;
+check('solver prompt in a batch carries the question stem exactly once (no text duplication)', stemCount === 1, 'count=' + stemCount);
+// Defensive skip: a batch created before S1 may still list the
+// extractor — the tick must skip it without a model call.
+let s1Rec = JSON.parse(await s1Kv.get('batch:' + (await s1Kv.get('batch:active'))));
+s1Rec.agentIds = ['extractor'].concat(s1Rec.agentIds);
+s1Rec.pos = { qi: 0, ai: 0 };
+await s1Kv.put('batch:' + s1Rec.id, JSON.stringify(s1Rec));
+seenUrls.length = 0;
+t = await s1Tick();
+s1Rec = JSON.parse(await s1Kv.get('batch:' + s1Rec.id));
+check('tick skips a listed extractor step without a model call', t && t.ok === true && t.skipped === true && t.agent === 'extractor' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 0 && s1Rec.pos.ai === 1, JSON.stringify(t) + ' pos=' + JSON.stringify(s1Rec.pos));
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');

@@ -1427,7 +1427,7 @@
   function getWorkerToken() { try { return localStorage.getItem(WORKER_TOKEN_KEY) || ''; } catch (e) { return ''; } }
   function setWorkerToken(v) { try { if (v) localStorage.setItem(WORKER_TOKEN_KEY, v); else localStorage.removeItem(WORKER_TOKEN_KEY); } catch (e) {} }
   var workerStatusChecked = false;
-  var workerRunning = null; // agent id currently running, or null
+  var workerRunning = {}; // agent ids currently running (parallel waves run up to 3 at once)
   var PIPELINE_STAGES = [
     { id: 'extracted', label: 'استخراج' },
     { id: 'classified', label: 'تصنيف' },
@@ -1738,7 +1738,7 @@
       return workerStatus;
     });
   }
-  function runAgentOnCurrent(agentId) {
+  function runAgentOnCurrent(agentId, runOpts) {
     var a = AGENTS_UI.find(function (x) { return x.id === agentId; });
     if (!a) return Promise.resolve(false);
     if (!canDo('agents')) { toast('تشغيل الوكلاء للأدمن بس.'); return Promise.resolve(false); }
@@ -1746,7 +1746,12 @@
     var selProvider = getRunProvider();
     if (selProvider !== 'auto' && isGuardStopped(selProvider)) { toast('مصدر ' + PROVIDER_LABEL[selProvider] + ' موقوف من حارس التكلفة — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
     if (spendCapBlocks()) { toast('حد الإنفاق اليومي اتعدّى ($' + getSpendCap().toFixed(4) + ') — التشغيل واقف لحد بكره.'); return Promise.resolve(false); }
-    if (workerRunning) { toast('في وكيل شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
+    // Speedup S1: parallel waves run up to 3 agents at once, so the
+    // running guard is per agent, not one global flag. A manual run
+    // still waits for any running agent; a pipeline wave (fromPipeline)
+    // skips that check — its own wave cap is what bounds concurrency.
+    if (workerRunning[agentId]) { toast('الوكيل ده شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
+    if (!(runOpts && runOpts.fromPipeline) && Object.keys(workerRunning).length) { toast('في وكيل شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
     var list = filteredQuestions();
     var q = list[currentIndex] || null;
     if (!q) { setWorkerStatus('error', 'مفيش سؤال حالي — افتح شاشة المراجعة واختار سؤال الأول.'); return Promise.resolve(false); }
@@ -1754,11 +1759,17 @@
     if (!f) { setWorkerStatus('error', 'المتصفح ده مش بيدعم fetch — مش هينفع يكلم الـ Worker.'); return Promise.resolve(false); }
     var wtoken = getWorkerToken();
     if (!wtoken) { setWorkerStatus('error', 'دخّل رمز تشغيل الوكلاء الأول من شاشة الوكلاء (الرمز بيتاخد من الأدمن وبيتحفظ على الجهاز ده بس).'); renderAgents(); return Promise.resolve(false); }
-    workerRunning = agentId;
+    workerRunning[agentId] = true;
     setWorkerStatus('checking', 'جارٍ تشغيل ' + a.name + ' على ' + q.qid + '…');
     renderAgents();
     var optText = ['A', 'B', 'C', 'D', 'E', 'F'].map(function (k) { return q['option' + k] ? k + ') ' + q['option' + k] : ''; }).filter(function (s) { return !!s; }).join('\n');
-    var input = { qid: q.qid, question: q.qid + '\n' + (q.question || '') + (optText ? '\n' + optText : ''), text: (q.question || '') + (optText ? '\n' + optText : '') };
+    // Speedup S1: the Worker JSON-stringifies the whole input into the
+    // solver/skeptic/source-reviewer/reporter prompts, so sending the
+    // question text twice (question + text) doubles ~130 tokens per
+    // call. `text` is sent ONLY to the extractor — it is the one agent
+    // that reads input.text.
+    var input = { qid: q.qid, question: q.qid + '\n' + (q.question || '') + (optText ? '\n' + optText : '') };
+    if (agentId === 'extractor') input.text = (q.question || '') + (optText ? '\n' + optText : '');
     // Source metadata (decision 6): the site passes the original file +
     // the source type with every question, so the agents can identify
     // the source instead of guessing it. sourceType is not a bank field
@@ -1792,7 +1803,7 @@
     try { p = f.call(window, WORKER_URL + '/run/' + agentId, opts); }
     catch (e) {
       if (timer) clearTimeout(timer);
-      workerRunning = null;
+      delete workerRunning[agentId];
       setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(e, null, 0));
       recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(e, null, 0), curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
       renderAgents();
@@ -1802,12 +1813,12 @@
       if (timer) clearTimeout(timer);
       return res.json().then(function (data) { return { res: res, data: data }; }, function () { return { res: res, data: null }; });
     }).then(function (out) {
-      workerRunning = null;
+      delete workerRunning[agentId];
       var data = out.data;
       if (!out.res.ok || (data && data.error)) {
         var errText = workerErrorText(null, data, out.res.status);
         setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + errText);
-        recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: errText, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
+        recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: errText, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, rateLimit: data && data.rateLimit, curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
         renderAgents();
         return false;
       }
@@ -1823,12 +1834,12 @@
       } else {
         setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
       }
-      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', result: data && data.result, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, crosscheck: data && data.crosscheck, curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
+      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', result: data && data.result, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, rateLimit: data && data.rateLimit, crosscheck: data && data.crosscheck, curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
       renderAgents();
       return true;
     }).catch(function (err) {
       if (timer) clearTimeout(timer);
-      workerRunning = null;
+      delete workerRunning[agentId];
       setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(err, null, 0));
       recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(err, null, 0), curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
       renderAgents();
@@ -1836,32 +1847,80 @@
     });
   }
   /* ---------- spaced pipeline run (agents page) ----------
-   * Runs the 7 agents on the current question one after another with
-   * a 13s gap between starts — the Gemini free tier allows 5
-   * generate_content requests/min/model, so firing all 7 at once
-   * 429s the last one (that is exactly what happened to the Reporter
-   * on ARM-001). Skips emergency-stopped agents; stops the chain if
-   * the picked source is stopped (Worker guard) or the daily spend
-   * cap is hit. */
+   * Runs the agents on the current question. The extractor is NOT in
+   * the per-question pipeline (Speedup S1): it runs at PDF import,
+   * and re-extracting an existing question adds ~1,100 tokens for
+   * nothing. It stays manually runnable from its card.
+   *
+   * Pacing is provider-aware (Speedup S1): Gemini's free tier allows
+   * 5 generate_content requests/min/model, so Gemini (and 'auto',
+   * which tries Gemini first) still runs one agent at a time with a
+   * 13s gap between starts — firing all 7 at once 429s the last one
+   * (that is exactly what happened to the Reporter on ARM-001). On
+   * Groq/OpenRouter the agents run in parallel waves of up to 3 with
+   * a 2s gap between waves (measured 2.6x faster, 5.7s -> 2.2s, same
+   * tokens). NEVER 6 at once: 6 calls in ~6s returned 502 on Groq
+   * (8,000 TPM minute cap), so waves stay 2-3.
+   *
+   * Wave order keeps the pipeline stages in order: stages 2-4
+   * (classifier, source-reviewer, solver) share one wave, then the
+   * skeptic alone, then the general-reviewer, then the reporter
+   * alone last — the reporter needs every prior decision for its
+   * per-question summary, and the review gate needs the stage to be
+   * 'review' before the reporter may set 'reported'. Skips
+   * emergency-stopped agents; stops the chain if the picked source
+   * is stopped (Worker guard) or the daily spend cap is hit. */
   var pipelineRunning = false;
+  function pipelineWaves(ids) {
+    // Stage groups in pipeline order; the early stages share one wave
+    // (at most 3 agents), the later stages run alone so the pipeline
+    // stage never lands out of order.
+    var early = [];
+    var later = { 5: [], 6: [], 7: [] };
+    ids.forEach(function (id) {
+      var a = AGENTS_UI.find(function (x) { return x.id === id; });
+      if (!a) return;
+      if (a.stage >= 2 && a.stage <= 4) early.push(id);
+      else if (later[a.stage]) later[a.stage].push(id);
+    });
+    var waves = [];
+    for (var i = 0; i < early.length; i += 3) waves.push(early.slice(i, i + 3));
+    [5, 6, 7].forEach(function (st) { if (later[st].length) waves.push(later[st]); });
+    return waves;
+  }
+  function pipelineGapMs(provider) {
+    // 2s between wave starts on Groq/OpenRouter; 13s between starts
+    // on Gemini (and 'auto', which tries Gemini first).
+    return (provider === 'groq' || provider === 'openrouter') ? 2000 : 13000;
+  }
+  function pipelinePlan(provider, ids) {
+    // The plan the pipeline run actually follows: waves + gap. The
+    // parallel path is Groq/OpenRouter only; Gemini and 'auto' stay
+    // one agent at a time.
+    var parallel = provider === 'groq' || provider === 'openrouter';
+    return { parallel: parallel, gapMs: pipelineGapMs(provider), waves: parallel ? pipelineWaves(ids) : ids.map(function (id) { return [id]; }) };
+  }
   function runPipelineOnCurrent() {
     if (!canDo('agents')) { toast('تشغيل الوكلاء للأدمن بس.'); return Promise.resolve(false); }
     if (pipelineRunning) { toast('خط الإنتاج شغال دلوقتي — استنى يخلص.'); return Promise.resolve(false); }
     if (getRunProvider() !== 'auto' && isGuardStopped(getRunProvider())) { toast('مصدر ' + PROVIDER_LABEL[getRunProvider()] + ' موقوف من حارس التكلفة — شغّله الأول من شاشة الوكلاء.'); return Promise.resolve(false); }
     if (spendCapBlocks()) { toast('حد الإنفاق اليومي اتعدّى ($' + getSpendCap().toFixed(4) + ') — التشغيل واقف لحد بكره.'); return Promise.resolve(false); }
-    var ids = AGENTS_UI.filter(function (a) { return isAgentEnabled(a.id); }).map(function (a) { return a.id; });
-    if (!ids.length) { toast('كل الوكلاء موقوفين — شغّل واحد على الأقل الأول.'); return Promise.resolve(false); }
+    var ids = AGENTS_UI.filter(function (a) { return a.id !== 'extractor' && isAgentEnabled(a.id); }).map(function (a) { return a.id; });
+    if (!ids.length) { toast('مفيش وكيل شغّال في خط السؤال — شغّل واحد على الأقل الأول.'); return Promise.resolve(false); }
     pipelineRunning = true;
     renderAgents();
-    var i = 0; var lastStart = 0;
+    var plan = pipelinePlan(getRunProvider(), ids);
+    var waves = plan.waves;
+    var wi = 0; var lastStart = 0;
     function next() {
-      if (i >= ids.length) { pipelineRunning = false; renderAgents(); toast('اكتملت جولة خط الإنتاج.'); return; }
+      if (wi >= waves.length) { pipelineRunning = false; renderAgents(); toast('اكتملت جولة خط الإنتاج.'); return; }
       if ((getRunProvider() !== 'auto' && isGuardStopped(getRunProvider())) || spendCapBlocks()) { pipelineRunning = false; renderAgents(); toast('اتوقف خط الإنتاج — المصدر موقوف أو حد الإنفاق اتعدّى.'); return; }
-      var wait = Math.max(0, 13000 - (Date.now() - lastStart));
+      var wait = Math.max(0, plan.gapMs - (Date.now() - lastStart));
       setTimeout(function () {
         lastStart = Date.now();
-        var id = ids[i++];
-        runAgentOnCurrent(id).then(function () { next(); }, function () { next(); });
+        var wave = waves[wi++];
+        var ps = wave.map(function (id) { return runAgentOnCurrent(id, { fromPipeline: true }); });
+        Promise.all(ps).then(function () { next(); }, function () { next(); });
       }, wait);
     }
     next();
@@ -1897,7 +1956,10 @@
   var lastBatchScopeOptions = '';
   var BATCH_STATUS_LABEL = { active: 'شغالة', paused: 'موقوفة مؤقتًا', 'paused-cap': 'واقفة — حد الإنفاق اليومي', 'paused-error': 'واقفة — خطأ', finished: 'خلصت', stopped: 'اتوقفت نهائيًا' };
   function batchAgentIds() {
-    return AGENTS_UI.filter(function (a) { return isAgentEnabled(a.id); }).map(function (a) { return a.id; });
+    // Speedup S1: the extractor runs at PDF import, never per
+    // question — the Worker also excludes it from the batch's agent
+    // list, so this only guards the "all agents stopped" check.
+    return AGENTS_UI.filter(function (a) { return a.id !== 'extractor' && isAgentEnabled(a.id); }).map(function (a) { return a.id; });
   }
   function batchEligibleQuestions() {
     return state.questions.filter(function (q) {
@@ -1912,10 +1974,12 @@
   }
   function batchQuestionPayload(q) {
     var optText = ['A', 'B', 'C', 'D', 'E', 'F'].map(function (k) { return q['option' + k] ? k + ') ' + q['option' + k] : ''; }).filter(function (s) { return !!s; }).join('\n');
+    // Speedup S1: no `text` — the question is sent once (in
+    // `question`); the extractor is the only agent that reads `text`,
+    // and it never runs in a batch.
     var p = {
       qid: q.qid,
       question: q.qid + '\n' + (q.question || '') + (optText ? '\n' + optText : ''),
-      text: (q.question || '') + (optText ? '\n' + optText : ''),
       originalFile: q.sourceFile || 'unknown',
       sourceType: q.sourceType || 'unknown',
       curriculumVersion: CURRICULUM_VERSION
@@ -1985,7 +2049,7 @@
       if (!d || !d.agent) return;
       var dup = agentRuns.some(function (r) { return r.batchRunId === d.id; });
       if (!dup) {
-        recordAgentRun(d.agent, qs.qid, { ok: d.decision !== 'error', decision: d.decision, confidence: typeof d.confidence === 'number' ? d.confidence : 0, reason: d.reason || '', result: d.result, provider: d.provider, model: d.model, serverMs: d.serverMs, usage: d.usage, curriculumVersion: d.curriculumVersion, curriculumExcerptUsed: false, curriculumCitation: null, batchRunId: d.id });
+        recordAgentRun(d.agent, qs.qid, { ok: d.decision !== 'error', decision: d.decision, confidence: typeof d.confidence === 'number' ? d.confidence : 0, reason: d.reason || '', result: d.result, provider: d.provider, model: d.model, serverMs: d.serverMs, usage: d.usage, rateLimit: d.rateLimit, curriculumVersion: d.curriculumVersion, curriculumExcerptUsed: false, curriculumCitation: null, batchRunId: d.id });
         applied++;
       }
       var stage = PIPELINE_STAGES[(d.stage || 1) - 1] ? PIPELINE_STAGES[(d.stage || 1) - 1].id : null;
@@ -2331,6 +2395,21 @@
       };
     }
     var crosscheck = sanitizeCrosscheck(outcome && outcome.crosscheck);
+    // Cache instrumentation (Speedup S1): the provider's rate-limit
+    // headers ride the run record so a real batch can be measured
+    // against the official limits. Missing headers read null.
+    var rateLimit = null;
+    var rl = outcome && outcome.rateLimit;
+    if (rl && typeof rl === 'object') {
+      rateLimit = {
+        limitRequests: typeof rl.limitRequests === 'number' ? rl.limitRequests : null,
+        remainingRequests: typeof rl.remainingRequests === 'number' ? rl.remainingRequests : null,
+        resetRequests: typeof rl.resetRequests === 'number' ? rl.resetRequests : null,
+        limitTokens: typeof rl.limitTokens === 'number' ? rl.limitTokens : null,
+        remainingTokens: typeof rl.remainingTokens === 'number' ? rl.remainingTokens : null,
+        resetTokens: typeof rl.resetTokens === 'number' ? rl.resetTokens : null
+      };
+    }
     var row = {
       id: 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
       time: nowTime(), ts: Date.now(),
@@ -2343,6 +2422,7 @@
       serverMs: typeof (outcome && outcome.serverMs) === 'number' ? outcome.serverMs : null,
       costUsd: typeof (outcome && outcome.costUsd) === 'number' ? outcome.costUsd : 0,
       usage: usage,
+      rateLimit: rateLimit,
       crosscheck: crosscheck,
       // Curriculum reference used by this run (retrieval wiring):
       // the index version, whether the matched excerpt was actually
@@ -2377,7 +2457,7 @@
         if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
         return;
       }
-      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck), curriculumVersion: e.curriculumVersion || null, curriculumExcerptUsed: e.curriculumExcerptUsed === true, curriculumCitation: e.curriculumCitation || null, batchRunId: e.batchRunId || null, details: sanitizeRunDetails(e) });
+      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, rateLimit: e.rateLimit || null, crosscheck: sanitizeCrosscheck(e.crosscheck), curriculumVersion: e.curriculumVersion || null, curriculumExcerptUsed: e.curriculumExcerptUsed === true, curriculumCitation: e.curriculumCitation || null, batchRunId: e.batchRunId || null, details: sanitizeRunDetails(e) });
       changed = true;
     });
     if (changed) {
@@ -2393,7 +2473,7 @@
     if (!s || typeof s.pushAgentRun !== 'function') return;
     agentRuns.forEach(function (r) {
       if (r.id && r.id.charAt(0) === 'u') {
-        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage, crosscheck: r.crosscheck || null, curriculumVersion: r.curriculumVersion || null, curriculumExcerptUsed: r.curriculumExcerptUsed === true, curriculumCitation: r.curriculumCitation || null, details: r.details || null }); } catch (e) {}
+        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage, rateLimit: r.rateLimit || null, crosscheck: r.crosscheck || null, curriculumVersion: r.curriculumVersion || null, curriculumExcerptUsed: r.curriculumExcerptUsed === true, curriculumCitation: r.curriculumCitation || null, details: r.details || null }); } catch (e) {}
       }
     });
   }
@@ -2620,6 +2700,17 @@
     }
     return '<span class="lg-detail">' + esc(line) + ' · نسخة المنهج: ' + esc(r.curriculumVersion) + '</span>';
   }
+  // Cache instrumentation (Speedup S1): the provider's remaining
+  // rate limit, when the Worker reported it (Groq/OpenRouter only).
+  function runRateLimitLine(r) {
+    var rl = r.rateLimit || null;
+    if (!rl) return '';
+    var req = rl.remainingRequests != null ? rl.remainingRequests : null;
+    var tok = rl.remainingTokens != null ? rl.remainingTokens : null;
+    if (req === null && tok === null) return '';
+    var line = 'حد المعدل المتبقي: ' + (req !== null ? req + ' طلب' : '—') + ' · ' + (tok !== null ? tok + ' توكن' : '—');
+    return '<span class="lg-detail">' + esc(line) + '</span>';
+  }
   function agentRunsHtml() {
     var rows = filteredAgentRuns();
     if (!rows.length) return '';
@@ -2649,6 +2740,7 @@
         runDetailsHtml(r.details) +
         '<span class="lg-detail">المزوّد: ' + esc(r.provider || '—') + ' · النموذج: ' + esc(r.model || '—') + ' · ' + tokens + '</span>' +
         runExcerptLine(r) +
+        runRateLimitLine(r) +
         crosscheckHtml(r.crosscheck) + '</div></details>';
     }).join('');
   }
@@ -2820,7 +2912,7 @@
       var permCls = a.permissions === 'read-only' ? 'perm-read' : a.permissions === 'suggest' ? 'perm-suggest' : 'perm-rec';
       var permLbl = a.permissions === 'read-only' ? 'قراءة فقط' : a.permissions === 'suggest' ? 'اقتراح فقط' : 'توصية بالاعتماد';
       var en = a.id === 'general-reviewer' ? 'GENERAL REVIEWER · زعتر' : a.nameEn.toUpperCase();
-      var running = workerRunning === a.id;
+      var running = !!workerRunning[a.id];
       var lastFailed = s && s.last && s.last.decision !== 'ok';
       var detailsOpen = !!expandedAgentDetails[a.id];
       return '<article class="agent' + (selectedLogAgent === a.id ? ' selected' : '') + (detailsOpen ? ' details-open' : '') + '" data-agent="' + a.id + '" tabindex="0">' +
@@ -5944,6 +6036,13 @@
     _testCheckWorker: checkWorkerStatus,
     _testRunAgent: runAgentOnCurrent,
     _testRunPipeline: runPipelineOnCurrent,
+    // Speedup S1 test hooks: the pipeline wave plan + gap for a
+    // provider, and the ids currently running (parallel waves).
+    _testPipelineWaves: pipelineWaves,
+    _testPipelineGapMs: pipelineGapMs,
+    _testPipelinePlan: pipelinePlan,
+    _testPipelineRunning: function () { return pipelineRunning; },
+    _testWorkerRunning: function () { return Object.keys(workerRunning); },
     _testGetRunProvider: getRunProvider,
     _testSetRunProvider: setRunProvider,
     _testCrosscheckOn: crosscheckOn,
