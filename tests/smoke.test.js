@@ -343,7 +343,9 @@ async function loadPage(port, seedStorage, opts) {
     window.pdfjsLib = undefined; // force the missing-library path deterministically
     await window.MSK_APP.importPdfFile({ name: 'test.pdf' });
     check('upload shows a clear message when pdf.js fails to load', $('pdfStatus').textContent.indexOf('pdf.js') !== -1, $('pdfStatus').textContent.slice(0, 100));
-    window.MSK_APP.importPdfQuestions(parsed.questions);
+    // importPdfQuestions is async (it matches curriculum excerpts
+    // before appending) — await it so the checks below see the import.
+    await window.MSK_APP.importPdfQuestions(parsed.questions);
     check('PDF import adds 3 drafts, approved stays 15', document.querySelector('#counts .count b').textContent === '88' && document.querySelectorAll('#counts .count')[1].textContent.indexOf('15') !== -1, document.querySelector('#counts .count b').textContent);
     setSearch('Which muscle flexes');
     check('imported draft is findable by its stem', $('qidLabel').textContent === 'PDF-TEST-1', $('qidLabel').textContent);
@@ -1657,6 +1659,89 @@ async function loadPage(port, seedStorage, opts) {
     check('emergency stop still works after the card restructure', w23.MSK_APP._testIsAgentEnabled('skeptic') === false);
     click23(card23('skeptic').querySelector('[data-agent-toggle="skeptic"]'));
     check('stopped agent can be restarted again', w23.MSK_APP._testIsAgentEnabled('skeptic') === true);
+
+    // 40. Retrieval wiring: curriculum excerpts at import + limb filter
+    //     + agent reference. A fresh page (w24); fetch is stubbed to
+    //     serve the published index from disk and the Worker from a
+    //     canned success, so nothing leaves the process. (In this
+    //     browser-less env fetch does not exist until stubbed — the
+    //     loader returns null without it, so an import never blocks
+    //     on a missing loader.)
+    const dom24 = await loadPage(port, {}, { skipGate: true });
+    const w24 = dom24.window; const d24 = w24.document;
+    errors = errors.concat(dom24._errors);
+    const $24 = (id) => d24.getElementById(id);
+    const click24 = (el) => el.dispatchEvent(new w24.MouseEvent('click', { bubbles: true, cancelable: true }));
+    w24.fetch = async (url) => {
+      const s = String(url);
+      const m = s.match(/curriculum-index\/(.+)$/);
+      if (m) {
+        const fp = path.join(ROOT, 'curriculum-index', m[1]);
+        if (fs.existsSync(fp)) return { ok: true, status: 200, json: async () => JSON.parse(fs.readFileSync(fp, 'utf8')) };
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
+      if (s.indexOf('/run/') !== -1) {
+        return { ok: true, status: 200, json: async () => ({ agent: 'solver', stage: 4, decision: 'ok', reason: 'الإجابة مطابقة للمنهج', confidence: 90, result: {}, provider: 'gemini', model: 'gemini-3.6-flash', serverMs: 1200, usage: { prompt: 147, completion: 77, total: 520, thoughts: 296, cached: null } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    w24.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    const idx24 = await w24.MSK_APP._testLoadCurriculumIndex();
+    check('curriculum index loads: 16 files, 1603 chunks, 4591 terms, version 2026-12-03', !!idx24 && idx24.meta.totals.files === 16 && idx24.meta.totals.chunks === 1603 && idx24.meta.version === '2026-12-03' && Object.keys(idx24.terms).length === 4591, idx24 ? JSON.stringify(idx24.meta.totals) + ' terms=' + Object.keys(idx24.terms).length : 'null');
+    const q1 = await w24.MSK_APP._testMatchExcerpt('Which muscle initiates shoulder abduction? Supraspinatus initiates abduction from 0 to 15 degrees', 'UL');
+    check('Q1 (supraspinatus abduction 0-18°) top hit is تجميعات p3', !!q1 && q1.file === 'Upper limb تجميعات.pdf' && q1.page === 3, q1 ? q1.file + ' p' + q1.page : 'null');
+    const q2 = await w24.MSK_APP._testMatchExcerpt('The long head of biceps brachii arises from the supraglenoid tubercle', 'UL');
+    check('Q2 (biceps long head → supraglenoid) top hit is مكثف p12', !!q2 && q2.file === 'upper limb مكثف طلبة.pdf' && q2.page === 12, q2 ? q2.file + ' p' + q2.page : 'null');
+    const q3 = await w24.MSK_APP._testMatchExcerpt('Axillary nerve injury deltoid paralysis', 'UL');
+    check('Q3 (axillary nerve) with the UL filter returns UL content', !!q3 && /upper/i.test(q3.file), q3 ? q3.file + ' p' + q3.page : 'null');
+    // The limb filter routes the SAME query to the other limb: with LL
+    // the top hit is the LL book's nerve-injury chapter. (Without any
+    // filter the LL chapter is a near-tie at #2 — the +10 phrase bonus
+    // lifts a UL chunk just above it at #1 — so the filter, not the
+    // bonus, is what keeps LL content out of the UL results.)
+    const q3ll = await w24.MSK_APP._testMatchExcerpt('Axillary nerve injury deltoid paralysis', 'LL');
+    check('Q3 with the LL filter returns the LL nerve-injury chapter', !!q3ll && q3ll.file === 'lower limb university book modified .pdf' && q3ll.page === 35, q3ll ? q3ll.file + ' p' + q3ll.page : 'null');
+    check('limb detection reads upper/lower from the file name', w24.MSK_APP._testDetectLimb('Upper limb mock.pdf') === 'UL' && w24.MSK_APP._testDetectLimb('lower limb final.pdf') === 'LL' && w24.MSK_APP._testDetectLimb('mock 2022.pdf') === null && w24.MSK_APP._testCurriculumVersion === '2026-12-03', '');
+    // Import (bypasses pdf.js): one constructed PDF-parsed question.
+    const parsed24 = [{ qid: 'PDF-TEST-1', question: 'Which muscle initiates shoulder abduction from 0 to 15 degrees?', optionA: 'Supraspinatus', optionB: 'Deltoid', optionC: 'Infraspinatus', optionD: 'Teres major', source: 'test', sourceFile: 'Upper limb test.pdf', chapter: 'Scapular Ms', subtopic: 'Scapular Ms', correctOption: 'A', limb: 'UL' }];
+    await w24.MSK_APP._testImportPdfQuestions(parsed24);
+    const imported1 = w24.MSK_APP.getBank().questions.find((q) => q.qid === 'PDF-TEST-1');
+    check('import stores the matched excerpt with file+page+version on the question record', !!imported1 && !!imported1.curriculumExcerpt && imported1.curriculumExcerpt.file === 'Upper limb تجميعات.pdf' && imported1.curriculumExcerpt.page === 3 && imported1.curriculumExcerpt.version === '2026-12-03', imported1 && imported1.curriculumExcerpt ? imported1.curriculumExcerpt.file + ' p' + imported1.curriculumExcerpt.page : 'none');
+    // Details panel shows the excerpt + citation.
+    w24.MSK_APP._testJumpToQid('PDF-TEST-1');
+    click24(d24.querySelector('#detailsBtn'));
+    check('review screen details panel shows the excerpt + citation', $24('detailsPanel').textContent.indexOf('مقتطف المنهج') !== -1 && $24('detailsPanel').textContent.indexOf('Upper limb تجميعات.pdf') !== -1 && $24('detailsPanel').textContent.indexOf('Abduction of arm from') !== -1, $24('detailsPanel').textContent.slice(0, 300));
+    // Run log: solver on a question WITH an excerpt.
+    w24.localStorage.setItem('msk-review-worker-token-v1', 'test-token');
+    const ranSolver = await w24.MSK_APP._testRunAgent('solver');
+    const runs24 = w24.MSK_APP._testAgentRuns();
+    check('solver run on a question with an excerpt records used=true + version', ranSolver === true && runs24[0] && runs24[0].qid === 'PDF-TEST-1' && runs24[0].curriculumExcerptUsed === true && runs24[0].curriculumVersion === '2026-12-03', runs24[0] ? JSON.stringify({ qid: runs24[0].qid, used: runs24[0].curriculumExcerptUsed, v: runs24[0].curriculumVersion }) : 'no runs');
+    check('run row shows مقتطف المنهج: مستخدم', $24('agentRunsLog').textContent.indexOf('مقتطف المنهج: مستخدم') !== -1, $24('agentRunsLog').textContent.slice(0, 300));
+    // Classifier never receives an excerpt.
+    const ranClassifier = await w24.MSK_APP._testRunAgent('classifier');
+    const runs24b = w24.MSK_APP._testAgentRuns();
+    check('classifier run records used=false (excerpt never sent to it)', ranClassifier === true && runs24b[0] && runs24b[0].agent === 'classifier' && runs24b[0].curriculumExcerptUsed === false, runs24b[0] ? JSON.stringify({ agent: runs24b[0].agent, used: runs24b[0].curriculumExcerptUsed }) : 'no runs');
+    check('classifier row shows مقتطف المنهج: غير مطلوب لهذا الوكيل', $24('agentRunsLog').textContent.indexOf('غير مطلوب لهذا الوكيل') !== -1, $24('agentRunsLog').textContent.slice(0, 300));
+    // Edit the excerpt, then clear it (two clicks); the cleared
+    // question is the one WITHOUT an excerpt for the run-log check.
+    w24.MSK_APP._testJumpToQid('PDF-TEST-1');
+    click24(d24.querySelector('#detailsBtn'));
+    click24(d24.querySelector('[data-curriculum-edit]'));
+    const ta24 = $24('curriculumExcerptEdit');
+    ta24.value = 'Edited excerpt text for the test.';
+    click24(d24.querySelector('[data-curriculum-save]'));
+    const edited1 = w24.MSK_APP.getBank().questions.find((q) => q.qid === 'PDF-TEST-1');
+    check('edit (تعديل → textarea → حفظ) changes the stored excerpt', !!edited1 && edited1.curriculumExcerpt && edited1.curriculumExcerpt.excerpt === 'Edited excerpt text for the test.', edited1 && edited1.curriculumExcerpt ? edited1.curriculumExcerpt.excerpt : 'none');
+    click24(d24.querySelector('[data-curriculum-clear]'));
+    check('clear arms on the first click (no confirm dialog) and keeps the excerpt', d24.querySelector('[data-curriculum-clear]').textContent === 'تأكيد المسح؟' && !!w24.MSK_APP.getBank().questions.find((q) => q.qid === 'PDF-TEST-1').curriculumExcerpt, d24.querySelector('[data-curriculum-clear]') ? d24.querySelector('[data-curriculum-clear]').textContent : 'no button');
+    click24(d24.querySelector('[data-curriculum-clear]'));
+    check('clear (two clicks) nulls the excerpt', w24.MSK_APP.getBank().questions.find((q) => q.qid === 'PDF-TEST-1').curriculumExcerpt === null, '');
+    check('details panel shows the no-excerpt line after clearing', $24('detailsPanel').textContent.indexOf('لا يوجد مقتطف من المنهج') !== -1, $24('detailsPanel').textContent.slice(0, 300));
+    // Solver on the now excerpt-less question.
+    const ranSolver2 = await w24.MSK_APP._testRunAgent('solver');
+    const runs24c = w24.MSK_APP._testAgentRuns();
+    check('solver run on a question without an excerpt records used=false', ranSolver2 === true && runs24c[0] && runs24c[0].qid === 'PDF-TEST-1' && runs24c[0].curriculumExcerptUsed === false, runs24c[0] ? JSON.stringify({ qid: runs24c[0].qid, used: runs24c[0].curriculumExcerptUsed }) : 'no runs');
+    check('solver row without an excerpt shows غير موجود', $24('agentRunsLog').textContent.indexOf('مقتطف المنهج: غير موجود') !== -1, $24('agentRunsLog').textContent.slice(0, 300));
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

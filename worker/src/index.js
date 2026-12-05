@@ -346,6 +346,26 @@ function buildPrompt(agentId, body) {
   return SHARED_BLOCK + '\n\n' + dmRulesText(agentId) + '\n\n' + body;
 }
 
+// Curriculum reference (retrieval wiring): the site matches each
+// question against the published curriculum index at import and sends
+// the best excerpt + citation with the question. The solver, skeptic
+// and source-reviewer verify against it AND the question's own source;
+// the excerpt is a reference, never proof on its own. A missing
+// excerpt is recorded as missing — never invented.
+var CURRICULUM_VERSION = '2026-12-03';
+function curriculumReferenceBlock(input) {
+  if (input && typeof input.curriculumExcerpt === 'string' && input.curriculumExcerpt.trim()) {
+    var citation = input.curriculumCitation || 'curriculum';
+    return '\nCurriculum reference (version ' + CURRICULUM_VERSION + ', ' + citation + '):\n' +
+      input.curriculumExcerpt.slice(0, 2000) + '\n' +
+      'Verify the answer against this excerpt AND the question\'s own source; the excerpt is a reference, not proof on its own. An unverifiable answer stays unverified — never invent a reference.\n';
+  }
+  if (input && input.curriculumExcerptMissing === true) {
+    return '\nCurriculum reference: none attached — no excerpt from the curriculum matched this question at import (recorded as missing). Do not invent one.\n';
+  }
+  return '';
+}
+
 const PROMPTS = {
   extractor: function (input) {
     return buildPrompt('extractor', 'You are the Extractor. You extract raw exam questions from the text of\n' +
@@ -444,7 +464,7 @@ const PROMPTS = {
       '  a logical option; both must be reported (they go in the final\n' +
       '  report). Do NOT change wording that is already correct.\n' +
       '\n' +
-      'Question + options + reference:\n' + JSON.stringify(input || {}));
+      'Question + options + reference:\n' + curriculumReferenceBlock(input) + JSON.stringify(input || {}));
   },
   skeptic: function (input) {
     return buildPrompt('skeptic', 'You are the Skeptic. You independently check this anatomy question\n' +
@@ -472,7 +492,7 @@ const PROMPTS = {
       '  answer from the reference yourself.\n' +
       '- No invented proof: the proof must quote or point to the reference.\n' +
       '\n' +
-      'Question, options, proposed answer, reference:\n' + JSON.stringify(input || {}));
+      'Question, options, proposed answer, reference:\n' + curriculumReferenceBlock(input) + JSON.stringify(input || {}));
   },
   reporter: function (input) {
     return buildPrompt('reporter', 'You are the Reporter. You write the report of what happened to a\n' +
@@ -541,7 +561,7 @@ const PROMPTS = {
       '  so a human checks it. Never present an unverified source as\n' +
       '  certain.\n' +
       '\n' +
-      'Question + original file + source type:\n' + JSON.stringify(input));
+      'Question + original file + source type:\n' + curriculumReferenceBlock(input) + JSON.stringify(input));
   }
 };
 
@@ -871,6 +891,7 @@ async function runCrosscheck(agent, body, env, request, started) {
   out.model = null;
   out.serverMs = serverMs();
   out.usage = null;
+  out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION;
   out.crosscheck = { agree: agree, providers: providers, runs: runs, agreementNote: AGREEMENT_NOTE };
   return json(out);
 }
@@ -927,6 +948,7 @@ async function runAgent(agent, body, env, request) {
       out.model = call.model;
       out.serverMs = serverMs();
       out.usage = call.usage;
+      out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION;
       out.attempts = attempts.concat([{ provider: call.provider, ok: true, model: call.model }]);
       return json(out);
     } catch (err) {

@@ -1765,6 +1765,19 @@
     // yet, so it reads 'unknown' until the upload form records it.
     input.originalFile = q.sourceFile || 'unknown';
     input.sourceType = q.sourceType || 'unknown';
+    // Curriculum reference (retrieval wiring): the excerpt matched at
+    // import travels to the solver, skeptic and source-reviewer only —
+    // the three agents that verify against the reference. A missing
+    // excerpt is recorded as missing, never invented.
+    input.curriculumVersion = CURRICULUM_VERSION;
+    var excerptUsed = false;
+    if (EXCERPT_AGENTS.indexOf(agentId) !== -1 && q.curriculumExcerpt) {
+      input.curriculumExcerpt = q.curriculumExcerpt.excerpt;
+      input.curriculumCitation = curriculumCitationText(q.curriculumExcerpt);
+      excerptUsed = true;
+    } else if (EXCERPT_AGENTS.indexOf(agentId) !== -1) {
+      input.curriculumExcerptMissing = true;
+    }
     var disabled = AGENTS_UI.filter(function (x) { return !isAgentEnabled(x.id); }).map(function (x) { return x.id; });
     var ctrl = null;
     try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
@@ -1781,7 +1794,7 @@
       if (timer) clearTimeout(timer);
       workerRunning = null;
       setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(e, null, 0));
-      recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(e, null, 0) });
+      recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(e, null, 0), curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
       renderAgents();
       return Promise.resolve(false);
     }
@@ -1794,7 +1807,7 @@
       if (!out.res.ok || (data && data.error)) {
         var errText = workerErrorText(null, data, out.res.status);
         setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + errText);
-        recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: errText, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage });
+        recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: errText, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
         renderAgents();
         return false;
       }
@@ -1810,14 +1823,14 @@
       } else {
         setWorkerStatus('ok', 'نجح تشغيل ' + a.name + ' على ' + q.qid + ' — قرار: ' + ((data && data.decision) || 'ok') + ' · ثقة ' + conf + '% · ' + ((data && data.reason) || 'من غير سبب مكتوب') + '.');
       }
-      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', result: data && data.result, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, crosscheck: data && data.crosscheck });
+      recordAgentRun(agentId, q.qid, { ok: true, decision: (data && data.decision) || 'ok', confidence: conf, reason: (data && data.reason) || '', result: data && data.result, provider: data && data.provider, model: data && data.model, serverMs: data && data.serverMs, usage: data && data.usage, crosscheck: data && data.crosscheck, curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
       renderAgents();
       return true;
     }).catch(function (err) {
       if (timer) clearTimeout(timer);
       workerRunning = null;
       setWorkerStatus('error', 'تشغيل ' + a.name + ' على ' + q.qid + ' فشل: ' + workerErrorText(err, null, 0));
-      recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(err, null, 0) });
+      recordAgentRun(agentId, q.qid, { ok: false, decision: 'error', confidence: 0, reason: workerErrorText(err, null, 0), curriculumVersion: CURRICULUM_VERSION, curriculumExcerptUsed: excerptUsed, curriculumCitation: excerptUsed ? curriculumCitationText(q.curriculumExcerpt) : null });
       renderAgents();
       return false;
     });
@@ -2116,6 +2129,12 @@
       costUsd: typeof (outcome && outcome.costUsd) === 'number' ? outcome.costUsd : 0,
       usage: usage,
       crosscheck: crosscheck,
+      // Curriculum reference used by this run (retrieval wiring):
+      // the index version, whether the matched excerpt was actually
+      // sent to one of the three excerpt agents, and its citation.
+      curriculumVersion: (outcome && outcome.curriculumVersion) || null,
+      curriculumExcerptUsed: outcome && outcome.curriculumExcerptUsed === true,
+      curriculumCitation: (outcome && outcome.curriculumCitation) || null,
       // Sanitized new fields from the approved prompts (status,
       // verified, solutionVerified, changes, perQuestion, ...) — the
       // raw result object is never stored.
@@ -2139,7 +2158,7 @@
         if (e.id && e.id.charAt(0) === '-' && dup.id && dup.id.charAt(0) === 'u') { dup.id = e.id; changed = true; }
         return;
       }
-      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck), details: sanitizeRunDetails(e) });
+      agentRuns.push({ id: e.id || ('r' + Math.random().toString(36).slice(2, 10)), time: e.time || '', ts: e.ts || 0, agent: e.agent, qid: e.qid, decision: e.decision || 'error', confidence: typeof e.confidence === 'number' ? e.confidence : 0, reason: e.reason || '', provider: e.provider || null, model: e.model || null, serverMs: typeof e.serverMs === 'number' ? e.serverMs : null, costUsd: typeof e.costUsd === 'number' ? e.costUsd : 0, usage: e.usage || null, crosscheck: sanitizeCrosscheck(e.crosscheck), curriculumVersion: e.curriculumVersion || null, curriculumExcerptUsed: e.curriculumExcerptUsed === true, curriculumCitation: e.curriculumCitation || null, details: sanitizeRunDetails(e) });
       changed = true;
     });
     if (changed) {
@@ -2155,7 +2174,7 @@
     if (!s || typeof s.pushAgentRun !== 'function') return;
     agentRuns.forEach(function (r) {
       if (r.id && r.id.charAt(0) === 'u') {
-        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage, crosscheck: r.crosscheck || null, details: r.details || null }); } catch (e) {}
+        try { s.pushAgentRun({ time: r.time, ts: r.ts, agent: r.agent, qid: r.qid, decision: r.decision, confidence: r.confidence, reason: r.reason, provider: r.provider, model: r.model, serverMs: r.serverMs, usage: r.usage, crosscheck: r.crosscheck || null, curriculumVersion: r.curriculumVersion || null, curriculumExcerptUsed: r.curriculumExcerptUsed === true, curriculumCitation: r.curriculumCitation || null, details: r.details || null }); } catch (e) {}
       }
     });
   }
@@ -2367,6 +2386,21 @@
     if (!lines.length) return '';
     return lines.map(function (l) { return '<span class="lg-detail">' + esc(l) + '</span>'; }).join('');
   }
+  /* Curriculum excerpt line in the expanded run row: for the three
+   * excerpt agents it says whether the run used the matched excerpt
+   * (with its citation) or none was attached; other agents never
+   * receive an excerpt, so the line says so. Old runs (no version)
+   * show nothing. */
+  function runExcerptLine(r) {
+    if (!r.curriculumVersion) return '';
+    var line;
+    if (EXCERPT_AGENTS.indexOf(r.agent) !== -1) {
+      line = r.curriculumExcerptUsed ? 'مقتطف المنهج: مستخدم — ' + (r.curriculumCitation || '') : 'مقتطف المنهج: غير موجود';
+    } else {
+      line = 'مقتطف المنهج: غير مطلوب لهذا الوكيل';
+    }
+    return '<span class="lg-detail">' + esc(line) + ' · نسخة المنهج: ' + esc(r.curriculumVersion) + '</span>';
+  }
   function agentRunsHtml() {
     var rows = filteredAgentRuns();
     if (!rows.length) return '';
@@ -2395,6 +2429,7 @@
         '<div class="run-detail">' + esc(r.reason || 'من غير سبب مكتوب') +
         runDetailsHtml(r.details) +
         '<span class="lg-detail">المزوّد: ' + esc(r.provider || '—') + ' · النموذج: ' + esc(r.model || '—') + ' · ' + tokens + '</span>' +
+        runExcerptLine(r) +
         crosscheckHtml(r.crosscheck) + '</div></details>';
     }).join('');
   }
@@ -3760,7 +3795,17 @@
     ];
     panel.innerHTML = '<dl>' + rows.map(function (r) {
       return '<dt>' + esc(r[0]) + '</dt><dd>' + (r[1] ? esc(r[1]) : '—') + '</dd>';
-    }).join('') + '</dl>' + perQuestionSummaryHtml(q.perQuestion);
+    }).join('') + '</dl>' + perQuestionSummaryHtml(q.perQuestion) + curriculumExcerptHtml(q);
+    var editExcerptBtn = panel.querySelector('[data-curriculum-edit]');
+    if (editExcerptBtn) editExcerptBtn.addEventListener('click', function () { startCurriculumExcerptEdit(q); });
+    var clearExcerptBtn = panel.querySelector('[data-curriculum-clear]');
+    if (clearExcerptBtn) clearExcerptBtn.addEventListener('click', function () {
+      // Two-click arm (no native dialog anywhere in app.js): the first
+      // click arms the button, the second actually clears.
+      if (clearExcerptBtn.getAttribute('data-armed') === '1') { saveCurriculumExcerpt(q.qid, null); return; }
+      clearExcerptBtn.setAttribute('data-armed', '1');
+      clearExcerptBtn.textContent = 'تأكيد المسح؟';
+    });
   }
 
   function renderDup(q) {
@@ -4942,6 +4987,199 @@
    * "1.", "1)", "1-", "Q1", "Q 1.", "Question 1", "Question #1".
    * Returns { questions, skipped } — blocks without usable options are
    * counted in skipped, never imported as broken questions. */
+  /* ---------- curriculum reference (retrieval wiring) ----------
+   * The curriculum index (curriculum-index/2026-12-03/, published
+   * with the site) is matched at import time: each question gets the
+   * best curriculum excerpt + citation (file + page + version) stored
+   * on its own bank record, reviewable and correctable in the review
+   * screen. The excerpt is a reference, never proof on its own — the
+   * solver/skeptic/source-reviewer verify against it AND the
+   * question's own source; an unverifiable answer stays unverified.
+   * Matching must never block an import: any loader failure leaves
+   * every excerpt null and the import goes on. */
+  var CURRICULUM_VERSION = '2026-12-03';
+  var CURRICULUM_INDEX_BASE = 'curriculum-index/2026-12-03/';
+  var CURRICULUM_COLLEGE_BOOST = 1.25;
+  var CURRICULUM_PHRASE_BONUS = 10;
+  var EXCERPT_AGENTS = ['solver', 'skeptic', 'source-reviewer'];
+  var CURRICULUM_STOP = {};
+  'the and of to in is are with for on by from as at or an be this that it its which was were has have can may also between through after before during into over under per via et al fig figure figures table page pp one two three four five six seven eight nine ten been being had do does did will would shall should could might must i you he she we they them his her their our your my me him us'.split(' ').forEach(function (w) { if (w) CURRICULUM_STOP[w] = true; });
+  var CURRICULUM_SYN = { shoulder: ['arm', 'scapular'], initiates: ['begins', 'starts', 'initiation'], paralysis: ['palsy', 'lesion'], injury: ['lesion', 'damage'], fracture: ['fractured'], arises: ['origin', 'originates'] };
+  var CURRICULUM_COLLEGE_FILES = ['upper limb university book modified .pdf', 'lower limb university book modified .pdf', 'Upper limb مذكرة.pdf', 'Lower limb مذكرة.pdf', 'Upper limb تجميعات.pdf', 'Lower limb تجميعات.pdf', 'upper limb مكثف طلبة.pdf', 'lower limb -  مكثف طلبة.pdf'];
+  var curriculumIndexCache = null;
+  var curriculumIndexPromise = null;
+  function detectLimbFromName(name) {
+    var n = String(name || '').toLowerCase();
+    if (/upper/.test(n)) return 'UL';
+    if (/lower/.test(n)) return 'LL';
+    return null;
+  }
+  function curriculumCitationText(ex) {
+    if (!ex) return '';
+    return (ex.file || '') + ' p.' + (ex.page != null ? ex.page : '?');
+  }
+  function sanitizeCurriculumExcerpt(entry) {
+    if (!entry || typeof entry !== 'object' || typeof entry.excerpt !== 'string' || !entry.excerpt) return null;
+    var s = { excerpt: entry.excerpt.slice(0, 4000) };
+    if (typeof entry.file === 'string') s.file = entry.file.slice(0, 200);
+    if (typeof entry.page === 'number') s.page = entry.page;
+    if (typeof entry.score === 'number') s.score = entry.score;
+    s.version = typeof entry.version === 'string' ? entry.version.slice(0, 20) : CURRICULUM_VERSION;
+    return s;
+  }
+  /* Load the published index (meta + one shard per file) into memory,
+   * once per page load. The global term map holds, per term, the chunk
+   * indices that contain it — the same shape the Python search.py
+   * builds. Any failure (no fetch in this browser, a missing file, a
+   * bad shard) resolves to null: matching is best-effort. */
+  function loadCurriculumIndex() {
+    if (curriculumIndexCache) return Promise.resolve(curriculumIndexCache);
+    if (curriculumIndexPromise) return curriculumIndexPromise;
+    curriculumIndexPromise = (async function () {
+      try {
+        var f = workerFetch();
+        if (!f) return null;
+        var metaRes = await f.call(window, CURRICULUM_INDEX_BASE + 'index-meta.json');
+        if (!metaRes || !metaRes.ok) return null;
+        var meta = await metaRes.json();
+        if (!meta || !Array.isArray(meta.files) || !meta.files.length) return null;
+        var chunks = [];
+        var terms = {};
+        for (var i = 0; i < meta.files.length; i++) {
+          var parts = meta.files[i].parts || [];
+          for (var j = 0; j < parts.length; j++) {
+            var shardRes = await f.call(window, CURRICULUM_INDEX_BASE + parts[j]);
+            if (!shardRes || !shardRes.ok) return null;
+            var shard = await shardRes.json();
+            if (!shard || !Array.isArray(shard.chunks)) return null;
+            var base = chunks.length;
+            shard.chunks.forEach(function (c) { chunks.push({ file: shard.file, page: c.page, chapterHint: c.chapterHint || '', version: c.version || CURRICULUM_VERSION, text: c.text || '' }); });
+            var st = shard.terms || {};
+            Object.keys(st).forEach(function (t) {
+              var arr = st[t];
+              if (!Array.isArray(arr)) return;
+              var list = terms[t] || (terms[t] = []);
+              arr.forEach(function (ci) { list.push(base + ci); });
+            });
+          }
+        }
+        curriculumIndexCache = { meta: meta, chunks: chunks, terms: terms };
+        return curriculumIndexCache;
+      } catch (e) { return null; }
+    })();
+    return curriculumIndexPromise;
+  }
+  /* BM25-lite port of curriculum-build/search.py: tokenize, drop stop
+   * words, expand synonyms, score tf * idf (log((N-df+0.5)/(df+0.5)+1))
+   * over the global term map. Two fixes the validation measured: the
+   * limb filter (a chunk is eligible only when its file limb is
+   * unknown — mocks/previous-years — or equals the question's limb;
+   * without it the LL nerve-injury chapter outranks UL axillary
+   * content) and the college boost (x1.25 on the 8 college files —
+   * the user's "prefer the books first") plus a +10 phrase bonus per
+   * matching query bigram (fixes the biceps/supraglenoid near-miss).
+   * Pure: returns the best chunk as an excerpt object, or null. */
+  function matchCurriculumExcerpt(text, limb, index) {
+    if (!index || !index.chunks || !index.chunks.length || !text) return null;
+    var qtoks = (String(text).toLowerCase().match(/[a-z][a-z-]{2,}/g) || []).filter(function (t) { return !CURRICULUM_STOP[t]; });
+    if (!qtoks.length) return null;
+    var expanded = qtoks.slice();
+    qtoks.forEach(function (t) { (CURRICULUM_SYN[t] || []).forEach(function (s) { expanded.push(s); }); });
+    var bigrams = [];
+    for (var i = 0; i + 1 < qtoks.length; i++) bigrams.push([qtoks[i], qtoks[i + 1]]);
+    var N = index.chunks.length;
+    var scores = {};
+    var seen = {};
+    expanded.forEach(function (t) {
+      if (seen[t]) return; seen[t] = true;
+      var postings = index.terms[t];
+      if (!postings || !postings.length) return;
+      var df = postings.length;
+      var idf = Math.log((N - df + 0.5) / (df + 0.5) + 1);
+      postings.forEach(function (ci) {
+        var chunk = index.chunks[ci];
+        var fl = detectLimbFromName(chunk.file);
+        if (limb && fl && fl !== limb) return;
+        var low = chunk.text.toLowerCase();
+        var tf = low.split(t).length - 1;
+        if (!tf) return;
+        var s = tf * idf;
+        if (CURRICULUM_COLLEGE_FILES.indexOf(chunk.file) !== -1) s *= CURRICULUM_COLLEGE_BOOST;
+        scores[ci] = (scores[ci] || 0) + s;
+      });
+    });
+    if (CURRICULUM_PHRASE_BONUS) {
+      Object.keys(scores).forEach(function (ci) {
+        var low = index.chunks[ci].text.toLowerCase();
+        bigrams.forEach(function (bg) {
+          if (low.indexOf(bg[0] + ' ' + bg[1]) !== -1 || low.indexOf(bg[0] + '-' + bg[1]) !== -1) scores[ci] += CURRICULUM_PHRASE_BONUS;
+        });
+      });
+    }
+    var best = null; var bestScore = 0;
+    Object.keys(scores).forEach(function (ci) { if (scores[ci] > bestScore) { bestScore = scores[ci]; best = index.chunks[ci]; } });
+    if (!best) return null;
+    return { excerpt: best.text, file: best.file, page: best.page, score: Math.round(bestScore * 10) / 10, version: CURRICULUM_VERSION };
+  }
+  /* Attach the best excerpt to each normalized question (stem +
+   * options, the question's limb). The index loads once; a missing
+   * match or a loader failure stores null — never invented. */
+  async function attachCurriculumExcerpts(normalized) {
+    var index = await loadCurriculumIndex();
+    normalized.forEach(function (q) {
+      if (!index) { q.curriculumExcerpt = null; return; }
+      var optText = ['A', 'B', 'C', 'D', 'E', 'F'].map(function (k) { return q['option' + k] ? k + ') ' + q['option' + k] : ''; }).filter(function (s) { return !!s; }).join('\n');
+      var text = (q.question || '') + (optText ? '\n' + optText : '');
+      var hit = matchCurriculumExcerpt(text, q.limb || null, index);
+      q.curriculumExcerpt = hit ? sanitizeCurriculumExcerpt(hit) : null;
+    });
+    return normalized;
+  }
+  /* The details-panel block: the excerpt + its citation (file, page,
+   * version) with تعديل / مسح. No excerpt shows the honest "nothing
+   * matched" line. */
+  function curriculumExcerptHtml(q) {
+    var head = '<h3>مقتطف المنهج</h3>';
+    var ex = q.curriculumExcerpt;
+    if (!ex) return '<div id="curriculumExcerptBlock">' + head + '<p class="muted">لا يوجد مقتطف من المنهج — لم تطابق أي فقرة عند الاستيراد.</p></div>';
+    return '<div id="curriculumExcerptBlock">' + head +
+      '<p dir="ltr">' + esc(ex.excerpt || '') + '</p>' +
+      '<p class="muted">المصدر: ' + esc(curriculumCitationText(ex)) + ' · نسخة المنهج: ' + esc(ex.version || CURRICULUM_VERSION) + '</p>' +
+      '<button type="button" class="secondary" data-curriculum-edit="' + esc(q.qid) + '">تعديل</button> ' +
+      '<button type="button" class="secondary" data-curriculum-clear="' + esc(q.qid) + '">مسح</button></div>';
+  }
+  function startCurriculumExcerptEdit(q) {
+    var block = $('curriculumExcerptBlock');
+    if (!block || !q.curriculumExcerpt) return;
+    block.innerHTML = '<textarea id="curriculumExcerptEdit" dir="ltr" rows="4" style="width:100%">' + esc(q.curriculumExcerpt.excerpt || '') + '</textarea>' +
+      '<button type="button" class="secondary" data-curriculum-save="' + esc(q.qid) + '">حفظ</button> ' +
+      '<button type="button" class="secondary" data-curriculum-cancel>إلغاء</button>';
+    var saveBtn = block.querySelector('[data-curriculum-save]');
+    if (saveBtn) saveBtn.addEventListener('click', function () {
+      var ta = $('curriculumExcerptEdit');
+      saveCurriculumExcerpt(q.qid, ta ? ta.value : '');
+    });
+    var cancelBtn = block.querySelector('[data-curriculum-cancel]');
+    if (cancelBtn) cancelBtn.addEventListener('click', function () { renderDetails(q); });
+  }
+  function saveCurriculumExcerpt(qid, text) {
+    var q = state.questions.find(function (x) { return x.qid === qid; });
+    if (!q) return false;
+    pushUndo();
+    if (text == null) {
+      q.curriculumExcerpt = null;
+      logActivity('مسح مقتطف المنهج', qid + ' — المقتطف اتمسح من السؤال', { type: 'excerpt', qid: qid });
+    } else {
+      if (!q.curriculumExcerpt) q.curriculumExcerpt = { excerpt: '', file: '', page: null, score: null, version: CURRICULUM_VERSION };
+      q.curriculumExcerpt.excerpt = String(text);
+      logActivity('عدّل مقتطف المنهج', qid + ' — المقتطف اتعدّل', { type: 'excerpt', qid: qid });
+    }
+    q.lastEditedBy = reviewer;
+    saveState();
+    renderAll();
+    renderDetails(q);
+    return true;
+  }
   function parseQuestionsFromText(text, source, sourceFile) {
     var stem = String(sourceFile || 'import.pdf').replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '').toUpperCase();
     if (!stem) stem = 'PDF';
@@ -4966,6 +5204,9 @@
       parsed.qid = 'PDF-' + stem + '-' + b.num;
       parsed.source = source || '';
       parsed.sourceFile = sourceFile || '';
+      // The limb comes from the file name (upper/lower); null stays
+      // null and normalizeQuestion defaults it to UL.
+      parsed.limb = detectLimbFromName(sourceFile);
       questions.push(parsed);
     });
     return { questions: questions, skipped: skipped };
@@ -5128,6 +5369,10 @@
     // Per-question agent summary (decision 11): the reporter's summary
     // for this question, stored on the question's own bank record.
     q.perQuestion = q.perQuestion || null;
+    // Curriculum excerpt matched at import (excerpt + file + page +
+    // score + version) — sanitized like the per-question summary, so
+    // a bad import can never smuggle extra fields in.
+    q.curriculumExcerpt = sanitizeCurriculumExcerpt(q.curriculumExcerpt);
     q.module = q.module || currentModule;
     q.limb = (q.limb && q.limb.trim()) ? q.limb.trim().toUpperCase() : 'UL';
     q.approved = false; // imported questions always start unapproved (manual approval only)
@@ -5162,12 +5407,18 @@
     $('jsonFileInput').value = ''; pendingJsonFile = null; $('importJsonBtn').disabled = true;
     toast('تم استيراد ' + qCount(imported.length) + ' من ' + fileName + ' — كلها غير معتمدة.');
   }
-  function importPdfQuestions(parsed) {
+  async function importPdfQuestions(parsed) {
     if (!canDo('upload')) { toast('دورك الحالي (' + ROLES[currentRole()].label + ') مش بيسمح بالاستيراد.'); return; }
     var fileName = (parsed[0] && parsed[0].sourceFile) || 'pdf-import.pdf';
-    var imported = appendQuestions(parsed.map(function (raw) {
+    var normalized = parsed.map(function (raw) {
       return normalizeQuestion(raw, raw.source || '', raw.sourceFile || fileName);
-    }), fileName);
+    });
+    // Curriculum matching happens at import: each question gets the
+    // best excerpt + citation stored on its own record (or null when
+    // nothing matched — never invented). A loader failure leaves every
+    // excerpt null; the import itself never blocks on it.
+    await attachCurriculumExcerpts(normalized);
+    var imported = appendQuestions(normalized, fileName);
     logActivity('استورد ملف PDF جديد', imported.length + ' سؤال دخلوا كمسودات محتاجة مراجعة');
     toast('تم استيراد ' + qCount(imported.length) + ' كمسودات من ' + fileName + ' — كلها غير معتمدة ومحتاجة مراجعة.');
   }
@@ -5428,6 +5679,25 @@
       return true;
     },
     _testJumpToQid: jumpToQid,
+    // Curriculum test hooks (retrieval wiring): load the published
+    // index, match an excerpt for a text + limb, import PDF-parsed
+    // questions with matching, and set an excerpt on a question.
+    _testLoadCurriculumIndex: loadCurriculumIndex,
+    _testMatchExcerpt: async function (text, limb) {
+      var index = await loadCurriculumIndex();
+      return matchCurriculumExcerpt(text, limb || null, index);
+    },
+    _testImportPdfQuestions: importPdfQuestions,
+    _testSetCurriculumExcerpt: function (qid, excerpt) {
+      var q = state.questions.find(function (x) { return x.qid === qid; });
+      if (!q) return false;
+      q.curriculumExcerpt = sanitizeCurriculumExcerpt(excerpt);
+      saveState();
+      renderDetails(q);
+      return q.curriculumExcerpt !== null;
+    },
+    _testCurriculumVersion: CURRICULUM_VERSION,
+    _testDetectLimb: detectLimbFromName,
     _testAgentRuns: function () { return agentRuns.slice(); },
     _testSetAgentRunsUnavailable: function (v) { agentRunsUnavailable = !!v; renderAgents(); },
     _testIsAdminUser: isAdminUser,

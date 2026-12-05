@@ -206,5 +206,38 @@ check('review screen shows the per-question summary in the details panel', appSr
 const regExt = (agents.agents || []).find((a) => a.id === 'extractor');
 check('registry extractor input is text + original filename (decision 9)', !!regExt && regExt.input.indexOf('Text + original filename') !== -1);
 
+// 40. Retrieval wiring: the curriculum index is published with the
+// site, the matcher + loader live in app.js, excerpts travel to the
+// three verifying agents only, and the Worker appends the reference
+// block to those three prompts.
+const idxDir = path.join(root, 'curriculum-index', '2026-12-03');
+const idxMeta = JSON.parse(fs.readFileSync(path.join(idxDir, 'index-meta.json'), 'utf8'));
+check('curriculum index meta: 16 files, 1603 chunks, version 2026-12-03', idxMeta.totals.files === 16 && idxMeta.totals.chunks === 1603 && idxMeta.version === '2026-12-03', JSON.stringify(idxMeta.totals));
+const idxFiles = fs.readdirSync(idxDir).filter((f) => f !== 'index-meta.json');
+check('curriculum index has 16 shards + meta (17 files)', idxFiles.length === 16, String(idxFiles.length));
+let idxTerms = {};
+let idxChunks = 0;
+idxFiles.forEach((f) => {
+  const shard = JSON.parse(fs.readFileSync(path.join(idxDir, f), 'utf8'));
+  idxChunks += (shard.chunks || []).length;
+  Object.keys(shard.terms || {}).forEach((t) => { idxTerms[t] = true; });
+});
+check('curriculum index shards hold 1603 chunks and 4591 terms', idxChunks === 1603 && Object.keys(idxTerms).length === 4591, idxChunks + ' chunks, ' + Object.keys(idxTerms).length + ' terms');
+check('curriculum index shards are small enough for one lookup each', idxFiles.every((f) => fs.statSync(path.join(idxDir, f)).size <= 300 * 1024), '');
+check('site has the curriculum loader + matcher + limb filter', appSrc.includes('function loadCurriculumIndex') && appSrc.includes('function matchCurriculumExcerpt') && appSrc.includes('function detectLimbFromName') && appSrc.includes('CURRICULUM_INDEX_BASE') && appSrc.includes("CURRICULUM_VERSION = '2026-12-03'"));
+check('matcher has the college boost and the phrase bonus', appSrc.includes('CURRICULUM_COLLEGE_BOOST') && appSrc.includes('CURRICULUM_PHRASE_BONUS') && appSrc.includes('1.25') && appSrc.includes('10'));
+check('import attaches excerpts and normalize sanitizes them', appSrc.includes('function attachCurriculumExcerpts') && appSrc.includes('await attachCurriculumExcerpts(normalized)') && appSrc.includes('q.curriculumExcerpt = sanitizeCurriculumExcerpt(q.curriculumExcerpt)'));
+check('run sends the excerpt only to solver/skeptic/source-reviewer', appSrc.includes("var EXCERPT_AGENTS = ['solver', 'skeptic', 'source-reviewer']") && appSrc.includes('input.curriculumExcerpt = q.curriculumExcerpt.excerpt') && appSrc.includes('input.curriculumExcerptMissing = true') && appSrc.includes('input.curriculumVersion = CURRICULUM_VERSION'));
+check('run log stores the curriculum version + excerpt use + citation', appSrc.includes('curriculumVersion: (outcome && outcome.curriculumVersion) || null') && appSrc.includes('curriculumExcerptUsed: outcome && outcome.curriculumExcerptUsed === true') && appSrc.includes('curriculumVersion: e.curriculumVersion || null') && appSrc.includes('curriculumVersion: r.curriculumVersion || null'));
+check('expanded run row shows the excerpt line', appSrc.includes('function runExcerptLine') && appSrc.includes('مقتطف المنهج: مستخدم') && appSrc.includes('مقتطف المنهج: غير موجود') && appSrc.includes('مقتطف المنهج: غير مطلوب لهذا الوكيل'));
+check('details panel shows the excerpt with edit + two-click clear', appSrc.includes('function curriculumExcerptHtml') && appSrc.includes('لا يوجد مقتطف من المنهج') && appSrc.includes('function saveCurriculumExcerpt') && appSrc.includes('تأكيد المسح؟') && !appSrc.includes('confirm('));
+check('worker appends the curriculum reference block to exactly the 3 verifying agents', (workerSrc.match(/\+ curriculumReferenceBlock\(input\)/g) || []).length === 3 && workerSrc.includes("var CURRICULUM_VERSION = '2026-12-03'") && workerSrc.includes('Curriculum reference: none attached'));
+check('worker echoes the curriculum version on run responses', workerSrc.includes('out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION'));
+const regSolver = (agents.agents || []).find((a) => a.id === 'solver');
+const regSkeptic = (agents.agents || []).find((a) => a.id === 'skeptic');
+const regSrcRev = (agents.agents || []).find((a) => a.id === 'source-reviewer');
+check('registry solver/skeptic/source-reviewer inputs mention the curriculum excerpt', !!regSolver && !!regSkeptic && !!regSrcRev && regSolver.input.indexOf('curriculum excerpt') !== -1 && regSkeptic.input.indexOf('curriculum excerpt') !== -1 && regSrcRev.input.indexOf('curriculum excerpt') !== -1);
+check('registry classifier input does not mention the curriculum excerpt', (agents.agents || []).find((a) => a.id === 'classifier').input.indexOf('curriculum excerpt') === -1);
+
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);
