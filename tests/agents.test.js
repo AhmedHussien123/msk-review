@@ -244,7 +244,7 @@ check('registry classifier input does not mention the curriculum excerpt', (agen
 //     Firebase; no question is auto-approved.
 const batch = agents.batch || {};
 check('registry has a batch object with the cron + tick', !!batch && batch.cron === '* * * * *' && batch.tick === 'one agent step per invocation' && batch.driver && batch.driver.indexOf('Cron Trigger') !== -1, JSON.stringify(batch && { cron: batch.cron, tick: batch.tick }));
-check('batch agents are the 6 per-question agents in stage order, no crosscheck (extractor excluded — it runs at import, Speedup S1)', JSON.stringify(batch.agents || []) === JSON.stringify(['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter']) && batch.crosscheck === false && typeof batch.agentsNote === 'string' && batch.agentsNote.indexOf('extractor') !== -1, JSON.stringify(batch.agents));
+check('batch agents are the 5 per-question agents in stage order, no crosscheck (extractor excluded — it runs at import, Speedup S1; reporter excluded — it runs once per batch, Speedup S2)', JSON.stringify(batch.agents || []) === JSON.stringify(['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer']) && batch.crosscheck === false && typeof batch.agentsNote === 'string' && batch.agentsNote.indexOf('extractor') !== -1 && batch.agentsNote.indexOf('reporter') !== -1 && typeof batch.reporter === 'string' && batch.reporter.indexOf('once per batch') !== -1, JSON.stringify(batch.agents));
 check('batch eligibility excludes approved/removed/needs-human/held-out/review-stage', typeof batch.eligibility === 'string' && batch.eligibility.indexOf('not approved') !== -1 && batch.eligibility.indexOf('not removed') !== -1 && batch.eligibility.indexOf('not needs-human') !== -1 && batch.eligibility.indexOf('not held-out') !== -1 && batch.eligibility.indexOf("before 'review'") !== -1, String(batch.eligibility));
 check('batch review gate: no reported/done without human approval', typeof batch.reviewGate === 'string' && batch.reviewGate.indexOf('without human approval') !== -1 && batch.reviewGate.indexOf('never auto-approved') !== -1, String(batch.reviewGate));
 check('batch state lives in the same KV namespace, Worker never writes Firebase', typeof batch.state === 'string' && batch.state.indexOf('msk-review-guard') !== -1 && typeof batch.sync === 'string' && batch.sync.indexOf('never writes to Firebase') !== -1, String(batch.state));
@@ -259,13 +259,30 @@ check('site sync replays decisions through setPipeline (gate enforced)', appSrc.
 // carries cached tokens + rate-limit headers.
 check('site pipeline excludes the extractor (still manually runnable)', appSrc.includes("a.id !== 'extractor' && isAgentEnabled(a.id)") && appSrc.includes('_testRunAgent: runAgentOnCurrent'), '');
 check('site batch agent list excludes the extractor', appSrc.includes("a.id !== 'extractor' && isAgentEnabled(a.id)"), '');
-check('worker batch create excludes the extractor from agentIds', workerSrc.includes("id !== 'extractor' && disabled.indexOf(id) === -1"), '');
+check('worker batch create excludes the extractor from agentIds', workerSrc.includes("id !== 'extractor' && id !== 'reporter' && disabled.indexOf(id) === -1"), '');
 check('worker tick skips a listed extractor step without a model call', workerSrc.includes("if (agentId === 'extractor')") && workerSrc.includes('extractor skipped in per-question pipeline'), '');
 check('worker batch input carries no text field (dedup)', workerSrc.indexOf('text: p.text') === -1 && workerSrc.includes('no `text`'), '');
 check('worker surfaces cached_tokens from prompt_tokens_details', workerSrc.includes('prompt_tokens_details') && workerSrc.includes('cached_tokens'), '');
 check('worker surfaces x-ratelimit-* headers in the run trace', workerSrc.includes('x-ratelimit-remaining-requests') && workerSrc.includes('x-ratelimit-remaining-tokens') && workerSrc.includes('rateLimit'), '');
 check('site run record stores the rate limit and shows it in the expanded row', appSrc.includes('rateLimit: rateLimit') && appSrc.includes('runRateLimitLine'), '');
 check('site pipeline waves are capped at 3 with provider-aware gaps', appSrc.includes('early.slice(i, i + 3)') && appSrc.includes("provider === 'groq' || provider === 'openrouter'") && appSrc.includes('2000 : 13000'), '');
+
+// 42. Speedup S2: reporter once per batch + skeptic wiring fix.
+//     The reporter runs once at batch end (never per question); the
+//     per-question summary is derived from the recorded decisions;
+//     the skeptic gets the solver's answer in both paths.
+check('site batch agent list excludes the reporter too', appSrc.includes("a.id !== 'reporter' && isAgentEnabled(a.id)"), '');
+check('worker batch create excludes the reporter from agentIds', workerSrc.includes("id !== 'reporter' && disabled.indexOf(id) === -1"), '');
+check('worker tick runs the reporter once at batch end, not per question', workerSrc.includes('function batchTickRunReport') && workerSrc.includes('return batchTickRunReport(env, rec)') && workerSrc.includes("rec.reportStatus = 'done'"), '');
+check('worker tick skips a listed reporter step without a model call', workerSrc.includes("if (agentId === 'reporter')") && workerSrc.includes('reporter runs once per batch, not per question'), '');
+check('worker derives the per-question summary from the recorded decisions', workerSrc.includes('function batchPerQuestionSummary') && workerSrc.includes('qs.perQuestion = batchPerQuestionSummary(qs)') && workerSrc.includes('function batchReportInput'), '');
+check('worker batch-end report retries 3 times, then errors and finishes anyway', workerSrc.includes('function batchTickReportFailed') && workerSrc.includes("rec.reportStatus = 'error'") && workerSrc.includes('reportAttempts >= BATCH_MAX_ATTEMPTS'), '');
+check('worker skeptic input carries the solver answer (batch path)', workerSrc.includes('input.solverAnswer') && workerSrc.includes('solverAnswerMissing') && workerSrc.includes("if (agentId === 'skeptic')"), '');
+check('site skeptic run carries the solver answer (manual path)', appSrc.includes("if (agentId === 'skeptic')") && appSrc.includes('input.solverAnswer') && appSrc.includes('solverAnswerMissing') && appSrc.includes('solverRun'), '');
+check('site applies the stored per-question summary at sync, reporter decision first', appSrc.includes('qs.perQuestion') && appSrc.includes('storePerQuestionSummary(q, { perQuestion: [qs.perQuestion] })') && appSrc.includes('_testBuildPerQuestionSummary'), '');
+check('site batch payload carries the option count for the summary', appSrc.includes('optionCount:'), '');
+check('site shows the batch-end report on the Agents page', appSrc.includes("var rbox = $('batchReport')") && appSrc.includes("b.reportStatus === 'done'") && appSrc.includes('تقرير الدفعة'), '');
+check('docs record Speedup S2 (batch-end reporter + skeptic wiring)', fs.readFileSync(path.join(root, 'docs', 'agents.md'), 'utf8').includes('## 8. التسريع (Speedup S2)') && fs.readFileSync(path.join(root, 'worker', 'README.md'), 'utf8').includes('Batch-end reporter (Speedup S2)'), '');
 
 console.log('TOTAL: agents checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);

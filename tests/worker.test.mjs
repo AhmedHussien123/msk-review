@@ -606,11 +606,14 @@ check('next-day tick auto-resumes and runs the pending source-reviewer once', t 
 // Finish BATCH-001: the solver (3rd model call) returns verified:false,
 // so the question must route to a human — while the general-reviewer
 // brief (decision 'human' by design) must NOT count toward that.
+// (Speedup S2: 5 agents per question — the reporter runs once per
+// batch, at batch end, so the 5 ticks here run solver, skeptic,
+// general-reviewer, then BATCH-002's classifier + source-reviewer.)
 let modelCalls = 0;
 fetchBehaviour = (url) => {
   modelCalls++;
-  // 1st model call after this point is the solver (skeptic 2nd,
-  // reporter 3rd; the general-reviewer calls no model).
+  // 1st model call after this point is the solver (skeptic 2nd;
+  // the general-reviewer calls no model).
   if (modelCalls === 1) return geminiText('{"answer":"B","reason":"excerpt does not support it","verified":false,"confidence":90}');
   return geminiOk();
 };
@@ -619,21 +622,34 @@ for (let i = 0; i < 5; i++) { t = await tickBatch(); }
 fetchBehaviour = null;
 c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
 const q1 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-001');
-check('BATCH-001 finished with needsHuman (solver verified:false)', !!q1 && !!q1.outcome && q1.outcome.needsHuman === true && q1.decisions.length === 6, JSON.stringify(q1 && { outcome: q1.outcome, steps: q1.decisions.length }));
+check('BATCH-001 finished with needsHuman (solver verified:false)', !!q1 && !!q1.outcome && q1.outcome.needsHuman === true && q1.decisions.length === 5, JSON.stringify(q1 && { outcome: q1.outcome, steps: q1.decisions.length }));
 check('solver decision carries verified:false in its result', !!q1 && (q1.decisions || []).some((d) => d.agent === 'solver' && d.result && d.result.verified === false), '');
 check('solver call carried the stored excerpt + citation', seenBodies.join('\n').indexOf('Supraspinatus initiates abduction from 0 to 18 degrees.') !== -1 && seenBodies.join('\n').indexOf('Upper limb تجميعات.pdf p3') !== -1, '');
-check('reporter decision is recorded with the question', !!q1 && (q1.decisions || []).some((d) => d.agent === 'reporter'), '');
+check('no reporter decision per question (Speedup S2: reporter runs once per batch)', !!q1 && !(q1.decisions || []).some((d) => d.agent === 'reporter'), '');
+check('per-question summary is stored on the question (Speedup S2)', !!q1 && !!q1.perQuestion && q1.perQuestion.qid === 'BATCH-001' && q1.perQuestion.solutionConfirmed === false && q1.perQuestion.finalStatus === 'needs-human', JSON.stringify(q1 && q1.perQuestion));
 
 // Finish BATCH-002 (no excerpt): all-ok decisions — the only 'human'
 // is the general-reviewer brief, which must NOT route it to a human.
+// (Speedup S2: the 6 ticks run solver, skeptic, general-reviewer,
+// then the batch-end reporter once, then two finished no-ops. The
+// reporter gets a proper report JSON — a missing report string is
+// treated as a failed attempt.)
 seenBodies.length = 0;
+fetchBehaviour = (url, init) => {
+  const body = (init && init.body) ? String(init.body) : '';
+  if (body.indexOf('You are the Reporter') !== -1) return geminiText('{"perQuestion":[],"report":"# تقرير الدفعة\\n\\nخلصت.","confidence":100}');
+  if (body.indexOf('You are the Solver') !== -1) return geminiText('{"answer":"A","reason":"curriculum supports it","verified":true,"confidence":90}');
+  return geminiOk();
+};
 for (let i = 0; i < 6; i++) { t = await tickBatch(); }
+fetchBehaviour = null;
 c = await callWorker({ method: 'GET', path: '/batch/sync', env: batchEnv });
 const q2 = c.json && c.json.questions && c.json.questions.find((q) => q.qid === 'BATCH-002');
-check('BATCH-002 finished clean (general-reviewer brief does not route to a human)', !!q2 && !!q2.outcome && q2.outcome.needsHuman === false && q2.decisions.length === 6, JSON.stringify(q2 && { outcome: q2.outcome, steps: q2.decisions.length }));
+check('BATCH-002 finished clean (general-reviewer brief does not route to a human)', !!q2 && !!q2.outcome && q2.outcome.needsHuman === false && q2.decisions.length === 5, JSON.stringify(q2 && { outcome: q2.outcome, steps: q2.decisions.length }));
 check('solver call for the excerpt-less question carries the none-attached note', seenBodies.join('\n').indexOf('Curriculum reference: none attached') !== -1, '');
+check('per-question summary is stored for BATCH-002 too', !!q2 && !!q2.perQuestion && q2.perQuestion.qid === 'BATCH-002' && q2.perQuestion.solutionConfirmed === true && q2.perQuestion.finalStatus === 'in-review', JSON.stringify(q2 && q2.perQuestion));
 c = await batchStatus();
-check('batch finished: 2 questions done, 1 needs-human', c.status === 200 && c.json && c.json.batch.status === 'finished' && c.json.batch.stats.questionsDone === 2 && c.json.batch.stats.questionsNeedsHuman === 1, JSON.stringify(c.json && c.json.batch && { status: c.json.batch.status, stats: c.json.batch.stats }));
+check('batch finished: 2 questions done, 1 needs-human, report done', c.status === 200 && c.json && c.json.batch.status === 'finished' && c.json.batch.stats.questionsDone === 2 && c.json.batch.stats.questionsNeedsHuman === 1 && c.json.batch.reportStatus === 'done' && c.json.batch.report && typeof c.json.batch.report.report === 'string' && c.json.batch.report.report.indexOf('تقرير الدفعة') !== -1, JSON.stringify(c.json && c.json.batch && { status: c.json.batch.status, stats: c.json.batch.stats, reportStatus: c.json.batch.reportStatus }));
 
 // Pause / resume / stop on a fresh batch, then create again.
 c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: batchEnv });
@@ -708,7 +724,7 @@ check('batch create accepts a question without text (extractor never runs in bat
 c = await callWorker({ method: 'POST', path: '/batch/stop', body: {}, env: s1Env });
 check('stop clears the no-text batch for the next create', c.status === 200 && c.json && c.json.status === 'stopped', JSON.stringify(c.json));
 c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: s1Env });
-check('create for the dedup batch succeeds', c.status === 200 && c.json && c.json.ok === true && JSON.stringify(c.json.agents) === JSON.stringify(['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter']), JSON.stringify(c.json && c.json.agents));
+check('create for the dedup batch succeeds', c.status === 200 && c.json && c.json.ok === true && JSON.stringify(c.json.agents) === JSON.stringify(['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer']), JSON.stringify(c.json && c.json.agents));
 seenBodies.length = 0;
 t = await s1Tick();
 check('dedup batch tick 1 runs the classifier, not the extractor', t && t.ok === true && t.agent === 'classifier', JSON.stringify(t));
@@ -727,6 +743,109 @@ seenUrls.length = 0;
 t = await s1Tick();
 s1Rec = JSON.parse(await s1Kv.get('batch:' + s1Rec.id));
 check('tick skips a listed extractor step without a model call', t && t.ok === true && t.skipped === true && t.agent === 'extractor' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 0 && s1Rec.pos.ai === 1, JSON.stringify(t) + ' pos=' + JSON.stringify(s1Rec.pos));
+
+// 15. Speedup S2: reporter once per batch + skeptic wiring fix.
+//     The reporter runs once at batch end (not per question); the
+//     per-question summary is derived from the recorded decisions;
+//     the skeptic gets the solver's answer to check.
+const s2Kv = mockKv();
+const s2Env = { MSK_GUARD_KV: s2Kv, GEMINI_API_KEY: 'env-key-123' };
+const s2Tick = () => worker.scheduled({ cron: '* * * * *' }, s2Env, {});
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [{ qid: 'BATCH-S2', question: 'BATCH-S2\nWhich muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03', optionCount: 2 }], selection: { rule: 'all-eligible' } }, env: s2Env });
+check('S2 batch create succeeds with 5 agents, no reporter', c.status === 200 && c.json && c.json.ok === true && JSON.stringify(c.json.agents) === JSON.stringify(['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer']), JSON.stringify(c.json && c.json.agents));
+// The skeptic must receive the solver's answer: stub the solver to
+// answer B with a reason, then read the skeptic's prompt body.
+seenBodies.length = 0;
+fetchBehaviour = (url, init) => {
+  const body = (init && init.body) ? String(init.body) : '';
+  if (body.indexOf('You are the Solver') !== -1) return geminiText('{"answer":"B","reason":"the excerpt points at the deltoid","verified":true,"confidence":88}');
+  if (body.indexOf('You are the Reporter') !== -1) return geminiText('{"perQuestion":[],"report":"# تقرير الدفعة\\n\\nسؤال واحد خلص.","confidence":100}');
+  return geminiOk();
+};
+for (let i = 0; i < 4; i++) { t = await s2Tick(); }
+const skepticBody = seenBodies.find((b) => b.indexOf('You are the Skeptic') !== -1) || '';
+check('skeptic prompt in a batch carries the solver answer to check', skepticBody.indexOf('solverAnswer') !== -1 && skepticBody.indexOf('\\"answer\\":\\"B\\"') !== -1 && skepticBody.indexOf('the excerpt points at the deltoid') !== -1, skepticBody.slice(0, 200));
+// Tick 5 is the general-reviewer (no model call — the question is
+// done); tick 6 is the batch-end reporter; tick 7 is the finished
+// no-op.
+t = await s2Tick();
+t = await s2Tick();
+check('batch-end reporter tick writes the report and finishes the batch', t && t.ok === true && t.finished === true && t.reportDone === true, JSON.stringify(t));
+t = await s2Tick();
+check('tick after the report is a no-op (batch finished)', t && t.ok === true && t.noop === true && t.reason === 'batch finished', JSON.stringify(t));
+c = await callWorker({ method: 'GET', path: '/batch/status', env: s2Env });
+check('S2 batch record carries reportStatus done + the report text', c.status === 200 && c.json && c.json.batch.reportStatus === 'done' && c.json.batch.report && c.json.batch.report.report.indexOf('تقرير الدفعة') !== -1, JSON.stringify(c.json && c.json.batch && { reportStatus: c.json.batch.reportStatus }));
+check('S2 batch per-question summary carries the solver answer + options flag', c.status === 200 && c.json && c.json.questions[0].perQuestion && c.json.questions[0].perQuestion.qid === 'BATCH-S2' && c.json.questions[0].perQuestion.solutionConfirmed === true && c.json.questions[0].perQuestion.verified && c.json.questions[0].perQuestion.verified.options === false, JSON.stringify(c.json && c.json.questions && c.json.questions[0].perQuestion));
+fetchBehaviour = null;
+
+// Defensive skip: a batch created before S2 may still list the
+// reporter per question — the tick must skip it without a model
+// call, and still record the outcome + per-question summary when
+// it was the question's last step.
+const s2bKv = mockKv();
+const s2bEnv = { MSK_GUARD_KV: s2bKv, GEMINI_API_KEY: 'env-key-123' };
+const s2bTick = () => worker.scheduled({ cron: '* * * * *' }, s2bEnv, {});
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [{ qid: 'BATCH-S2B', question: 'BATCH-S2B\nQ?\nA) x\nB) y', originalFile: 'f.pdf', sourceType: 'mock', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03', optionCount: 2 }], selection: { rule: 'all-eligible' } }, env: s2bEnv });
+let s2bRec = JSON.parse(await s2bKv.get('batch:' + (await s2bKv.get('batch:active'))));
+s2bRec.agentIds = ['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer', 'reporter'];
+s2bRec.pos = { qi: 0, ai: 5 };
+await s2bKv.put('batch:' + s2bRec.id, JSON.stringify(s2bRec));
+// The first 5 steps are already recorded, so the outcome is
+// derivable when the reporter step is skipped.
+const s2bQs = JSON.parse(await s2bKv.get('batch:' + s2bRec.id + ':q:BATCH-S2B'));
+s2bQs.decisions = ['classifier', 'source-reviewer', 'solver', 'skeptic', 'general-reviewer'].map((a) => ({ agent: a, decision: 'ok', confidence: 90, result: a === 'solver' ? { answer: 'A', verified: true } : {} }));
+await s2bKv.put('batch:' + s2bRec.id + ':q:BATCH-S2B', JSON.stringify(s2bQs));
+seenUrls.length = 0;
+t = await s2bTick();
+s2bRec = JSON.parse(await s2bKv.get('batch:' + s2bRec.id));
+const s2bQsAfter = JSON.parse(await s2bKv.get('batch:' + s2bRec.id + ':q:BATCH-S2B'));
+check('tick skips a listed reporter step without a model call', t && t.ok === true && t.skipped === true && t.agent === 'reporter' && seenUrls.filter((u) => u.indexOf('generateContent') !== -1).length === 0, JSON.stringify(t));
+check('skipped reporter still records the outcome + per-question summary', !!s2bQsAfter.outcome && !!s2bQsAfter.perQuestion && s2bQsAfter.perQuestion.qid === 'BATCH-S2B' && s2bRec.pos.qi === 1, JSON.stringify({ outcome: !!s2bQsAfter.outcome, perQuestion: !!s2bQsAfter.perQuestion, pos: s2bRec.pos }));
+
+// Report retry: the reporter fails 3 times, then the report is
+// 'error' and the batch finishes anyway (per-question summaries
+// are already stored).
+const s2cKv = mockKv();
+const s2cEnv = { MSK_GUARD_KV: s2cKv, GEMINI_API_KEY: 'env-key-123' };
+const s2cTick = () => worker.scheduled({ cron: '* * * * *' }, s2cEnv, {});
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [{ qid: 'BATCH-S2C', question: 'BATCH-S2C\nQ?\nA) x\nB) y', originalFile: 'f.pdf', sourceType: 'mock', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03', optionCount: 2 }], selection: { rule: 'all-eligible' } }, env: s2cEnv });
+for (let i = 0; i < 3; i++) { t = await s2cTick(); }
+fetchBehaviour = (url, init) => {
+  const body = (init && init.body) ? String(init.body) : '';
+  if (body.indexOf('You are the Reporter') !== -1) throw new Error('network down');
+  return geminiOk();
+};
+// Ticks 4-5 are the skeptic + general-reviewer; ticks 6-8 are the
+// three reporter attempts.
+t = await s2cTick();
+t = await s2cTick();
+t = await s2cTick();
+check('reporter failure 1 records a report attempt, batch stays active', t && t.ok === true && t.reportFailed === true && t.attempts === 1, JSON.stringify(t));
+t = await s2cTick();
+check('reporter failure 2 records attempt 2', t && t.ok === true && t.reportFailed === true && t.attempts === 2, JSON.stringify(t));
+t = await s2cTick();
+check('reporter failure 3 marks the report error and finishes the batch anyway', t && t.ok === true && t.reportFailed === true && t.attempts === 3, JSON.stringify(t));
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/status', env: s2cEnv });
+check('failed report batch is finished with reportStatus error + error recorded', c.status === 200 && c.json && c.json.batch.status === 'finished' && c.json.batch.reportStatus === 'error' && !!c.json.batch.reportError && !!c.json.questions[0].perQuestion, JSON.stringify(c.json && c.json.batch && { status: c.json.batch.status, reportStatus: c.json.batch.reportStatus }));
+
+// Disabled reporter: the report is 'skipped' and the batch finishes.
+const s2dKv = mockKv();
+const s2dEnv = { MSK_GUARD_KV: s2dKv, GEMINI_API_KEY: 'env-key-123' };
+const s2dTick = () => worker.scheduled({ cron: '* * * * *' }, s2dEnv, {});
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [{ qid: 'BATCH-S2D', question: 'BATCH-S2D\nQ?\nA) x\nB) y', originalFile: 'f.pdf', sourceType: 'mock', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03', optionCount: 2 }], selection: { rule: 'all-eligible' }, disabledAgents: ['reporter'] }, env: s2dEnv });
+for (let i = 0; i < 3; i++) { t = await s2dTick(); }
+// Ticks 4-5 are the skeptic + general-reviewer; tick 6 is the
+// (disabled) report step.
+t = await s2dTick();
+t = await s2dTick();
+t = await s2dTick();
+check('disabled reporter skips the report and finishes the batch', t && t.ok === true && t.finished === true && t.reportSkipped === true, JSON.stringify(t));
+c = await callWorker({ method: 'GET', path: '/batch/status', env: s2dEnv });
+check('disabled reporter batch has reportStatus skipped', c.status === 200 && c.json && c.json.batch.reportStatus === 'skipped', JSON.stringify(c.json && c.json.batch && c.json.batch.reportStatus));
+
+c = await callWorker({ method: 'GET', path: '/', env: s2Env });
+check('GET / reports the batch-end reporter', c.status === 200 && c.json && c.json.batch && c.json.batch.reporter === 'once per batch, at batch end (not per question)', JSON.stringify(c.json && c.json.batch));
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');

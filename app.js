@@ -1789,6 +1789,32 @@
     } else if (EXCERPT_AGENTS.indexOf(agentId) !== -1) {
       input.curriculumExcerptMissing = true;
     }
+    // Speedup S2: the skeptic checks the solver's proposed answer —
+    // it must not re-solve blind. The latest non-error solver run
+    // for this question (from the run log) carries the answer; the
+    // Worker JSON-stringifies the whole input into the skeptic
+    // prompt, so the field reaches the model. When there is no
+    // solver answer to check (solver not run yet, or it errored),
+    // the missing flag is sent instead — never invented.
+    if (agentId === 'skeptic') {
+      var solverRun = null;
+      for (var si = agentRuns.length - 1; si >= 0; si--) {
+        var sr = agentRuns[si];
+        if (sr && sr.agent === 'solver' && sr.qid === q.qid && sr.decision !== 'error') { solverRun = sr; break; }
+      }
+      if (solverRun) {
+        var sdet = solverRun.details || {};
+        input.solverAnswer = {
+          answer: typeof sdet.answer === 'string' ? sdet.answer : null,
+          reason: typeof solverRun.reason === 'string' ? solverRun.reason : '',
+          verified: typeof sdet.verified === 'boolean' ? sdet.verified : null,
+          verification: typeof sdet.verification === 'string' ? sdet.verification : null,
+          curriculumRef: typeof sdet.curriculumRef === 'string' ? sdet.curriculumRef : null
+        };
+      } else {
+        input.solverAnswerMissing = true;
+      }
+    }
     var disabled = AGENTS_UI.filter(function (x) { return !isAgentEnabled(x.id); }).map(function (x) { return x.id; });
     var ctrl = null;
     try { ctrl = new AbortController(); } catch (e) { ctrl = null; }
@@ -1944,22 +1970,29 @@
    * SAME functions the single-question flow uses — setPipeline (so
    * the review gate still blocks 'reported'/'done' without human
    * approval), recordAgentRun (run log + Firebase mirror), and
-   * storePerQuestionSummary (the reporter's summary on the question
-   * record). A question whose outcome is needs-human gets
+   * storePerQuestionSummary (the per-question summary on the question
+   * record — Speedup S2: the deterministic summary the Worker
+   * stored, or the reporter decision for pre-S2 batches, or the same
+   * fields derived locally as a fallback). A question whose outcome is needs-human gets
    * q.status = 'needs-human' and waits for a human; a clean question
    * waits at 'review' for the Muse loop + team approval. q.approved
    * is NEVER set here. Decisions carry the stable batch id
    * ('b-<batch>-<qid>-<agent>'), so a second sync skips rows already
-   * in the run log — sync is safe to run twice. */
+   * in the run log — sync is safe to run twice. The batch-end report
+   * (Speedup S2: the reporter runs once per batch) is shown on the
+   * Agents page from the batch record — it is not applied to the
+   * bank; the per-question summaries already are. */
   var batchStatusCache = null;
   var batchSyncing = false;
   var lastBatchScopeOptions = '';
   var BATCH_STATUS_LABEL = { active: 'شغالة', paused: 'موقوفة مؤقتًا', 'paused-cap': 'واقفة — حد الإنفاق اليومي', 'paused-error': 'واقفة — خطأ', finished: 'خلصت', stopped: 'اتوقفت نهائيًا' };
   function batchAgentIds() {
     // Speedup S1: the extractor runs at PDF import, never per
-    // question — the Worker also excludes it from the batch's agent
-    // list, so this only guards the "all agents stopped" check.
-    return AGENTS_UI.filter(function (a) { return a.id !== 'extractor' && isAgentEnabled(a.id); }).map(function (a) { return a.id; });
+    // question. Speedup S2: the reporter runs once per batch, at
+    // batch end, never per question. The Worker excludes both from
+    // the batch's agent list too, so this only guards the "all
+    // agents stopped" check.
+    return AGENTS_UI.filter(function (a) { return a.id !== 'extractor' && a.id !== 'reporter' && isAgentEnabled(a.id); }).map(function (a) { return a.id; });
   }
   function batchEligibleQuestions() {
     return state.questions.filter(function (q) {
@@ -1982,7 +2015,11 @@
       question: q.qid + '\n' + (q.question || '') + (optText ? '\n' + optText : ''),
       originalFile: q.sourceFile || 'unknown',
       sourceType: q.sourceType || 'unknown',
-      curriculumVersion: CURRICULUM_VERSION
+      curriculumVersion: CURRICULUM_VERSION,
+      // Speedup S2: the option count, so the Worker can derive the
+      // per-question summary's verified.options flag without
+      // guessing (the site's fields are the source of truth).
+      optionCount: ['A', 'B', 'C', 'D', 'E', 'F'].filter(function (k) { return !!q['option' + k]; }).length
     };
     if (q.curriculumExcerpt && q.curriculumExcerpt.excerpt) {
       p.curriculumExcerpt = q.curriculumExcerpt.excerpt;
@@ -2041,6 +2078,48 @@
       return null;
     });
   }
+  // Speedup S2 — the same deterministic per-question summary the
+  // Worker derives (batchPerQuestionSummary), derived locally from
+  // the recorded decisions. Used only as a fallback at sync when
+  // the Worker record carries no stored perQuestion (older
+  // batches); the fields and rules match the Worker's, so the two
+  // never disagree on what a summary says.
+  function buildPerQuestionSummary(q, qs) {
+    if (!q || !qs || typeof qs !== 'object') return null;
+    var byAgent = {};
+    (qs.decisions || []).forEach(function (d) { if (d && d.agent) byAgent[d.agent] = d; });
+    var entry = { qid: q.qid };
+    entry.status = (qs.outcome && qs.outcome.needsHuman) ? 'needs-human' : 'in-review';
+    var cls = byAgent.classifier && byAgent.classifier.result;
+    if (cls && typeof cls === 'object') {
+      var cparts = [];
+      if (typeof cls.limb === 'string' && cls.limb) cparts.push(cls.limb);
+      if (typeof cls.chapter === 'string' && cls.chapter) cparts.push(cls.chapter);
+      if (cparts.length) entry.classification = cparts.join(' — ');
+    }
+    var src = byAgent['source-reviewer'] && byAgent['source-reviewer'].result;
+    if (src && typeof src === 'object') {
+      var sparts = [];
+      if (typeof src.sourceType === 'string' && src.sourceType) sparts.push(src.sourceType);
+      if (typeof src.originalFile === 'string' && src.originalFile) sparts.push(src.originalFile);
+      if (sparts.length) entry.source = sparts.join(' — ');
+    }
+    var sol = byAgent.solver && byAgent.solver.result;
+    var skp = byAgent.skeptic && byAgent.skeptic.result;
+    var verified = {
+      source: !!byAgent['source-reviewer'],
+      duplicate: !!byAgent['source-reviewer'],
+      curriculum: !!(sol && sol.verification === 'curriculum'),
+      wording: !!byAgent.solver
+    };
+    var optCount = ['A', 'B', 'C', 'D', 'E', 'F'].filter(function (k) { return !!q['option' + k]; }).length;
+    verified.options = optCount >= 4;
+    entry.verified = verified;
+    entry.solutionConfirmed = !!(sol && sol.verified === true) && !(skp && skp.solutionVerified === false);
+    if (sol && Array.isArray(sol.changes) && sol.changes.length) entry.changes = sol.changes;
+    entry.finalStatus = entry.status;
+    return entry;
+  }
   function batchApplyQuestion(qs) {
     var q = state.questions.find(function (x) { return x.qid === qs.qid; });
     if (!q || !qs.outcome) return 'skipped';
@@ -2055,8 +2134,19 @@
       var stage = PIPELINE_STAGES[(d.stage || 1) - 1] ? PIPELINE_STAGES[(d.stage || 1) - 1].id : null;
       if (stage) setPipeline(qs.qid, stage, d.agent, typeof d.confidence === 'number' ? d.confidence : 0);
     });
+    // Speedup S2: the per-question summary no longer comes from a
+    // reporter decision — the reporter runs once per batch, at batch
+    // end. Priority: a reporter decision if the batch had one
+    // (pre-S2 batches), then the deterministic summary the Worker
+    // stored on the question record, then the same fields derived
+    // locally from the recorded decisions as a fallback.
     var rep = (qs.decisions || []).filter(function (d) { return d.agent === 'reporter' && d.result; })[0];
     if (rep) storePerQuestionSummary(q, rep.result);
+    else if (qs.perQuestion) storePerQuestionSummary(q, { perQuestion: [qs.perQuestion] });
+    else {
+      var derived = buildPerQuestionSummary(q, qs);
+      if (derived) storePerQuestionSummary(q, { perQuestion: [derived] });
+    }
     q.status = qs.outcome.needsHuman ? 'needs-human' : 'in-review';
     if (qs.outcome.needsHuman) q.batchNeedsHumanReason = qs.outcome.reason || '';
     else if (q.batchNeedsHumanReason) delete q.batchNeedsHumanReason;
@@ -2144,6 +2234,20 @@
         var badge = s.done ? (s.needsHuman ? '<span class="badge badge-amber">محتاج بشري</span>' : '<span class="badge badge-green">خلص</span>') : '<span class="badge">لسه</span>';
         return '<div class="log-row"><span class="lg-main"><span class="mono" dir="ltr">' + esc(s.qid) + '</span> ' + badge + ' <span class="lg-detail">' + (s.stepsDone || 0) + ' خطوات' + (s.outcome && s.outcome.reason ? ' — ' + esc(s.outcome.reason) : '') + '</span></span></div>';
       }).join('');
+    }
+    // Speedup S2: the batch-end report — the reporter runs once per
+    // batch, at batch end. Shown collapsed (the report is long); an
+    // error state says so instead of showing a stale report.
+    var rbox = $('batchReport');
+    if (rbox) {
+      if (!b || !b.reportStatus || b.reportStatus === 'pending') { rbox.innerHTML = ''; }
+      else if (b.reportStatus === 'done' && b.report && b.report.report) {
+        rbox.innerHTML = '<details class="run-row"><summary class="run-grid"><span><b>تقرير الدفعة</b></span><span class="lg-detail">' + esc((b.report.model || '') + (b.report.provider ? ' · ' + b.report.provider : '')) + '</span></summary><div class="run-details">' + esc(b.report.report).replace(/\n/g, '<br>') + '</div></details>';
+      } else if (b.reportStatus === 'error') {
+        rbox.innerHTML = '<div class="log-row"><span class="lg-main">تقرير الدفعة فشل بعد 3 محاولات: ' + esc(b.reportError || 'من غير سبب مكتوب') + ' — ملخصات الأسئلة محفوظة على كل سؤال.</span></div>';
+      } else if (b.reportStatus === 'skipped') {
+        rbox.innerHTML = '<div class="log-row"><span class="lg-main">تقرير الدفعة متخطّى — المراسل موقوف في الدفعة دي.</span></div>';
+      } else { rbox.innerHTML = ''; }
     }
   }
   function loadAudit() {
@@ -6057,6 +6161,7 @@
     _testBatchEligible: batchEligibleQuestions,
     _testBatchPayload: batchQuestionPayload,
     _testBatchAgentIds: batchAgentIds,
+    _testBuildPerQuestionSummary: buildPerQuestionSummary,
     _testBatchApply: batchApplyQuestion,
     _testSetQuestionStatus: function (qid, status) {
       var q = state.questions.find(function (x) { return x.qid === qid; });
