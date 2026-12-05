@@ -231,6 +231,12 @@ async function callGemini(apiKey, prompt) {
  * per-model budget test + quality A/B on openai/gpt-oss-20b and
  * qwen/qwen3.8-27b). An unknown id fails upstream and surfaces as
  * MODEL_ERROR, the same as an unknown body.openrouterModel.
+ * Speedup S3: without an override, the model comes from the
+ * per-agent split routing (GROQ_SPLIT_CHAIN — classifier and
+ * excerpt-grounded solver on qwen -> 20b -> 120b, everything else
+ * on 120b), with in-Groq failover on 5xx. RPD is per-model
+ * (measured 2026-12-05); TPD per-model is unverified, so the
+ * token cap is shared across Groq models (conservative).
  *
  * OpenRouter (verified 2026-12-04,
  * openrouter.ai/docs/api_reference/limits): :free models, 20 RPM /
@@ -243,6 +249,69 @@ async function callGemini(apiKey, prompt) {
  */
 const GROQ_API_BASE = 'https://api.groq.com/openai/v1';
 const GROQ_MODEL = 'openai/gpt-oss-120b';
+
+// Speedup S3 — multi-model split on Groq (measured 2026-12-05,
+// s3-measurements-2026-12-05.md in the goal workspace; 20 live Groq
+// calls). MEASURED, not assumed:
+// - RPD is PER-MODEL: each model's x-ratelimit-remaining-requests
+//   starts at 999 and decrements only on its own calls — 3,000
+//   requests/day across the three models, not 1,000.
+// - TPD is UNVERIFIABLE: Groq answers no TPD header (RPD + TPM
+//   only). Tokens are the binding constraint (~7,900/question), so
+//   the split does NOT claim 3x questions/day as verified — only the
+//   3x request budget is measured. If TPD is shared org-wide, the
+//   gain is latency + request headroom only.
+// - Quality A/B (3 questions x 3 models): classifier quality holds
+//   on all three (qwen missed Dr Omar's nerve-injury rule once —
+//   'Nerves & Dermatomes' instead of the last chapter); solver WITH
+//   a curriculum excerpt: all three correct (B, 95-100); solver
+//   WITHOUT an excerpt: 120b honestly abstained (human/65, verified
+//   false) while 20b (ok/95) and qwen (ok/100) FABRICATED a
+//   curriculum citation and claimed verified: true.
+// - qwen is flaky: 2/6 first calls failed 502 MODEL_ERROR
+//   (transient, succeeded on retry) — the split needs in-Groq
+//   failover. qwen is cheapest (1,110 tokens/call avg), 120b 1,370,
+//   20b most expensive (1,623 — verbose; it does NOT save tokens).
+//
+// ROUTING (the split):
+// - classifier: qwen -> 20b -> 120b (quality holds; qwen cheapest).
+// - solver: qwen -> 20b -> 120b ONLY when a curriculum excerpt is
+//   attached (grounded — all correct in the A/B); WITHOUT an excerpt
+//   the solver stays on 120b only — the smaller models fabricate
+//   verification when ungrounded, and 120b honestly abstains.
+// - every other agent: 120b (unmeasured on smaller models — never
+//   route an unmeasured agent on an assumption).
+// - body.groqModel (PR #48) still wins outright for one run
+//   (measurement override): a single-model chain; an unknown id
+//   fails upstream as MODEL_ERROR, like before.
+const GROQ_MODELS = {
+  '120b': 'openai/gpt-oss-120b',
+  '20b': 'openai/gpt-oss-20b',
+  qwen: 'qwen/qwen3.8-27b'
+};
+const GROQ_MODEL_KEYS = ['120b', '20b', 'qwen'];
+const GROQ_SPLIT_CHAIN = [GROQ_MODELS.qwen, GROQ_MODELS['20b'], GROQ_MODELS['120b']];
+
+function groqModelKey(model) {
+  if (model === GROQ_MODELS['120b']) return '120b';
+  if (model === GROQ_MODELS['20b']) return '20b';
+  if (model === GROQ_MODELS.qwen) return 'qwen';
+  return 'other';
+}
+
+function hasCurriculumExcerpt(input) {
+  return !!(input && typeof input.curriculumExcerpt === 'string' && input.curriculumExcerpt.trim());
+}
+
+// The ordered Groq model chain for one agent step. An explicit
+// body.groqModel is a single-model chain (PR #48 measurement
+// override); otherwise the split routing above.
+function groqModelChain(agentId, input, explicitModel) {
+  if (typeof explicitModel === 'string' && explicitModel) return [explicitModel];
+  if (agentId === 'classifier') return GROQ_SPLIT_CHAIN.slice();
+  if (agentId === 'solver') return hasCurriculumExcerpt(input) ? GROQ_SPLIT_CHAIN.slice() : [GROQ_MODELS['120b']];
+  return [GROQ_MODELS['120b']];
+}
 const OPENROUTER_API_BASE = 'https://openrouter.ai/api/v1';
 const OPENROUTER_MODELS_URL = 'https://openrouter.ai/api/v1/models';
 const OPENROUTER_DEFAULT_MODEL = 'google/gemma-4-31b-it:free'; // verified free on 2026-12-04; the live list is read first
@@ -703,6 +772,18 @@ function checkRateLimit(request) {
  *   counts — it still hit the provider).
  * - guard:cap:<provider> = optional per-provider daily cap override
  *   (integer as text); absent means the default below.
+ * - Groq only (Speedup S3): counts are PER MODEL —
+ *   guard:count:groq:<120b|20b|qwen|other>:<YYYY-MM-DD>, each capped
+ *   at 1,000/day (measured per-model RPD, 2026-12-05). The legacy key
+ *   guard:count:groq:<YYYY-MM-DD> is no longer written or read.
+ * - Groq only: guard:tokens:groq:<120b|20b|qwen|other>:<YYYY-MM-DD>
+ *   = tokens used by successful calls on that model that UTC day
+ *   (recorded after the call). The shared token cap (200,000/day
+ *   across all Groq models) is enforced against the SUM of the four
+ *   keys — TPD per-model is unverified, so the token cap is shared
+ *   (conservative).
+ * - Groq cap overrides are per model too:
+ *   guard:cap:groq:<120b|20b|qwen>.
  *
  * Defaults are the free-tier daily request caps (verified 2026-12-04):
  * Gemini 20/day, Groq 1,000/day, OpenRouter 50/day. All three
@@ -719,7 +800,16 @@ function checkRateLimit(request) {
  */
 const GUARD_KV_BINDING = 'MSK_GUARD_KV';
 const PROVIDERS = ['gemini', 'groq', 'openrouter'];
+// Daily REQUEST caps. Groq's 1,000 is PER MODEL (Speedup S3 —
+// measured per-model RPD, 2026-12-05): 3,000 requests/day across
+// the three models. Tokens are capped separately and shared (below).
 const DAILY_CAPS = { gemini: 20, groq: 1000, openrouter: 50 };
+const GROQ_REQUEST_CAP_PER_MODEL = 1000;
+// The official Groq TPD is 200,000/day, but Groq answers no TPD
+// header, so per-model TPD is unverified — this cap is SHARED
+// across all Groq models (conservative). If TPD turns out to be
+// per-model, this becomes a per-model cap.
+const GROQ_SHARED_TOKEN_CAP = 200000;
 
 function utcDay() {
   return new Date().toISOString().slice(0, 10);
@@ -729,14 +819,47 @@ function guardKv(env) {
   return (env && env[GUARD_KV_BINDING]) || null;
 }
 
-function guardCountKey(provider, day) {
+function guardCountKey(provider, day, modelKey) {
+  // Groq counts are per model (Speedup S3 — RPD is per-model,
+  // measured 2026-12-05). Every other provider counts per provider.
+  // The legacy key guard:count:groq:<day> is no longer written.
+  if (provider === 'groq' && modelKey) return 'guard:count:groq:' + modelKey + ':' + day;
   return 'guard:count:' + provider + ':' + day;
+}
+
+function guardCapKey(provider, modelKey) {
+  if (provider === 'groq' && modelKey) return 'guard:cap:groq:' + modelKey;
+  return 'guard:cap:' + provider;
+}
+
+function guardTokensKey(modelKey, day) {
+  return 'guard:tokens:groq:' + modelKey + ':' + day;
+}
+
+async function guardReadCount(kv, key) {
+  var raw = await kv.get(key);
+  var n = parseInt(raw || '0', 10);
+  return (isNaN(n) || n < 0) ? 0 : n;
+}
+
+async function guardCapFor(provider, modelKey, kv) {
+  var cap = DAILY_CAPS[provider];
+  var raw = await kv.get(guardCapKey(provider, modelKey));
+  if (raw !== null && raw !== undefined && raw !== '') {
+    var parsed = parseInt(raw, 10);
+    if (!isNaN(parsed) && parsed >= 0) cap = parsed;
+  }
+  return cap;
 }
 
 // Check one provider before calling it. Returns {ok:true, count, cap,
 // countKey} when the call may proceed, else {ok:false, status, error,
 // detail}. Never throws on a missing store — it reports it.
-async function guardCheck(provider, env) {
+// For Groq, modelKey is the model bucket ('120b' | '20b' | 'qwen' |
+// 'other') and the request cap is per model; ctx (optional, one per
+// Groq chain) memoizes the shared token total so a 3-model chain
+// reads it once instead of once per model attempt.
+async function guardCheck(provider, env, modelKey, ctx) {
   var kv = guardKv(env);
   if (!kv) {
     return { ok: false, status: 503, error: 'GUARD_STORE_UNAVAILABLE', detail: 'The cost guard has no store: the KV binding ' + GUARD_KV_BINDING + ' is not attached to this Worker. Attach the "msk-review-guard" namespace in Cloudflare (Workers > msk-review-agents > Settings > Bindings) and redeploy. Provider calls stay blocked until then.' };
@@ -746,20 +869,35 @@ async function guardCheck(provider, env) {
     return { ok: false, status: 423, error: 'PROVIDER_STOPPED', detail: 'Provider ' + provider + ' is stopped by the admin (cost guard). It is never called until an admin starts it again with POST /guard/start.' };
   }
   var day = utcDay();
-  var countKey = guardCountKey(provider, day);
-  var raw = await kv.get(countKey);
-  var count = parseInt(raw || '0', 10);
-  if (isNaN(count) || count < 0) count = 0;
-  var capRaw = await kv.get('guard:cap:' + provider);
-  var cap = DAILY_CAPS[provider];
-  if (capRaw !== null && capRaw !== undefined && capRaw !== '') {
-    var parsed = parseInt(capRaw, 10);
-    if (!isNaN(parsed) && parsed >= 0) cap = parsed;
-  }
+  var countKey = guardCountKey(provider, day, modelKey);
+  var count = await guardReadCount(kv, countKey);
+  var cap = await guardCapFor(provider, modelKey, kv);
   if (count >= cap) {
-    return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Provider ' + provider + ' reached its daily cap of ' + cap + ' requests (' + count + ' used today, UTC day ' + day + '). It is not called again until tomorrow, or until an admin raises the cap with POST /guard/cap.' };
+    return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Provider ' + provider + (provider === 'groq' && modelKey ? ' model ' + modelKey : '') + ' reached its daily cap of ' + cap + ' requests (' + count + ' used today, UTC day ' + day + '). It is not called again until tomorrow, or until an admin raises the cap with POST /guard/cap.' };
   }
-  return { ok: true, count: count, cap: cap, countKey: countKey };
+  // Groq token cap (Speedup S3): the official TPD is 200,000/day
+  // and Groq answers no TPD header, so per-model TPD is unverified
+  // — the cap is SHARED across Groq models (conservative). The total
+  // is the sum of the per-model token keys; it is read once per
+  // chain (ctx memo) because a failed model call records no tokens
+  // and the chain stops at the first success.
+  var tokenTotal = null;
+  if (provider === 'groq') {
+    if (ctx && typeof ctx.groqTokenTotal === 'number') {
+      tokenTotal = ctx.groqTokenTotal;
+    } else {
+      tokenTotal = 0;
+      var tokenKeys = GROQ_MODEL_KEYS.concat(['other']);
+      for (var ti = 0; ti < tokenKeys.length; ti++) {
+        tokenTotal += await guardReadCount(kv, guardTokensKey(tokenKeys[ti], day));
+      }
+      if (ctx) ctx.groqTokenTotal = tokenTotal;
+    }
+    if (tokenTotal >= GROQ_SHARED_TOKEN_CAP) {
+      return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Groq reached its shared daily token cap of ' + GROQ_SHARED_TOKEN_CAP + ' tokens (' + tokenTotal + ' used today, UTC day ' + day + '). TPD per-model is unverified, so the token cap is shared across Groq models. No Groq model is called again until tomorrow.' };
+    }
+  }
+  return { ok: true, count: count, cap: cap, countKey: countKey, modelKey: modelKey || null, tokenTotal: tokenTotal, tokenCap: provider === 'groq' ? GROQ_SHARED_TOKEN_CAP : null };
 }
 
 // Record one attempted call against the daily cap. Called after a
@@ -767,6 +905,22 @@ async function guardCheck(provider, env) {
 async function guardCount(provider, env, check) {
   var kv = guardKv(env);
   await kv.put(check.countKey, String(check.count + 1));
+}
+
+// Record the tokens of one successful Groq call against its model's
+// token key (Speedup S3). Best-effort by design: a failed put only
+// undercounts the conservative shared token cap — it must never fail
+// a run that already succeeded (the per-model request caps, whose
+// puts are enforced in guardCount, are the primary guard).
+async function guardRecordTokens(modelKey, env, usage) {
+  if (!usage || typeof usage.total !== 'number' || usage.total < 0) return;
+  var kv = guardKv(env);
+  if (!kv) return;
+  var key = guardTokensKey(modelKey, utcDay());
+  try {
+    var total = await guardReadCount(kv, key);
+    await kv.put(key, String(total + usage.total));
+  } catch (e) { /* best-effort token accounting — see above */ }
 }
 
 async function guardStatus(env) {
@@ -777,16 +931,42 @@ async function guardStatus(env) {
   for (var i = 0; i < PROVIDERS.length; i++) {
     var p = PROVIDERS[i];
     var stopped = await kv.get('guard:stopped:' + p);
-    var raw = await kv.get(guardCountKey(p, day));
-    var count = parseInt(raw || '0', 10);
-    if (isNaN(count) || count < 0) count = 0;
-    var capRaw = await kv.get('guard:cap:' + p);
-    var cap = DAILY_CAPS[p];
-    if (capRaw !== null && capRaw !== undefined && capRaw !== '') {
-      var parsed = parseInt(capRaw, 10);
-      if (!isNaN(parsed) && parsed >= 0) cap = parsed;
+    if (p === 'groq') {
+      // Speedup S3: per-model request counts/caps (RPD is per-model,
+      // measured 2026-12-05) + the shared token total (TPD per-model
+      // is unverified, so the token cap is shared). todayCount/cap
+      // stay the TOTALS across models, so older callers (the site's
+      // guard panel) keep showing a truthful total; the per-model
+      // breakdown rides in `models`.
+      var models = {};
+      var totalCount = 0, totalCap = 0, totalTokens = 0;
+      for (var m = 0; m < GROQ_MODEL_KEYS.length; m++) {
+        var mk = GROQ_MODEL_KEYS[m];
+        var mCount = await guardReadCount(kv, guardCountKey('groq', day, mk));
+        var mCap = await guardCapFor('groq', mk, kv);
+        var mTokens = await guardReadCount(kv, guardTokensKey(mk, day));
+        models[mk] = { todayCount: mCount, cap: mCap, todayTokens: mTokens };
+        totalCount += mCount;
+        totalCap += mCap;
+        totalTokens += mTokens;
+      }
+      // 'other' (an explicit unknown body.groqModel) has no cap
+      // override and no place in the total until it is actually used;
+      // when it is, its real usage still counts toward the totals.
+      var oCount = await guardReadCount(kv, guardCountKey('groq', day, 'other'));
+      var oTokens = await guardReadCount(kv, guardTokensKey('other', day));
+      if (oCount > 0 || oTokens > 0) {
+        models.other = { todayCount: oCount, cap: DAILY_CAPS.groq, todayTokens: oTokens };
+        totalCount += oCount;
+        totalCap += DAILY_CAPS.groq;
+        totalTokens += oTokens;
+      }
+      providers[p] = { stopped: stopped === '1', todayCount: totalCount, cap: totalCap, todayTokens: totalTokens, tokenCap: GROQ_SHARED_TOKEN_CAP, models: models };
+    } else {
+      var count = await guardReadCount(kv, guardCountKey(p, day));
+      var cap = await guardCapFor(p, null, kv);
+      providers[p] = { stopped: stopped === '1', todayCount: count, cap: cap };
     }
-    providers[p] = { stopped: stopped === '1', todayCount: count, cap: cap };
   }
   return { kv: true, day: day, providers: providers };
 }
@@ -805,8 +985,10 @@ async function guardStatus(env) {
  *   7 model fetches + guard KV ops approach the 50-subrequest cap,
  *   and the JSON/state handling risks the 10 ms CPU budget — and a
  *   cron failure is never retried, so a big tick that dies loses work.
- * - ONE agent step per tick fits: ~7 subrequests (guard gets + count
- *   put + 2 batch puts + 1 model fetch), ~2-4 ms CPU. At the 1-minute
+ * - ONE agent step per tick fits: ~10 subrequests (guard gets +
+ *   count put + token put + 2 batch puts + 1 model fetch), ~2-4 ms
+ *   CPU — a full 3-model Groq failover chain is ~30 subrequests,
+ *   still under the 50 cap. At the 1-minute
  *   cron cadence that is 60 steps/hour — far more than the Groq token
  *   budget allows anyway (25-40 questions/day = 150-280 steps/day),
  *   so the cron pace is never the bottleneck; the budget is.
@@ -886,14 +1068,15 @@ async function guardStatus(env) {
  * KV WRITE MATH (worst case, 40 questions/day): creation ~1 put per
  * question (<=500) + 2 batch puts + 1 guard-count put per model call
  * (5 model calls/question — the general-reviewer calls no model, and
- * the reporter runs once per batch instead of per question).
- * 40 questions ≈ 40 + 200 x 3 + 40 x 2 + 1 ≈ 720 puts/day against the
- * 1,000/day KV free cap. Under, but not by much: the token budget
- * bounds the calls, and a put failure pauses the batch with a clear
- * error instead of losing decisions (the idempotency check in step 2
- * is what makes that safe). If the team later outgrows KV, the store
- * to change is this module only — the tick and the endpoints do not
- * know Firebase exists.
+ * the reporter runs once per batch instead of per question) + 1
+ * token put per successful Groq call (Speedup S3).
+ * 40 questions ≈ 40 + 200 x 3 + 40 x 2 + 1 + ~200 token puts ≈ 920
+ * puts/day against the 1,000/day KV free cap. Under, but not by much:
+ * the token budget bounds the calls, and a put failure pauses the
+ * batch with a clear error instead of losing decisions (the
+ * idempotency check in step 2 is what makes that safe). If the team
+ * later outgrows KV, the store to change is this module only — the
+ * tick and the endpoints do not know Firebase exists.
  */
 const BATCH_ACTIVE_KEY = 'batch:active';
 const BATCH_MAX_QUESTIONS = 500;
@@ -1460,6 +1643,50 @@ function isValidProvider(p) {
   return PROVIDERS.indexOf(p) !== -1;
 }
 
+/**
+ * Groq call with the S3 split routing + in-Groq failover. The model
+ * chain comes from groqModelChain (agent + excerpt presence, or an
+ * explicit body.groqModel override). Each model attempt gets its own
+ * per-model guard check + count (each attempt is a real Groq request
+ * against that model's 1,000/day budget) and records its tokens
+ * after success; a failed model falls through to the next one in
+ * the chain. Returns {ok:true, call, failedAttempts} on success, or
+ * {ok:false, error, detail, failedAttempts} when every model failed.
+ * The failure aggregate is the first GUARD error in the chain when
+ * any model was guard-blocked (the batch pauses on it and resumes
+ * tomorrow — the caps are the binding failure), otherwise a
+ * MODEL_ERROR listing every model's failure (transient — the batch
+ * retries, then routes to a human).
+ */
+async function callGroqChain(prompt, keys, env, agentId, input, explicitModel) {
+  var chain = groqModelChain(agentId, input, explicitModel);
+  var failed = [];
+  var ctx = {}; // memoizes the shared token total across the chain
+  for (var i = 0; i < chain.length; i++) {
+    var model = chain[i];
+    var key = groqModelKey(model);
+    var g = await guardCheck('groq', env, key, ctx);
+    if (!g.ok) {
+      failed.push({ provider: 'groq', model: model, ok: false, error: g.error, detail: g.detail });
+      continue;
+    }
+    await guardCount('groq', env, g);
+    try {
+      var call = await callProvider('groq', prompt, keys, { groqModel: model });
+      await guardRecordTokens(key, env, call.usage);
+      return { ok: true, call: call, failedAttempts: failed };
+    } catch (err) {
+      failed.push({ provider: 'groq', model: model, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+    }
+  }
+  var guardFail = null;
+  for (var j = 0; j < failed.length; j++) {
+    if (failed[j].error === 'PROVIDER_STOPPED' || failed[j].error === 'DAILY_CAP_REACHED' || failed[j].error === 'GUARD_STORE_UNAVAILABLE') { guardFail = failed[j]; break; }
+  }
+  if (guardFail) return { ok: false, error: guardFail.error, detail: guardFail.detail, failedAttempts: failed };
+  return { ok: false, error: 'MODEL_ERROR', detail: failed.map(function (f) { return f.model + ': ' + (f.detail || f.error); }).join(' | '), failedAttempts: failed };
+}
+
 async function callProvider(provider, prompt, keys, opts) {
   if (provider === 'gemini') {
     if (!keys.gemini) throw new Error('NO_GEMINI_KEY: no Gemini API key was supplied (body apiKey, x-gemini-key header, or GEMINI_API_KEY secret).');
@@ -1543,20 +1770,39 @@ async function runCrosscheck(agent, body, env, request, started) {
       runs.push({ provider: provider, ok: false, error: 'NO_KEY', detail: 'No API key for provider ' + provider + '.' });
       continue;
     }
-    var g = await guardCheck(provider, env);
-    if (!g.ok) {
-      runs.push({ provider: provider, ok: false, error: g.error, detail: g.detail });
-      continue;
+    var call = null;
+    if (provider === 'groq') {
+      // Speedup S3: the Groq leg follows the same split routing +
+      // in-Groq failover as a normal run (same agent, same chain).
+      var chained = await callGroqChain(promptFn(body.input || {}), keys, env, agent.id, body.input, body.groqModel);
+      if (!chained.ok) {
+        runs.push({ provider: provider, ok: false, error: chained.error, detail: chained.detail });
+        continue;
+      }
+      call = chained.call;
+    } else {
+      var g = await guardCheck(provider, env);
+      if (!g.ok) {
+        runs.push({ provider: provider, ok: false, error: g.error, detail: g.detail });
+        continue;
+      }
+      await guardCount(provider, env, g);
+      try {
+        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
+      } catch (err) {
+        runs.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+        continue;
+      }
     }
-    await guardCount(provider, env, g);
+    var parsed;
     try {
-      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
-      var parsed = parseModelJson(call.text);
-      var ruled = applyConfidenceRule(agent, makeDecision(agent, parsed));
-      runs.push({ provider: provider, model: call.model, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage, rateLimit: call.rateLimit || null });
+      parsed = parseModelJson(call.text);
     } catch (err) {
       runs.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+      continue;
     }
+    var ruled = applyConfidenceRule(agent, makeDecision(agent, parsed));
+    runs.push({ provider: provider, model: call.model, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage, rateLimit: call.rateLimit || null });
   }
   var okRuns = runs.filter(function (r) { return r.ok; });
   var agree = null;
@@ -1610,33 +1856,59 @@ async function runAgent(agent, body, env, request) {
   var attempts = [];
   for (var i = 0; i < keyed.length; i++) {
     var provider = keyed[i];
-    var gc = await guardCheck(provider, env);
-    if (!gc.ok) {
-      attempts.push({ provider: provider, ok: false, error: gc.error, detail: gc.detail });
+    var call = null;
+    if (provider === 'groq') {
+      // Speedup S3: the Groq step follows the split routing (the
+      // model chain for this agent) with in-Groq failover. The chain
+      // helper does the per-model guard checks + counts + token
+      // recording; a failed model is recorded in the trace, and the
+      // step only fails over to the next provider when every model
+      // in the chain failed.
+      var chained = await callGroqChain(promptFn(body.input || {}), keys, env, agent.id, body.input, body.groqModel);
+      if (!chained.ok) {
+        attempts.push({ provider: 'groq', ok: false, error: chained.error, detail: chained.detail });
+        continue;
+      }
+      call = chained.call;
+      attempts = attempts.concat(chained.failedAttempts);
+    } else {
+      var gc = await guardCheck(provider, env);
+      if (!gc.ok) {
+        attempts.push({ provider: provider, ok: false, error: gc.error, detail: gc.detail });
+        continue;
+      }
+      await guardCount(provider, env, gc);
+      try {
+        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
+      } catch (err) {
+        attempts.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
+        continue;
+      }
+    }
+    var parsed;
+    try {
+      parsed = parseModelJson(call.text);
+    } catch (err) {
+      attempts.push({ provider: call.provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
       continue;
     }
-    await guardCount(provider, env, gc);
-    try {
-      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
-      var parsed = parseModelJson(call.text);
-      // Run trace (Phase 1 observability): the response carries the
-      // provider, the model actually used (primary or fallback), the
-      // server-side time and the token counts, so the site can log the
-      // full trace without a second call. Additive only — older callers
-      // read the same decision fields as before. `attempts` lists every
-      // provider tried before the one that answered.
-      var out = applyConfidenceRule(agent, makeDecision(agent, parsed));
-      out.provider = call.provider;
-      out.model = call.model;
-      out.serverMs = serverMs();
-      out.usage = call.usage;
-      out.rateLimit = call.rateLimit || null;
-      out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION;
-      out.attempts = attempts.concat([{ provider: call.provider, ok: true, model: call.model }]);
-      return json(out);
-    } catch (err) {
-      attempts.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
-    }
+    // Run trace (Phase 1 observability): the response carries the
+    // provider, the model actually used (primary or fallback), the
+    // server-side time and the token counts, so the site can log the
+    // full trace without a second call. Additive only — older callers
+    // read the same decision fields as before. `attempts` lists every
+    // provider tried before the one that answered — and, for Groq,
+    // every model in the chain that failed before the one that
+    // answered.
+    var out = applyConfidenceRule(agent, makeDecision(agent, parsed));
+    out.provider = call.provider;
+    out.model = call.model;
+    out.serverMs = serverMs();
+    out.usage = call.usage;
+    out.rateLimit = call.rateLimit || null;
+    out.curriculumVersion = (body && body.input && body.input.curriculumVersion) || CURRICULUM_VERSION;
+    out.attempts = attempts.concat([{ provider: call.provider, ok: true, model: call.model }]);
+    return json(out);
   }
   // Every provider failed. If the guard blocked all of them, report
   // the guard error (not a model error) — the fix is admin action,
@@ -1674,9 +1946,9 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' } });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, sharedTokenCap: GROQ_SHARED_TOKEN_CAP, tokenCapNote: 'TPD per-model is unverified (no TPD header) — the token cap is shared across Groq models (conservative). Only the 3x request budget (RPD per-model, measured 2026-12-05) is verified.' } });
     } else if (request.method === 'GET' && path === '/agents') {
-      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
+      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq, dailyCapPerModel: true, models: GROQ_MODEL_KEYS.map(function (k) { return { key: k, model: GROQ_MODELS[k], dailyCap: GROQ_REQUEST_CAP_PER_MODEL }; }), sharedTokenCap: GROQ_SHARED_TOKEN_CAP }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
       var agentId = decodeURIComponent(path.slice('/run/'.length));
       var agent = findAgent(agentId);
@@ -1726,18 +1998,35 @@ export default {
       } else if (path === '/guard/start') {
         await guardKv(env).delete('guard:stopped:' + gbody.provider);
         res = json({ ok: true, provider: gbody.provider, stopped: false });
+      } else if (gbody.provider === 'groq' && gbody.model !== undefined && gbody.model !== null && GROQ_MODEL_KEYS.indexOf(gbody.model) === -1) {
+        res = json({ error: 'INVALID_MODEL', detail: 'model must be one of: ' + GROQ_MODEL_KEYS.join(', ') }, 400);
       } else {
-        // /guard/cap: body {provider, cap} — cap is an integer >= 0
-        // (0 blocks the provider entirely); cap null clears the
-        // override back to the default.
+        // /guard/cap: body {provider, cap, model?} — cap is an integer
+        // >= 0 (0 blocks the provider entirely); cap null clears the
+        // override back to the default. For Groq the cap is PER MODEL
+        // (Speedup S3 — RPD is per-model, measured 2026-12-05):
+        // without `model` it sets all three models' caps; with
+        // `model` ('120b' | '20b' | 'qwen') it sets one model's cap.
         if (gbody.cap === null || gbody.cap === undefined) {
-          await guardKv(env).delete('guard:cap:' + gbody.provider);
-          res = json({ ok: true, provider: gbody.provider, cap: DAILY_CAPS[gbody.provider], override: false });
+          if (gbody.provider === 'groq') {
+            var clearKeys = gbody.model ? [gbody.model] : GROQ_MODEL_KEYS;
+            for (var ci = 0; ci < clearKeys.length; ci++) await guardKv(env).delete(guardCapKey('groq', clearKeys[ci]));
+            res = json({ ok: true, provider: 'groq', cap: DAILY_CAPS.groq, perModel: true, override: false });
+          } else {
+            await guardKv(env).delete('guard:cap:' + gbody.provider);
+            res = json({ ok: true, provider: gbody.provider, cap: DAILY_CAPS[gbody.provider], override: false });
+          }
         } else if (typeof gbody.cap !== 'number' || Math.floor(gbody.cap) !== gbody.cap || gbody.cap < 0) {
           res = json({ error: 'INVALID_CAP', detail: 'cap must be an integer >= 0, or null to clear the override.' }, 400);
         } else {
-          await guardKv(env).put('guard:cap:' + gbody.provider, String(gbody.cap));
-          res = json({ ok: true, provider: gbody.provider, cap: gbody.cap, override: true });
+          if (gbody.provider === 'groq') {
+            var setKeys = gbody.model ? [gbody.model] : GROQ_MODEL_KEYS;
+            for (var si = 0; si < setKeys.length; si++) await guardKv(env).put(guardCapKey('groq', setKeys[si]), String(gbody.cap));
+            res = json({ ok: true, provider: 'groq', cap: gbody.cap, perModel: true, override: true });
+          } else {
+            await guardKv(env).put('guard:cap:' + gbody.provider, String(gbody.cap));
+            res = json({ ok: true, provider: gbody.provider, cap: gbody.cap, override: true });
+          }
         }
       }
     } else if (request.method === 'GET' && path === '/guard/status') {
