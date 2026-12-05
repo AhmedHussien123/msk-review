@@ -73,6 +73,12 @@ then `nvidia/nemotron-3.5-lightning:free`, else the first free model
 If the list cannot be read, the documented default
 `google/gemma-4-31b-it:free` (verified free on 2026-12-04) is used.
 
+Groq model: the default is `openai/gpt-oss-120b`. `body.groqModel`
+overrides it per run (S3 measurement: per-model budget test +
+quality A/B on `openai/gpt-oss-20b` and `qwen/qwen3.8-27b`). An
+unknown id fails upstream and surfaces as `MODEL_ERROR`, the same
+as an unknown `body.openrouterModel`.
+
 ## Cross-check (Phase 2)
 
 `POST /run/:agent` with `crosscheck: true` runs the same agent on two

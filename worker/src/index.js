@@ -227,6 +227,10 @@ async function callGemini(apiKey, prompt) {
  * Groq (verified 2026-12-04, console.groq.com/docs/rate-limits):
  * model openai/gpt-oss-120b, free tier 30 RPM / 1,000 RPD / 8,000 TPM /
  * 200,000 TPD, limits per organization. Key: env.GROQ_API_KEY only.
+ * body.groqModel overrides the model per run (S3 measurement:
+ * per-model budget test + quality A/B on openai/gpt-oss-20b and
+ * qwen/qwen3.8-27b). An unknown id fails upstream and surfaces as
+ * MODEL_ERROR, the same as an unknown body.openrouterModel.
  *
  * OpenRouter (verified 2026-12-04,
  * openrouter.ai/docs/api_reference/limits): :free models, 20 RPM /
@@ -1464,7 +1468,8 @@ async function callProvider(provider, prompt, keys, opts) {
   }
   if (provider === 'groq') {
     if (!keys.groq) throw new Error('NO_GROQ_KEY: the GROQ_API_KEY Worker secret is not set.');
-    var gr = await callOpenAICompatible(GROQ_API_BASE, keys.groq, GROQ_MODEL, prompt, 'Groq');
+    var groqModel = (opts && opts.groqModel) || GROQ_MODEL;
+    var gr = await callOpenAICompatible(GROQ_API_BASE, keys.groq, groqModel, prompt, 'Groq');
     return { text: gr.text, provider: 'groq', model: gr.model, usage: gr.usage, rateLimit: gr.rateLimit };
   }
   if (provider === 'openrouter') {
@@ -1545,7 +1550,7 @@ async function runCrosscheck(agent, body, env, request, started) {
     }
     await guardCount(provider, env, g);
     try {
-      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
+      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
       var parsed = parseModelJson(call.text);
       var ruled = applyConfidenceRule(agent, makeDecision(agent, parsed));
       runs.push({ provider: provider, model: call.model, ok: true, decision: ruled.decision, confidence: ruled.confidence, reason: ruled.reason, result: ruled.result, serverMs: Date.now() - legStarted, usage: call.usage, rateLimit: call.rateLimit || null });
@@ -1612,7 +1617,7 @@ async function runAgent(agent, body, env, request) {
     }
     await guardCount(provider, env, gc);
     try {
-      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
+      var call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
       var parsed = parseModelJson(call.text);
       // Run trace (Phase 1 observability): the response carries the
       // provider, the model actually used (primary or fallback), the
