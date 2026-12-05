@@ -1846,6 +1846,24 @@ async function loadPage(port, seedStorage, opts) {
     check('synced needs-human question drops out of eligibility', w25.MSK_APP._testBatchEligible().every((q) => q.qid !== qSyncNH), qSyncNH);
     const syncedAgain25 = await w25.MSK_APP._testBatchSync();
     check('second sync adds no duplicate run rows (idempotent)', syncedAgain25 === true && w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId && r.batchRunId.indexOf('b-test-41-') === 0).length === 12, String(w25.MSK_APP._testAgentRuns().filter((r) => r.batchRunId).length));
+    // Follow-up fixes: a paged /batch/sync (hasMore) is followed
+    // until every page is applied — one question per page here, so
+    // the loop must fetch both pages.
+    let syncPages25 = 0;
+    const pagedSync25 = batchSyncPayload25;
+    w25.fetch = async (url, opts) => {
+      const s = String(url);
+      if (s.indexOf('/batch/sync') !== -1) {
+        syncPages25++;
+        const m = s.match(/offset=(\d+)/);
+        const off = m ? parseInt(m[1], 10) : 0;
+        const pageQs = pagedSync25.questions.slice(off, off + 1);
+        return { ok: true, status: 200, json: async () => ({ ok: true, batch: pagedSync25.batch, questions: pageQs, offset: off, limit: 1, total: pagedSync25.questions.length, hasMore: off + 1 < pagedSync25.questions.length }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const syncedPaged25 = await w25.MSK_APP._testBatchSync();
+    check('paged /batch/sync is followed to the last page (2 pages for 2 questions)', syncedPaged25 === true && syncPages25 === 2, 'pages=' + syncPages25 + ' synced=' + syncedPaged25);
     // 42. Speedup S1: cache instrumentation + extractor skip + text
     //     dedup + provider-aware pacing. Fresh page (w26); fetch is
     //     stubbed with a deferred Worker (60ms per call) so the
@@ -1975,6 +1993,39 @@ async function loadPage(port, seedStorage, opts) {
         { agent: 'skeptic', decision: 'ok', result: { solutionVerified: true } }
       ] });
     check('human solver shows NO verified curriculum/wording marks even with verification in its result', !!sumHum27 && sumHum27.verified && sumHum27.verified.curriculum === false && sumHum27.verified.wording === false && sumHum27.verified.source === true, JSON.stringify(sumHum27 && sumHum27.verified));
+    // Follow-up fixes: solutionConfirmed needs the skeptic to have
+    // ACTUALLY checked the solution — a missing, errored, or
+    // 'human' skeptic never confirms it, even when the solver says
+    // verified.
+    const sumNoSkp27 = w27.MSK_APP._testBuildPerQuestionSummary(
+      { qid: 'Q-NOSKP', optionA: 'x', optionB: 'y', optionC: 'z', optionD: 'w' },
+      { outcome: { needsHuman: true }, decisions: [
+        { agent: 'classifier', decision: 'ok', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+        { agent: 'source-reviewer', decision: 'ok', result: { sourceType: 'mock', originalFile: 'f.pdf', verified: { source: true, duplicate: true, curriculum: true } } },
+        { agent: 'solver', decision: 'ok', result: { answer: 'A', verified: true, verification: 'curriculum' } },
+        { agent: 'general-reviewer', decision: 'human', result: { brief: {} } }
+      ] });
+    check('missing skeptic → solutionConfirmed is false', !!sumNoSkp27 && sumNoSkp27.solutionConfirmed === false, JSON.stringify(sumNoSkp27 && sumNoSkp27.solutionConfirmed));
+    const sumSkpErr27 = w27.MSK_APP._testBuildPerQuestionSummary(
+      { qid: 'Q-SKPERR', optionA: 'x', optionB: 'y', optionC: 'z', optionD: 'w' },
+      { outcome: { needsHuman: true }, decisions: [
+        { agent: 'classifier', decision: 'ok', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+        { agent: 'source-reviewer', decision: 'ok', result: { sourceType: 'mock', originalFile: 'f.pdf', verified: { source: true, duplicate: true, curriculum: true } } },
+        { agent: 'solver', decision: 'ok', result: { answer: 'A', verified: true, verification: 'curriculum' } },
+        { agent: 'skeptic', decision: 'error', confidence: 0, reason: 'Agent failed 3 times', result: null },
+        { agent: 'general-reviewer', decision: 'human', result: { brief: {} } }
+      ] });
+    check('errored skeptic → solutionConfirmed is false', !!sumSkpErr27 && sumSkpErr27.solutionConfirmed === false, JSON.stringify(sumSkpErr27 && sumSkpErr27.solutionConfirmed));
+    const sumSkpHum27 = w27.MSK_APP._testBuildPerQuestionSummary(
+      { qid: 'Q-SKPHUM', optionA: 'x', optionB: 'y', optionC: 'z', optionD: 'w' },
+      { outcome: { needsHuman: true }, decisions: [
+        { agent: 'classifier', decision: 'ok', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+        { agent: 'source-reviewer', decision: 'ok', result: { sourceType: 'mock', originalFile: 'f.pdf', verified: { source: true, duplicate: true, curriculum: true } } },
+        { agent: 'solver', decision: 'ok', result: { answer: 'A', verified: true, verification: 'curriculum' } },
+        { agent: 'skeptic', decision: 'human', confidence: 60, reason: 'Confidence 60% is below the 70% threshold', result: { verdict: 'no-break', solutionVerified: true } },
+        { agent: 'general-reviewer', decision: 'human', result: { brief: {} } }
+      ] });
+    check('human skeptic → solutionConfirmed is false', !!sumSkpHum27 && sumSkpHum27.solutionConfirmed === false, JSON.stringify(sumSkpHum27 && sumSkpHum27.solutionConfirmed));
     // Sync applies the stored per-question summary (no reporter
     // decision in an S2 batch) — and falls back to the derived one.
     const qApply27 = w27.MSK_APP._testBatchEligible()[0];

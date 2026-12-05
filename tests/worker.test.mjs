@@ -1210,6 +1210,12 @@ c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions:
 for (let i = 0; i < 10; i++) { t = await fixTickF(); }
 let fixRecF = await fixBatchRecord(fixKvF);
 check('read-failure batch reached the report phase', !!fixRecF && fixRecF.pos.qi >= 2 && fixRecF.reportStatus === 'pending', JSON.stringify(fixRecF && { pos: fixRecF.pos, reportStatus: fixRecF.reportStatus }));
+// Follow-up fixes: entries are now staged at question finish, so a
+// fresh batch never reads in the report phase — simulate an OLD
+// batch (nothing staged) so the read phase actually has to read.
+fixRecF.reportEntries = [];
+fixRecF.reportReadOffset = 0;
+await fixKvF.put('batch:' + fixRecF.id, JSON.stringify(fixRecF));
 const fixFailKv = {
   _store: fixKvF._store,
   get: async (k) => { if (String(k).indexOf(':q:') !== -1) throw new Error('kv down'); return fixKvF.get(k); },
@@ -1240,6 +1246,217 @@ t = await fixTickT();
 fetchBehaviour = null;
 fixRecT = await fixBatchRecord(fixKvT);
 check('stale report phase times out to reportStatus error', !!fixRecT && fixRecT.reportStatus === 'error' && fixRecT.status === 'finished' && (fixRecT.reportError || '').indexOf('timed out') !== -1, JSON.stringify(fixRecT && { reportStatus: fixRecT.reportStatus, reportError: fixRecT.reportError }));
+
+// 20. Follow-up fixes (user review #2, 2026-12-05): solutionConfirmed
+// gating, reporter timeout reset on resume, staging at finish,
+// /batch/status + /batch/sync pagination, and the 40-word reason
+// cap enforced in code.
+
+// 20a. The reason cap is enforced in code: a model reason longer
+// than 40 words is stored/returned truncated to 40 words, at a
+// word boundary; a short reason passes through untouched.
+const fLongReason = Array.from({ length: 50 }, function (_, i) { return 'word' + (i + 1); }).join(' ');
+fetchBehaviour = (url, init) => {
+  var s = String((init && init.body) || '');
+  if (s.indexOf('You are the Classifier') !== -1) return geminiText('{"limb":"UL","chapter":"Scapular Ms","status":"verified","confidence":95,"reason":"' + fLongReason + '"}');
+  return fixModelResponse(init);
+};
+r = await runAgent('classifier', { ip: '127.0.0.20', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('a reason longer than 40 words is truncated to 40 in the returned decision', r.status === 200 && r.json.reason && r.json.reason.split(/\s+/).length === 40 && r.json.reason.split(/\s+/)[0] === 'word1' && r.json.reason.split(/\s+/)[39] === 'word40', 'status=' + r.status + ' words=' + (r.json.reason ? r.json.reason.split(/\s+/).length : 'none'));
+fetchBehaviour = (url, init) => fixModelResponse(init);
+r = await runAgent('classifier', { ip: '127.0.0.21', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+check('a short reason passes through unchanged', r.status === 200 && r.json.reason === 'ok', 'status=' + r.status + ' reason=' + r.json.reason);
+fetchBehaviour = null;
+
+// 20b. The error decision after 3 failed attempts caps its reason
+// too — a long model error must not be stored whole.
+const fKvErr = mockKv();
+const fEnvErr = { MSK_GUARD_KV: fKvErr, GEMINI_API_KEY: 'env-key-123' };
+const fTickErr = () => worker.scheduled({ cron: '* * * * *' }, fEnvErr, {});
+let fErrLeft = 3;
+fetchBehaviour = (url, init) => {
+  if (fErrLeft > 0) { fErrLeft--; throw new Error('model exploded ' + Array.from({ length: 50 }, function () { return 'boom'; }).join(' ')); }
+  return fixModelResponse(init);
+};
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fEnvErr });
+for (let i = 0; i < 7; i++) { t = await fTickErr(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fEnvErr });
+const fQErr = c.json && c.json.questions && c.json.questions[0];
+const fErrDec = fQErr && (fQErr.decisions || []).find(function (d) { return d.agent === 'classifier' && d.decision === 'error'; });
+check('error decision reason is capped at 40 words', !!fErrDec && fErrDec.reason && fErrDec.reason.split(/\s+/).length <= 40, JSON.stringify(fErrDec && fErrDec.reason && fErrDec.reason.split(/\s+/).length));
+
+// 20c. solutionConfirmed: the skeptic must actually check the
+// solution. Missing, errored, or 'human' skeptic → false; an 'ok'
+// skeptic with no breaks + a verified solver → true.
+const fKvSkH = mockKv();
+const fEnvSkH = { MSK_GUARD_KV: fKvSkH, GEMINI_API_KEY: 'env-key-123' };
+const fTickSkH = () => worker.scheduled({ cron: '* * * * *' }, fEnvSkH, {});
+fetchBehaviour = (url, init) => {
+  var s = String((init && init.body) || '');
+  if (s.indexOf('You are the Skeptic') !== -1) return geminiText('{"verdict":"no-break","solutionVerified":true,"confidence":60,"reason":"not sure"}');
+  return fixModelResponse(init);
+};
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fEnvSkH });
+for (let i = 0; i < 6; i++) { t = await fTickSkH(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fEnvSkH });
+const fQSkH = c.json && c.json.questions && c.json.questions[0];
+check('skeptic routed to human → solutionConfirmed is false', !!fQSkH && !!fQSkH.perQuestion && fQSkH.perQuestion.solutionConfirmed === false, JSON.stringify(fQSkH && fQSkH.perQuestion && fQSkH.perQuestion.solutionConfirmed));
+check('skeptic decision is recorded as human (low confidence)', !!fQSkH && (fQSkH.decisions || []).some(function (d) { return d.agent === 'skeptic' && d.decision === 'human'; }), JSON.stringify(fQSkH && fQSkH.decisions && fQSkH.decisions.map(function (d) { return d.agent + ':' + d.decision; })));
+
+const fKvSkM = mockKv();
+const fEnvSkM = { MSK_GUARD_KV: fKvSkM, GEMINI_API_KEY: 'env-key-123' };
+const fTickSkM = () => worker.scheduled({ cron: '* * * * *' }, fEnvSkM, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' }, disabledAgents: ['skeptic'] }, env: fEnvSkM });
+for (let i = 0; i < 5; i++) { t = await fTickSkM(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fEnvSkM });
+const fQSkM = c.json && c.json.questions && c.json.questions[0];
+check('missing skeptic → solutionConfirmed is false', !!fQSkM && !!fQSkM.perQuestion && fQSkM.perQuestion.solutionConfirmed === false, JSON.stringify(fQSkM && fQSkM.perQuestion && fQSkM.perQuestion.solutionConfirmed));
+check('no skeptic decision is recorded when the skeptic is disabled', !!fQSkM && !(fQSkM.decisions || []).some(function (d) { return d.agent === 'skeptic'; }), JSON.stringify(fQSkM && fQSkM.decisions && fQSkM.decisions.map(function (d) { return d.agent; })));
+
+const fKvSkE = mockKv();
+const fEnvSkE = { MSK_GUARD_KV: fKvSkE, GEMINI_API_KEY: 'env-key-123' };
+const fTickSkE = () => worker.scheduled({ cron: '* * * * *' }, fEnvSkE, {});
+let fSkErrLeft = 3;
+fetchBehaviour = (url, init) => {
+  var s = String((init && init.body) || '');
+  if (s.indexOf('You are the Skeptic') !== -1) {
+    if (fSkErrLeft > 0) { fSkErrLeft--; throw new Error('model down'); }
+  }
+  return fixModelResponse(init);
+};
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fEnvSkE });
+for (let i = 0; i < 8; i++) { t = await fTickSkE(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fEnvSkE });
+const fQSkE = c.json && c.json.questions && c.json.questions[0];
+check('errored skeptic → solutionConfirmed is false', !!fQSkE && !!fQSkE.perQuestion && fQSkE.perQuestion.solutionConfirmed === false, JSON.stringify(fQSkE && fQSkE.perQuestion && fQSkE.perQuestion.solutionConfirmed));
+check('skeptic decision is recorded as error', !!fQSkE && (fQSkE.decisions || []).some(function (d) { return d.agent === 'skeptic' && d.decision === 'error'; }), JSON.stringify(fQSkE && fQSkE.decisions && fQSkE.decisions.map(function (d) { return d.agent + ':' + d.decision; })));
+
+const fKvOk = mockKv();
+const fEnvOk = { MSK_GUARD_KV: fKvOk, GEMINI_API_KEY: 'env-key-123' };
+const fTickOk = () => worker.scheduled({ cron: '* * * * *' }, fEnvOk, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fEnvOk });
+for (let i = 0; i < 6; i++) { t = await fTickOk(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fEnvOk });
+const fQOk = c.json && c.json.questions && c.json.questions[0];
+check('ok skeptic with no breaks + verified solver → solutionConfirmed is true', !!fQOk && !!fQOk.perQuestion && fQOk.perQuestion.solutionConfirmed === true, JSON.stringify(fQOk && fQOk.perQuestion && fQOk.perQuestion.solutionConfirmed));
+
+// 20d. The report timeout resets on resume: a batch paused by the
+// cap (or by an admin) and resumed after the 60-minute window
+// still completes with a report instead of 'error'.
+// (d1) Manual pause + resume.
+const fKvR = mockKv();
+const fEnvR = { MSK_GUARD_KV: fKvR, GEMINI_API_KEY: 'env-key-123' };
+const fTickR = () => worker.scheduled({ cron: '* * * * *' }, fEnvR, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fEnvR });
+for (let i = 0; i < 5; i++) { t = await fTickR(); }
+let fRecR = await fixBatchRecord(fKvR);
+check('resume batch reached the report phase', !!fRecR && fRecR.pos.qi >= 1 && fRecR.reportStatus === 'pending', JSON.stringify(fRecR && { pos: fRecR.pos, reportStatus: fRecR.reportStatus }));
+fRecR.reportStartedAt = Date.now() - 61 * 60 * 1000;
+await fKvR.put('batch:' + fRecR.id, JSON.stringify(fRecR));
+c = await callWorker({ method: 'POST', path: '/batch/pause', body: {}, env: fEnvR });
+check('batch pauses', c.status === 200 && c.json && c.json.status === 'paused', 'status=' + c.status);
+c = await callWorker({ method: 'POST', path: '/batch/resume', body: {}, env: fEnvR });
+check('batch resumes', c.status === 200 && c.json && c.json.status === 'active', 'status=' + c.status);
+fRecR = await fixBatchRecord(fKvR);
+check('resume resets the report clock', !!fRecR && fRecR.reportStartedAt === null, JSON.stringify(fRecR && fRecR.reportStartedAt));
+for (let i = 0; i < 3; i++) { t = await fTickR(); }
+fetchBehaviour = null;
+fRecR = await fixBatchRecord(fKvR);
+check('paused-then-resumed batch completes with a report (no timeout error)', !!fRecR && fRecR.reportStatus === 'done' && fRecR.status === 'finished', JSON.stringify(fRecR && { reportStatus: fRecR.reportStatus, status: fRecR.status }));
+// (d2) Auto-resume after a cap pause the next day.
+const fKvA2 = mockKv();
+const fEnvA2 = { MSK_GUARD_KV: fKvA2, GEMINI_API_KEY: 'env-key-123' };
+const fTickA2 = () => worker.scheduled({ cron: '* * * * *' }, fEnvA2, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fEnvA2 });
+for (let i = 0; i < 5; i++) { t = await fTickA2(); }
+let fRecA2 = await fixBatchRecord(fKvA2);
+fRecA2.status = 'paused-cap';
+fRecA2.stoppedDay = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+fRecA2.reportStartedAt = Date.now() - 61 * 60 * 1000;
+await fKvA2.put('batch:' + fRecA2.id, JSON.stringify(fRecA2));
+for (let i = 0; i < 3; i++) { t = await fTickA2(); }
+fetchBehaviour = null;
+fRecA2 = await fixBatchRecord(fKvA2);
+check('cap-paused batch auto-resumed next day completes with a report (no timeout error)', !!fRecA2 && fRecA2.reportStatus === 'done' && fRecA2.status === 'finished', JSON.stringify(fRecA2 && { reportStatus: fRecA2.reportStatus, status: fRecA2.status }));
+
+// 20e. Staging at finish: a 45-question batch has all 45 entries
+// staged the moment the last question finishes — before the
+// report phase reads anything — and the report then completes in
+// one tick.
+const fKv45s = mockKv();
+await fKv45s.put('guard:cap:gemini', '1000');
+const fEnv45s = { MSK_GUARD_KV: fKv45s, GEMINI_API_KEY: 'env-key-123' };
+const fTick45s = () => worker.scheduled({ cron: '* * * * *' }, fEnv45s, {});
+const fQs45s = [];
+for (let i = 1; i <= 45; i++) fQs45s.push({ qid: 'FUP-45-' + String(i).padStart(3, '0'), question: 'FUP-45-' + String(i).padStart(3, '0') + '\nWhich muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p3', curriculumVersion: '2026-12-03' });
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: fQs45s, selection: { rule: 'all-eligible' } }, env: fEnv45s });
+check('45-question staging batch created', c.status === 200 && c.json && c.json.ok === true && c.json.questions === 45, 'status=' + c.status);
+let fRec45s = null;
+let fStagedAtFinish = null;
+for (let i = 0; i < 400; i++) {
+  t = await fTick45s();
+  fRec45s = await fixBatchRecord(fKv45s);
+  if (fRec45s && fRec45s.pos.qi >= 45) { fStagedAtFinish = { entries: Array.isArray(fRec45s.reportEntries) ? fRec45s.reportEntries.length : -1, offset: fRec45s.reportReadOffset }; break; }
+}
+check('all 45 summaries are staged the moment the last question finishes (before any report read)', !!fStagedAtFinish && fStagedAtFinish.entries === 45 && fStagedAtFinish.offset === 0, JSON.stringify(fStagedAtFinish));
+let fTicksAfter = 0;
+for (let i = 0; i < 5 && fRec45s && fRec45s.status !== 'finished'; i++) { t = await fTick45s(); fTicksAfter++; fRec45s = await fixBatchRecord(fKv45s); }
+check('staged batch finishes with a report in one extra tick', !!fRec45s && fRec45s.status === 'finished' && fRec45s.reportStatus === 'done' && fTicksAfter === 1, JSON.stringify(fRec45s && { status: fRec45s.status, reportStatus: fRec45s.reportStatus, ticksAfter: fTicksAfter }));
+check('staged batch report entries are exactly 45 (no duplicates)', !!fRec45s && Array.isArray(fRec45s.reportEntries) && fRec45s.reportEntries.length === 45, JSON.stringify(fRec45s && fRec45s.reportEntries && fRec45s.reportEntries.length));
+fetchBehaviour = null;
+
+// 20f. Gap-fill: a batch whose staged entries were lost (old batch
+// shape) still completes — the report phase reads the missing
+// questions back.
+const fKvG = mockKv();
+const fEnvG = { MSK_GUARD_KV: fKvG, GEMINI_API_KEY: 'env-key-123' };
+const fTickG = () => worker.scheduled({ cron: '* * * * *' }, fEnvG, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0], batchQs[1]], selection: { rule: 'all-eligible' } }, env: fEnvG });
+for (let i = 0; i < 10; i++) { t = await fTickG(); }
+let fRecG = await fixBatchRecord(fKvG);
+check('gap-fill batch reached the report phase with both entries staged', !!fRecG && fRecG.pos.qi >= 2 && Array.isArray(fRecG.reportEntries) && fRecG.reportEntries.length === 2, JSON.stringify(fRecG && { pos: fRecG.pos, entries: fRecG.reportEntries && fRecG.reportEntries.length }));
+// Simulate a lost staged entry (an old batch, or a rec put that
+// failed after the question put): drop one entry.
+fRecG.reportEntries = fRecG.reportEntries.slice(0, 1);
+await fKvG.put('batch:' + fRecG.id, JSON.stringify(fRecG));
+for (let i = 0; i < 3; i++) { t = await fTickG(); }
+fetchBehaviour = null;
+fRecG = await fixBatchRecord(fKvG);
+check('gap-fill re-reads the missing question and the report completes with both entries', !!fRecG && fRecG.reportStatus === 'done' && Array.isArray(fRecG.reportEntries) && fRecG.reportEntries.length === 2, JSON.stringify(fRecG && { reportStatus: fRecG.reportStatus, entries: fRecG.reportEntries && fRecG.reportEntries.length }));
+
+// 20g. Pagination: /batch/status and /batch/sync page at 40 —
+// above 48 questions a single call used to blow the 50-subrequest
+// limit, so sync from the site failed.
+const fKvP = mockKv();
+await fKvP.put('guard:cap:gemini', '1000');
+const fEnvP = { MSK_GUARD_KV: fKvP, GEMINI_API_KEY: 'env-key-123' };
+const fQsP = [];
+for (let i = 1; i <= 45; i++) fQsP.push({ qid: 'FUP-PG-' + String(i).padStart(3, '0'), question: 'FUP-PG-' + String(i).padStart(3, '0') + '\nWhich muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p3', curriculumVersion: '2026-12-03' });
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: fQsP, selection: { rule: 'all-eligible' } }, env: fEnvP });
+check('45-question pagination batch created', c.status === 200 && c.json && c.json.ok === true && c.json.questions === 45, 'status=' + c.status);
+c = await callWorker({ method: 'GET', path: '/batch/status', env: fEnvP });
+check('/batch/status returns the first page (40) with total + hasMore', c.status === 200 && c.json && c.json.questions.length === 40 && c.json.total === 45 && c.json.hasMore === true && c.json.offset === 0 && c.json.limit === 40, 'status=' + c.status + ' ' + JSON.stringify(c.json && { n: c.json.questions && c.json.questions.length, total: c.json.total, hasMore: c.json.hasMore }));
+c = await callWorker({ method: 'GET', path: '/batch/status?offset=40', env: fEnvP });
+check('/batch/status second page returns the remaining 5 with hasMore false', c.status === 200 && c.json && c.json.questions.length === 5 && c.json.total === 45 && c.json.hasMore === false && c.json.offset === 40, JSON.stringify(c.json && { n: c.json.questions && c.json.questions.length, hasMore: c.json.hasMore }));
+c = await callWorker({ method: 'GET', path: '/batch/status?offset=999', env: fEnvP });
+check('/batch/status past the end returns an empty page with hasMore false', c.status === 200 && c.json && c.json.questions.length === 0 && c.json.hasMore === false, JSON.stringify(c.json && { n: c.json.questions && c.json.questions.length, hasMore: c.json.hasMore }));
+c = await callWorker({ method: 'GET', path: '/batch/status?limit=500', env: fEnvP });
+check('/batch/status clamps limit to 40', c.status === 200 && c.json && c.json.questions.length === 40 && c.json.limit === 40, JSON.stringify(c.json && { n: c.json.questions && c.json.questions.length, limit: c.json.limit }));
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fEnvP });
+check('/batch/sync returns the first page (40) with total + hasMore', c.status === 200 && c.json && c.json.questions.length === 40 && c.json.total === 45 && c.json.hasMore === true, JSON.stringify(c.json && { n: c.json.questions && c.json.questions.length, total: c.json.total, hasMore: c.json.hasMore }));
+c = await callWorker({ method: 'GET', path: '/batch/sync?offset=40&limit=40', env: fEnvP });
+check('/batch/sync second page returns the remaining 5 with hasMore false', c.status === 200 && c.json && c.json.questions.length === 5 && c.json.hasMore === false, JSON.stringify(c.json && { n: c.json.questions && c.json.questions.length, hasMore: c.json.hasMore }));
 
 // (c) The measurement-only override is gone: a body.groqModel is
 // ignored on the classifier too (the solver case is covered in

@@ -2089,11 +2089,32 @@
       return false;
     });
   }
+  // Follow-up fixes (user review #2): /batch/status and /batch/sync
+  // now page (40 per page) — loop all pages so the progress list
+  // and the sync still see every question. A response without
+  // hasMore is one page (old Worker / mocks).
+  function batchFetchAll(path) {
+    var all = [];
+    var offset = 0;
+    function page() {
+      return guardFetch(path + '?offset=' + offset + '&limit=40').then(function (out) {
+        if (!out.res.ok || (out.data && out.data.error)) {
+          var err = new Error(workerErrorText(null, out.data, out.res.status));
+          err.workerOut = out;
+          throw err;
+        }
+        var qs = out.data.questions || [];
+        all = all.concat(qs);
+        if (out.data.hasMore === true && qs.length) { offset += qs.length; return page(); }
+        return { batch: out.data.batch, questions: all, total: typeof out.data.total === 'number' ? out.data.total : all.length, hasMore: false };
+      });
+    }
+    return page();
+  }
   function batchRefresh() {
     if (!getWorkerToken()) { batchStatusCache = null; renderAgents(); return Promise.resolve(null); }
-    return guardFetch('/batch/status').then(function (out) {
-      if (!out.res.ok || (out.data && out.data.error)) { batchStatusCache = null; }
-      else batchStatusCache = out.data;
+    return batchFetchAll('/batch/status').then(function (data) {
+      batchStatusCache = data;
       renderAgents();
       return batchStatusCache;
     }).catch(function () {
@@ -2145,7 +2166,16 @@
     var optCount = ['A', 'B', 'C', 'D', 'E', 'F'].filter(function (k) { return !!q['option' + k]; }).length;
     verified.options = optCount >= 4;
     entry.verified = verified;
-    entry.solutionConfirmed = !!(sol && sol.verified === true) && !(skp && skp.solutionVerified === false);
+    var solD = byAgent.solver;
+    var skpD = byAgent.skeptic;
+    // Follow-up fixes (user review #2): solutionConfirmed needs the
+    // skeptic to have ACTUALLY checked the solution — a missing,
+    // errored, or 'human'-routed skeptic never confirms it, even
+    // when the solver says verified. Same decision-gating as the
+    // verified marks above (PR #51 fixed the marks but missed this
+    // field, and it feeds the report counters). Must stay in sync
+    // with the Worker's batchPerQuestionSummary.
+    entry.solutionConfirmed = !!(solD && solD.decision === 'ok' && sol && sol.verified === true && skpD && skpD.decision === 'ok' && !(skp && skp.solutionVerified === false));
     if (sol && Array.isArray(sol.changes) && sol.changes.length) entry.changes = sol.changes;
     entry.finalStatus = entry.status;
     return entry;
@@ -2188,11 +2218,12 @@
     if (batchSyncing) { toast('المزامنة شغالة دلوقتي — استنى تخلص.'); return Promise.resolve(false); }
     batchSyncing = true;
     renderAgents();
-    return guardFetch('/batch/sync').then(function (out) {
+    // Follow-up fixes: /batch/sync now pages — batchFetchAll loops
+    // all pages so a >48-question batch still syncs fully.
+    return batchFetchAll('/batch/sync').then(function (data) {
       batchSyncing = false;
-      if (!out.res.ok || (out.data && out.data.error)) { toast('المزامنة فشلت: ' + workerErrorText(null, out.data, out.res.status)); renderAgents(); return false; }
       var counts = { applied: 0, already: 0, skipped: 0, needsHuman: 0 };
-      (out.data.questions || []).forEach(function (qs) {
+      (data.questions || []).forEach(function (qs) {
         var r = batchApplyQuestion(qs);
         counts[r === 'applied' ? 'applied' : r === 'already' ? 'already' : 'skipped']++;
         if (qs.outcome && qs.outcome.needsHuman) counts.needsHuman++;
@@ -2203,7 +2234,7 @@
       return true;
     }).catch(function (err) {
       batchSyncing = false;
-      toast('المزامنة فشلت: ' + workerErrorText(err, null, 0));
+      toast('المزامنة فشلت: ' + (err && err.workerOut ? workerErrorText(null, err.workerOut.data, err.workerOut.res.status) : workerErrorText(err, null, 0)));
       renderAgents();
       return false;
     });

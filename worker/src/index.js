@@ -124,13 +124,27 @@ function findAgent(id) {
  * is below the agent's threshold does not continue down the pipeline —
  * it goes to a human immediately, with the reason recorded.
  */
+// Follow-up fixes (user review #2, 2026-12-05): the 40-word reason
+// cap from Speedup S4 was prompt-only — nothing in code counted
+// it. Enforce it here, the single funnel every agent decision
+// passes through (runAgent and runCrosscheck both call
+// applyConfidenceRule), so a stored/returned reason is never
+// longer than 40 words. Truncation is at a word boundary; a short
+// reason passes through untouched.
+const REASON_MAX_WORDS = 40;
+function capReason(reason) {
+  var words = String(reason || '').split(/\s+/).filter(function (w) { return w.length > 0; });
+  if (words.length <= REASON_MAX_WORDS) return String(reason || '');
+  return words.slice(0, REASON_MAX_WORDS).join(' ');
+}
+
 function applyConfidenceRule(agent, decision) {
   var threshold = typeof agent.confidenceThreshold === 'number' ? agent.confidenceThreshold : CONFIDENCE_DEFAULT;
   var conf = typeof decision.confidence === 'number' ? decision.confidence : 0;
   if (conf < threshold) {
-    return { agent: agent.id, stage: agent.stage, decision: 'human', reason: 'Confidence ' + conf + '% is below the ' + threshold + '% threshold — routed to a human.', confidence: conf, result: decision.result || null };
+    return { agent: agent.id, stage: agent.stage, decision: 'human', reason: capReason('Confidence ' + conf + '% is below the ' + threshold + '% threshold — routed to a human.'), confidence: conf, result: decision.result || null };
   }
-  return { agent: agent.id, stage: agent.stage, decision: decision.decision || 'ok', reason: decision.reason || '', confidence: conf, result: decision.result || null };
+  return { agent: agent.id, stage: agent.stage, decision: decision.decision || 'ok', reason: capReason(decision.reason || ''), confidence: conf, result: decision.result || null };
 }
 
 /**
@@ -1107,6 +1121,23 @@ const BATCH_REPORT_MAX_ENTRIES = 120;
 const BATCH_REPORT_READ_PER_TICK = 10;
 const BATCH_REPORT_TIMEOUT_MS = 3600000; // 60 minutes
 
+// Follow-up fixes (user review #2): /batch/status and /batch/sync
+// used to read EVERY question record in one call — above ~48
+// questions the 50-subrequest limit kills the call, so site sync
+// fails. Both endpoints now page (offset/limit, default 40, max
+// 40 — 1 batch-record get + 40 question gets = 41 subrequests,
+// under the cap); the response carries total + hasMore so the site
+// loops until it has them all.
+const BATCH_PAGE_LIMIT = 40;
+function batchPageParams(url) {
+  var offset = parseInt(url.searchParams.get('offset') || '0', 10);
+  if (isNaN(offset) || offset < 0) offset = 0;
+  var limit = parseInt(url.searchParams.get('limit') || String(BATCH_PAGE_LIMIT), 10);
+  if (isNaN(limit) || limit < 1) limit = BATCH_PAGE_LIMIT;
+  if (limit > BATCH_PAGE_LIMIT) limit = BATCH_PAGE_LIMIT;
+  return { offset: offset, limit: limit };
+}
+
 function batchKey(id) { return 'batch:' + id; }
 function batchQuestionKey(id, qid) { return 'batch:' + id + ':q:' + qid; }
 function batchNewId() { return 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
@@ -1222,10 +1253,36 @@ function batchPerQuestionSummary(qs) {
   // is left out rather than guessed.
   if (qs.payload && typeof qs.payload.optionCount === 'number') verified.options = qs.payload.optionCount >= 4;
   entry.verified = verified;
-  entry.solutionConfirmed = !!(sol && sol.verified === true) && !(skp && skp.solutionVerified === false);
+  var solD = byAgent.solver;
+  var skpD = byAgent.skeptic;
+  // Follow-up fixes (user review #2): solutionConfirmed needs the
+  // skeptic to have ACTUALLY checked the solution — a missing,
+  // errored, or 'human'-routed skeptic never confirms it, even when
+  // the solver says verified. Same decision-gating as the verified
+  // marks above (PR #51 fixed the marks but missed this field, and
+  // it feeds the report counters).
+  entry.solutionConfirmed = !!(solD && solD.decision === 'ok' && sol && sol.verified === true && skpD && skpD.decision === 'ok' && !(skp && skp.solutionVerified === false));
   if (sol && Array.isArray(sol.changes) && sol.changes.length) entry.changes = sol.changes;
   entry.finalStatus = entry.status;
   return entry;
+}
+
+// Follow-up fixes (user review #2): stage a finished question's
+// per-question summary into the report fields AS it finishes, so
+// the report phase does not have to re-read every question record
+// at the end (at 500 questions the staged reads alone cost ~50
+// ticks). Deduped by qid — an idempotent retry never stages twice.
+// Batches finished before this change (or a question whose record
+// put failed after its rec put) have no staged entry; the report
+// phase below fills those gaps by reading them.
+function stageReportEntry(rec, qs) {
+  if (!qs || !qs.perQuestion) return;
+  if (!Array.isArray(rec.reportEntries)) rec.reportEntries = [];
+  if (typeof rec.reportErrorDecisions !== 'number') rec.reportErrorDecisions = 0;
+  var already = rec.reportEntries.some(function (e) { return e && e.qid === qs.qid; });
+  if (already) return;
+  rec.reportEntries.push(qs.perQuestion);
+  (qs.decisions || []).forEach(function (d) { if (d && d.decision === 'error') rec.reportErrorDecisions++; });
 }
 
 // Speedup S2 — the compact batch summary the reporter writes the
@@ -1356,6 +1413,12 @@ async function batchTick(env) {
     rec.status = 'active';
     rec.stoppedReason = null;
     rec.stoppedDay = null;
+    // Follow-up fixes (user review #2): the 60-minute report
+    // timeout is wall-clock — reset it on resume, or a batch
+    // paused by the cap and resumed the next day ends with
+    // 'error' instead of a report. The staged entries are valid
+    // progress and stay; only the clock restarts.
+    rec.reportStartedAt = null;
     try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
   }
   if (rec.status !== 'active') return { ok: true, noop: true, reason: 'batch ' + rec.status };
@@ -1414,6 +1477,9 @@ async function batchTick(env) {
     if (repWasLast) {
       qs.outcome = batchQuestionOutcome(qs);
       qs.perQuestion = batchPerQuestionSummary(qs);
+      // Follow-up fixes: stage the summary now — the report phase
+      // must not re-read this question later.
+      stageReportEntry(rec, qs);
       rec.stats = rec.stats || { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 };
       rec.stats.questionsDone++;
       if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
@@ -1478,6 +1544,9 @@ async function batchTick(env) {
     // recorded decisions and stored on the question record — the
     // reporter is no longer run per question to produce it.
     qs.perQuestion = batchPerQuestionSummary(qs);
+    // Follow-up fixes: stage the summary now — the report phase
+    // must not re-read this question later.
+    stageReportEntry(rec, qs);
     rec.stats.questionsDone++;
     if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
   }
@@ -1528,7 +1597,9 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
     stage: (findAgent(agentId) || {}).stage || null,
     decision: 'error',
     confidence: 0,
-    reason: 'Agent failed ' + tries + ' times, last: ' + detail + ' — routed to a human.',
+    // Follow-up fixes: the detail can be a long model error — cap
+    // the stored reason at 40 words like every other reason.
+    reason: capReason('Agent failed ' + tries + ' times, last: ' + detail + ' — routed to a human.'),
     result: null,
     provider: null,
     model: null,
@@ -1546,6 +1617,9 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
     qs.outcome = batchQuestionOutcome(qs);
     // Speedup S2: same deterministic summary as the success path.
     qs.perQuestion = batchPerQuestionSummary(qs);
+    // Follow-up fixes: stage the summary now — the report phase
+    // must not re-read this question later.
+    stageReportEntry(rec, qs);
     rec.stats.questionsDone++;
     if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
   }
@@ -1580,6 +1654,9 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
 // without touching the record. A read failure now escalates through
 // batchTickReportFailed (3 attempts, then 'error'), and a report
 // phase that never finishes escalates on the wall-clock timeout.
+// Follow-up fixes: entries are staged at question finish
+// (stageReportEntry), so the read phase only fills gaps (old
+// batches); a fresh batch costs one tick and zero reads here.
 async function batchTickRunReport(env, rec) {
   var kv = guardKv(env);
   if (!kv) return { ok: false, error: 'GUARD_STORE_UNAVAILABLE' };
@@ -1602,17 +1679,30 @@ async function batchTickRunReport(env, rec) {
     return batchTickReportFailed(env, rec, 'report timed out after ' + Math.round(BATCH_REPORT_TIMEOUT_MS / 60000) + ' minutes without finishing the read phase', true);
   }
   if (rec.reportReadOffset < rec.qids.length) {
-    var end = Math.min(rec.qids.length, rec.reportReadOffset + BATCH_REPORT_READ_PER_TICK);
-    for (var i = rec.reportReadOffset; i < end; i++) {
+    // Follow-up fixes (user review #2): most entries are already
+    // staged (stageReportEntry, at question finish) — read only the
+    // gaps (old batches, or a question whose record put failed
+    // after its rec put). Staged qids are skipped without a read,
+    // but the offset still advances past them, so a fully staged
+    // batch costs one tick and zero reads here.
+    var staged = {};
+    rec.reportEntries.forEach(function (e) { if (e && e.qid) staged[e.qid] = true; });
+    var reads = 0;
+    var i = rec.reportReadOffset;
+    while (i < rec.qids.length && reads < BATCH_REPORT_READ_PER_TICK) {
+      var qid = rec.qids[i];
+      i++;
+      if (staged[qid]) continue;
       var raw;
-      try { raw = await kv.get(batchQuestionKey(rec.id, rec.qids[i])); } catch (e) { return batchTickReportFailed(env, rec, 'report read failed at ' + rec.qids[i] + ': ' + (e && e.message ? e.message : String(e))); }
-      if (!raw) return batchTickReportFailed(env, rec, 'report read failed: question record missing for ' + rec.qids[i]);
+      try { raw = await kv.get(batchQuestionKey(rec.id, qid)); } catch (e) { return batchTickReportFailed(env, rec, 'report read failed at ' + qid + ': ' + (e && e.message ? e.message : String(e))); }
+      if (!raw) return batchTickReportFailed(env, rec, 'report read failed: question record missing for ' + qid);
       var qs;
-      try { qs = JSON.parse(raw); } catch (e) { return batchTickReportFailed(env, rec, 'report read failed: question record corrupt for ' + rec.qids[i]); }
+      try { qs = JSON.parse(raw); } catch (e) { return batchTickReportFailed(env, rec, 'report read failed: question record corrupt for ' + qid); }
       if (qs && qs.perQuestion) rec.reportEntries.push(qs.perQuestion);
       (qs && qs.decisions || []).forEach(function (d) { if (d && d.decision === 'error') rec.reportErrorDecisions++; });
+      reads++;
     }
-    rec.reportReadOffset = end;
+    rec.reportReadOffset = i;
     try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
     // Still more to read: stop here (the next tick continues). But
     // when this read completed the set, the reporter runs in THIS
@@ -2209,6 +2299,10 @@ export default {
           brec.status = 'active';
           brec.stoppedReason = null;
           brec.stoppedDay = null;
+          // Follow-up fixes: reset the report clock on resume (see
+          // the auto-resume in batchTick) — a batch paused by the
+          // cap and resumed the next day must not time out.
+          brec.reportStartedAt = null;
           await batchPutRecord(env, brec);
           res = json({ ok: true, batchId: brec.id, status: 'active' });
         } else if (path === '/batch/stop' && batchIsResumable(brec.status)) {
@@ -2232,15 +2326,18 @@ export default {
         if (!sbrec) {
           res = json({ ok: true, batch: null, questions: [] });
         } else {
+          var spage = batchPageParams(url);
+          var stotal = sbrec.qids.length;
+          var send = Math.min(stotal, spage.offset + spage.limit);
           var sums = [];
           var kv2 = guardKv(env);
-          for (var si = 0; si < sbrec.qids.length; si++) {
+          for (var si = spage.offset; si < send; si++) {
             var sraw = await kv2.get(batchQuestionKey(sbrec.id, sbrec.qids[si]));
             var sqs = null;
             try { sqs = sraw ? JSON.parse(sraw) : null; } catch (e) { sqs = null; }
             sums.push(sqs ? batchQuestionSummary(sqs) : { qid: sbrec.qids[si], done: false, needsHuman: false, stepsDone: 0, lastAgent: null, outcome: null });
           }
-          res = json({ ok: true, batch: sbrec, questions: sums });
+          res = json({ ok: true, batch: sbrec, questions: sums, offset: spage.offset, limit: spage.limit, total: stotal, hasMore: send < stotal });
         }
       }
     } else if (request.method === 'GET' && path === '/batch/sync') {
@@ -2254,15 +2351,18 @@ export default {
         if (!ybrec) {
           res = json({ ok: true, batch: null, questions: [] });
         } else {
+          var ypage = batchPageParams(url);
+          var ytotal = ybrec.qids.length;
+          var yend = Math.min(ytotal, ypage.offset + ypage.limit);
           var full = [];
           var kv3 = guardKv(env);
-          for (var yi = 0; yi < ybrec.qids.length; yi++) {
+          for (var yi = ypage.offset; yi < yend; yi++) {
             var yraw = await kv3.get(batchQuestionKey(ybrec.id, ybrec.qids[yi]));
             var yqs = null;
             try { yqs = yraw ? JSON.parse(yraw) : null; } catch (e) { yqs = null; }
             if (yqs) full.push(yqs);
           }
-          res = json({ ok: true, batch: ybrec, questions: full });
+          res = json({ ok: true, batch: ybrec, questions: full, offset: ypage.offset, limit: ypage.limit, total: ytotal, hasMore: yend < ytotal });
         }
       }
     } else {
