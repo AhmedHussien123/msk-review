@@ -1803,6 +1803,18 @@ async function loadPage(port, seedStorage, opts) {
     check('scope select to one file updates the eligible count', $25('batchEligibleCount').textContent.indexOf(String(fileCount25)) !== -1, $25('batchEligibleCount').textContent);
     $25('batchScopeSelect').value = 'all';
     $25('batchScopeSelect').dispatchEvent(new w25.Event('change', { bubbles: true }));
+    // Count picker: 5 → the create sends only the first 5 eligible,
+    // selection.limit === 5, and the count line mentions the limit.
+    check('batch count input exists next to the scope select', !!$25('batchCountInput'), $25('batchCountInput') ? $25('batchCountInput').tagName : 'missing');
+    $25('batchCountInput').value = '5';
+    $25('batchCountInput').dispatchEvent(new w25.Event('input', { bubbles: true }));
+    const firstFive25 = w25.MSK_APP._testBatchEligible().slice(0, 5).map((q) => q.qid);
+    check('count limit updates the count line (first 5 of 63)', $25('batchEligibleCount').textContent.indexOf('الدفعة هتاخد أول 5') !== -1, $25('batchEligibleCount').textContent);
+    const createdLim25 = await w25.MSK_APP._testBatchCreate();
+    check('batch create with count limit sends the first 5 eligible (selection.limit 5)', createdLim25 !== false && !!lastBatchCreateBody && lastBatchCreateBody.questions.length === 5 && lastBatchCreateBody.selection.limit === 5 && lastBatchCreateBody.questions.map((q) => q.qid).join(',') === firstFive25.join(','), lastBatchCreateBody ? String(lastBatchCreateBody.questions.length) + ' limit=' + lastBatchCreateBody.selection.limit : 'no body');
+    $25('batchCountInput').value = '';
+    $25('batchCountInput').dispatchEvent(new w25.Event('input', { bubbles: true }));
+    check('clearing the count limit restores the full count line', $25('batchEligibleCount').textContent.indexOf('63 سؤال مؤهل') !== -1 && $25('batchEligibleCount').textContent.indexOf('الدفعة هتاخد') === -1, $25('batchEligibleCount').textContent);
     // Create (all eligible: 66 - 3 excluded above = 63).
     const created25 = await w25.MSK_APP._testBatchCreate();
     check('batch create sends the eligible payloads (63, none approved)', created25 !== false && !!lastBatchCreateBody && lastBatchCreateBody.questions.length === 63 && lastBatchCreateBody.questions.every((q) => q.qid && q.curriculumExcerptMissing === true), lastBatchCreateBody ? String(lastBatchCreateBody.questions.length) : 'no body');
