@@ -21,6 +21,7 @@ Endpoints:
 | `POST /run/:agent` | Run one agent on one input. Requires the shared run token (see below). Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. Run trace (Phase 1): every decision response also carries `provider` (the provider actually used), `model` (the model actually used — primary or fallback), `serverMs` (server-side time around the model call) and `usage` (`{prompt, completion, total, thoughts, cached}` from Gemini `usageMetadata`, or `null`; `total` is Gemini's own number and may exceed prompt + completion because thinking tokens are counted in it). The general-reviewer returns `model: null`, `usage: null` and a small `serverMs` (no model call). Rate-limited: 30 calls per minute per IP. **Multi-provider (Phase 2):** the worker can also call Groq (`openai/gpt-oss-120b`) and OpenRouter (`:free` models) through one OpenAI-compatible path; see below. |
 | `POST /run/:agent` with `crosscheck: true` | Run the same agent on two providers (default Gemini + Groq, or `crosscheckProviders: ["gemini", "groq"]`) and return both decisions plus `crosscheck: {agree: true/false/null, providers, runs, agreementNote}`. **Agreement is agreement only — it is never proof of correctness**; ground truth is the human-written answer sources. |
 | `POST /guard/stop`, `POST /guard/start`, `POST /guard/cap`, `GET /guard/status` | Cost-guard control (Phase 2, token required): stop/start a provider, set a per-provider daily cap override (`{provider, cap}`, `cap: null` clears the override), and read each provider's stopped flag, today's count and cap. See below. |
+| `POST /batch/create`, `POST /batch/pause`, `POST /batch/resume`, `POST /batch/stop`, `GET /batch/status`, `GET /batch/sync` | Batch runner (Phase 3, token required): create a batch of questions, pause/resume/stop it, read its progress, and fetch the full recorded decisions for applying them to the bank. See below. |
 | `POST /audit` | Validates one audit-log entry shape (the caller persists it to Firebase `/audit`). |
 
 ## Gemini model
@@ -129,6 +130,74 @@ with `wrangler deploy` wires it automatically — the binding is
 declared in `worker/wrangler.toml`.) Until the binding is attached,
 the live Worker answers `503 GUARD_STORE_UNAVAILABLE` on every run —
 by design, so nobody mistakes an unguarded worker for a guarded one.
+
+## Batch runner (Phase 3, server-side)
+
+The pipeline over many questions, driven by a Cron Trigger so the
+browser tab never has to stay open. The site only creates the batch,
+monitors it, and applies the results to the bank; the model calls
+happen on the Worker, one agent step per cron tick.
+
+**Why one step per tick** (free-tier limits, verified 2026-12-05
+against the official Cloudflare limits page): Cron Triggers
+5/account, CPU 10 ms per cron invocation, wall duration 15 min,
+subrequests 50/invocation, KV 1,000 writes/day — and waiting on
+network does not count toward CPU. A full 7-agent pass in one tick
+does not fit (7 model fetches + guard KV ops approach the subrequest
+cap, and the state handling risks the 10 ms CPU budget — and a cron
+failure is never retried). One step per tick is ~7 subrequests and
+~2–4 ms CPU. At the 1-minute cadence that is 60 steps/hour; the
+Groq token budget (25–40 questions/day) is the real bottleneck, so
+the cron pace is never it.
+
+**State** (same `msk-review-guard` KV namespace, no new binding):
+`batch:active` (the batch the ticks advance), `batch:<id>` (record:
+status, selection, qids, agent ids, position, stats, stop reason),
+`batch:<id>:q:<qid>` (payload + recorded decisions + attempts +
+outcome). Only one batch is resumable at a time; create refuses
+with `409 BATCH_ACTIVE` while one is.
+
+**Tick:** reads the position; skips already-recorded steps without
+a model call (idempotent resume); builds the agent input exactly
+like the site (excerpt to solver/skeptic/source-reviewer only,
+missing excerpt recorded as missing); calls `runAgent` in-process
+(same guard, same failover, no crosscheck). A guard error pauses
+the batch at that exact step (`paused-cap`, auto-resumes the next
+UTC day); a model error retries next tick, up to 3 attempts, then
+records an `error` decision. When a question's steps finish, the
+outcome is derived: needs-human when any step but the
+general-reviewer (whose `human` decision is only a brief for Muse)
+came back `human` or `error`. The tick never marks a question
+`reported`/`done` — those transitions happen only on the site at
+sync, through the same review gate the single-question flow uses,
+and only after human approval.
+
+**Endpoints** (all require the `x-worker-token` header):
+`POST /batch/create` `{questions: [{qid, question, text,
+originalFile, sourceType, curriculumExcerpt?, curriculumCitation?,
+curriculumVersion?}], selection: {rule, sourceFile?}, provider?,
+disabledAgents?, createdBy?}` (max 500 questions, qids unique);
+`POST /batch/pause`, `/batch/resume`, `/batch/stop` (operate on the
+active batch); `GET /batch/status` (record + per-question
+summaries); `GET /batch/sync` (record + full per-question states
+for applying). `GET /` reports the batch tick (`one agent step per
+cron tick`).
+
+**Post-merge step — the Cron Trigger:** the schedule lives in
+`worker/wrangler.toml` (`[triggers] crons = ["* * * * *"]`), but an
+API script upload replaces the trigger list (same lesson as the KV
+binding), so after every API deploy re-apply it: Workers & Pages →
+`msk-review-agents` → Settings → Triggers → Add Cron Trigger
+(`* * * * *`), or `PUT /accounts/{id}/workers/scripts/
+msk-review-agents/schedules`. Until the trigger is set, the batch
+endpoints work but no tick runs — the batch simply waits.
+
+**KV write math (worst case, 40 questions/day):** creation ~1 put
+per question + 2 batch puts + 1 guard-count put per model call
+(6/question — the general-reviewer calls no model) ≈ 840 puts/day
+against the 1,000/day free cap. Under, but not by much; the token
+budget bounds the calls, and a put failure pauses the batch with a
+clear error instead of losing decisions.
 
 ## Run token + rate limit
 

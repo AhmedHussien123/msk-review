@@ -757,6 +757,375 @@ async function guardStatus(env) {
 }
 
 /**
+ * Batch runner — the pipeline over MANY questions, driven by a Worker
+ * Cron Trigger so the browser tab never has to stay open for hours.
+ *
+ * WHY THIS SHAPE (free-tier facts, verified 2026-12-05 against
+ * developers.cloudflare.com/workers/platform/limits/):
+ * - Cron Triggers: 5/account on Workers Free; CPU 10 ms per cron
+ *   invocation; wall duration 15 min per cron invocation; subrequests
+ *   50/invocation; KV free 1,000 writes/day. Waiting on network
+ *   (fetch, KV) does NOT count toward CPU time.
+ * - A full 7-agent question pass inside ONE cron tick does NOT fit:
+ *   7 model fetches + guard KV ops approach the 50-subrequest cap,
+ *   and the JSON/state handling risks the 10 ms CPU budget — and a
+ *   cron failure is never retried, so a big tick that dies loses work.
+ * - ONE agent step per tick fits: ~7 subrequests (guard gets + count
+ *   put + 2 batch puts + 1 model fetch), ~2-4 ms CPU. At the 1-minute
+ *   cron cadence that is 60 steps/hour — far more than the Groq token
+ *   budget allows anyway (25-40 questions/day = 150-280 steps/day),
+ *   so the cron pace is never the bottleneck; the budget is.
+ * - The Worker has NO Firebase access by design (the site owns the
+ *   bank). Agent decisions land in KV per-question state; the site
+ *   syncs/applies them to the bank when an admin opens it (seconds,
+ *   not hours). Progress is visible on the Agents page live via
+ *   GET /batch/status. Results reach the bank record only at sync —
+ *   that is the honest trade-off for staying free and server-side.
+ *
+ * KV SCHEMA (same "msk-review-guard" namespace — no new binding):
+ * - batch:active = batchId of the batch the ticks advance, or absent.
+ * - batch:<id> = batch record: {id, status, selection, qids,
+ *   agentIds, provider, disabledAgents, pos:{qi,ai}, stats,
+ *   stoppedReason, stoppedDay, createdAt, createdBy, finishedAt}.
+ *   status: active | paused | paused-cap | paused-error | finished |
+ *   stopped. Only one batch is active/paused at a time; create refuses
+ *   with 409 BATCH_ACTIVE while one is resumable.
+ * - batch:<id>:q:<qid> = question state: {qid, payload, decisions[],
+ *   attempts{}, outcome}. payload is the question as the site sent it
+ *   (qid/question/text/originalFile/sourceType/curriculumExcerpt?/
+ *   curriculumCitation?/curriculumVersion). decisions are the sanitized
+ *   runAgent responses, one per agent step, each with a stable id so
+ *   the site can apply them exactly once. outcome is derived when the
+ *   question's agent list finishes: {needsHuman, reason,
+ *   solutionVerified, finishedAt}.
+ *
+ * TICK (one agent step per cron invocation, at-least-once):
+ * 1. Read the active batch; non-active statuses exit (paused-cap
+ *    auto-resumes when the UTC day changes).
+ * 2. Read the current question state. If this agent step is already
+ *    recorded, advance the position WITHOUT a model call (idempotent
+ *    resume — a tick that died after the call but before the write
+ *    never burns a second call).
+ * 3. Build the agent input exactly like the site's runAgentOnCurrent
+ *    (same fields, excerpt to the 3 excerpt agents only, missing
+ *    excerpt recorded as missing, never invented).
+ * 4. Call runAgent in-process (no HTTP, no token, no rate limit —
+ *    one call a minute is far below it). The guard runs inside
+ *    runAgent, so caps are the same single source of truth.
+ * 5. Guard error (PROVIDER_STOPPED / DAILY_CAP_REACHED /
+ *    GUARD_STORE_UNAVAILABLE) → pause the batch with the reason and
+ *    stop the position exactly there; the next day's ticks resume
+ *    from the same step. NO_API_KEY → paused-error (config, retrying
+ *    every minute is pointless). MODEL_ERROR → count the attempt and
+ *    retry next tick, up to 3 attempts; then record an 'error'
+ *    decision and route the question to a human.
+ * 6. Record the decision, advance the position, derive the outcome
+ *    when the question finishes. The review gate is NOT enforced
+ *    here: the tick never marks a question reported/done — those
+ *    transitions happen only on the site at sync, through the same
+ *    setPipeline/reviewGateAllows the single-question flow uses, and
+ *    only after human approval. A question whose outcome is
+ *    needs-human waits for a human; it is never auto-approved.
+ *
+ * KV WRITE MATH (worst case, 40 questions/day): creation ~1 put per
+ * question (<=500) + 2 batch puts + 1 guard-count put per model call
+ * (6 model calls/question — the general-reviewer calls no model).
+ * 40 questions ≈ 40 + 240 x 3 + 40 x 2 ≈ 840 puts/day against the
+ * 1,000/day KV free cap. Under, but not by much: the token budget
+ * bounds the calls, and a put failure pauses the batch with a clear
+ * error instead of losing decisions (the idempotency check in step 2
+ * is what makes that safe). If the team later outgrows KV, the store
+ * to change is this module only — the tick and the endpoints do not
+ * know Firebase exists.
+ */
+const BATCH_ACTIVE_KEY = 'batch:active';
+const BATCH_MAX_QUESTIONS = 500;
+const BATCH_MAX_ATTEMPTS = 3;
+const BATCH_TICK_CRON = '* * * * *';
+const BATCH_EXCERPT_AGENTS = ['solver', 'skeptic', 'source-reviewer'];
+
+function batchKey(id) { return 'batch:' + id; }
+function batchQuestionKey(id, qid) { return 'batch:' + id + ':q:' + qid; }
+function batchNewId() { return 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+
+function batchValidateCreate(body) {
+  var problems = [];
+  if (!body || typeof body !== 'object') return ['body must be an object'];
+  if (!Array.isArray(body.questions) || body.questions.length === 0) problems.push('questions must be a non-empty array');
+  else if (body.questions.length > BATCH_MAX_QUESTIONS) problems.push('questions must be at most ' + BATCH_MAX_QUESTIONS);
+  else {
+    var seen = {};
+    body.questions.forEach(function (q, i) {
+      if (!q || typeof q !== 'object') { problems.push('questions[' + i + '] must be an object'); return; }
+      if (typeof q.qid !== 'string' || !q.qid) problems.push('questions[' + i + '].qid must be a non-empty string');
+      else if (seen[q.qid]) problems.push('duplicate qid: ' + q.qid);
+      else seen[q.qid] = true;
+      if (typeof q.question !== 'string' || !q.question) problems.push('questions[' + i + '].question must be a non-empty string');
+      if (typeof q.text !== 'string' || !q.text) problems.push('questions[' + i + '].text must be a non-empty string');
+    });
+  }
+  if (!body.selection || typeof body.selection !== 'object' || typeof body.selection.rule !== 'string' || !body.selection.rule) problems.push('selection.rule must be a non-empty string');
+  if (body.provider !== undefined && body.provider !== null && body.provider !== 'auto' && PROVIDERS.indexOf(body.provider) === -1) problems.push('provider must be auto or one of: ' + PROVIDERS.join(', '));
+  if (body.disabledAgents !== undefined && body.disabledAgents !== null && !Array.isArray(body.disabledAgents)) problems.push('disabledAgents must be an array');
+  return problems;
+}
+
+function batchQuestionSummary(qs) {
+  if (!qs || typeof qs !== 'object') return null;
+  var done = Array.isArray(qs.decisions) && qs.decisions.length > 0;
+  return {
+    qid: qs.qid,
+    done: !!(qs.outcome),
+    needsHuman: !!(qs.outcome && qs.outcome.needsHuman),
+    stepsDone: Array.isArray(qs.decisions) ? qs.decisions.length : 0,
+    lastAgent: Array.isArray(qs.decisions) && qs.decisions.length ? qs.decisions[qs.decisions.length - 1].agent : null,
+    outcome: qs.outcome || null
+  };
+}
+
+// The needs-human derivation. The general-reviewer always answers
+// decision 'human' — it prepares a brief for Muse, it is not a
+// verdict — so it is excluded: a question needs a human when any
+// OTHER step came back 'human' (low confidence, unverified,
+// skeptic break — see makeDecision, decision 12) or 'error'.
+function batchQuestionOutcome(qs) {
+  var needsHuman = false;
+  var reason = '';
+  var solutionVerified = null;
+  (qs.decisions || []).forEach(function (d) {
+    if (!d || typeof d !== 'object') return;
+    if (d.agent === 'skeptic' && d.result && typeof d.result.solutionVerified === 'boolean') solutionVerified = d.result.solutionVerified;
+    if (d.agent === 'general-reviewer') return;
+    if (d.decision === 'human' || d.decision === 'error') {
+      needsHuman = true;
+      if (!reason) reason = (d.reason && String(d.reason)) || ('agent ' + d.agent + ' routed the question to a human');
+    }
+  });
+  return { needsHuman: needsHuman, reason: reason, solutionVerified: solutionVerified, finishedAt: Date.now() };
+}
+
+// Build one agent's input exactly like the site's runAgentOnCurrent:
+// same fields, the stored excerpt to the 3 excerpt agents only, a
+// missing excerpt recorded as missing — never invented.
+function batchAgentInput(qs, agentId) {
+  var p = qs.payload || {};
+  var input = {
+    qid: p.qid,
+    question: p.question,
+    text: p.text,
+    originalFile: p.originalFile || 'unknown',
+    sourceType: p.sourceType || 'unknown',
+    curriculumVersion: p.curriculumVersion || CURRICULUM_VERSION
+  };
+  if (BATCH_EXCERPT_AGENTS.indexOf(agentId) !== -1) {
+    if (p.curriculumExcerpt) {
+      input.curriculumExcerpt = p.curriculumExcerpt;
+      if (p.curriculumCitation) input.curriculumCitation = p.curriculumCitation;
+    } else {
+      input.curriculumExcerptMissing = true;
+    }
+  }
+  return input;
+}
+
+function batchIsResumable(status) {
+  return status === 'active' || status === 'paused' || status === 'paused-cap' || status === 'paused-error';
+}
+
+async function batchGetActive(env) {
+  var kv = guardKv(env);
+  if (!kv) return null;
+  var id = await kv.get(BATCH_ACTIVE_KEY);
+  if (!id) return null;
+  var raw = await kv.get(batchKey(id));
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch (e) { return null; }
+}
+
+async function batchPutRecord(env, rec) {
+  var kv = guardKv(env);
+  await kv.put(batchKey(rec.id), JSON.stringify(rec));
+}
+
+// One cron tick = ONE agent step. See the module comment for the full
+// design; the short version: read position, skip already-recorded
+// steps, run one agent in-process, record, advance. Never throws:
+// a failed tick is a lost minute, not a lost batch — the next tick
+// picks up the same pending step.
+async function batchTick(env) {
+  var kv = guardKv(env);
+  if (!kv) return { ok: false, error: 'GUARD_STORE_UNAVAILABLE' };
+  var rec;
+  try { rec = await batchGetActive(env); } catch (e) { return { ok: false, error: 'BATCH_READ_FAILED' }; }
+  if (!rec) return { ok: true, noop: true, reason: 'no active batch' };
+  if (rec.status === 'paused-cap' && rec.stoppedDay && rec.stoppedDay !== utcDay()) {
+    rec.status = 'active';
+    rec.stoppedReason = null;
+    rec.stoppedDay = null;
+    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+  }
+  if (rec.status !== 'active') return { ok: true, noop: true, reason: 'batch ' + rec.status };
+  var pos = rec.pos || { qi: 0, ai: 0 };
+  if (pos.qi >= rec.qids.length) {
+    rec.status = 'finished';
+    rec.finishedAt = Date.now();
+    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    return { ok: true, finished: true };
+  }
+  var qid = rec.qids[pos.qi];
+  var agentId = rec.agentIds[pos.ai];
+  if (!qid || !agentId) return { ok: false, error: 'BATCH_POSITION_INVALID' };
+  var agent = findAgent(agentId);
+  if (!agent) return { ok: false, error: 'BATCH_AGENT_UNKNOWN', agent: agentId };
+  var qsRaw;
+  try { qsRaw = await kv.get(batchQuestionKey(rec.id, qid)); } catch (e) { return { ok: false, error: 'BATCH_READ_FAILED' }; }
+  if (!qsRaw) return { ok: false, error: 'BATCH_QUESTION_MISSING', qid: qid };
+  var qs;
+  try { qs = JSON.parse(qsRaw); } catch (e) { return { ok: false, error: 'BATCH_QUESTION_CORRUPT', qid: qid }; }
+  qs.decisions = Array.isArray(qs.decisions) ? qs.decisions : [];
+  qs.attempts = (qs.attempts && typeof qs.attempts === 'object') ? qs.attempts : {};
+  // Idempotent resume: this step is already recorded — advance the
+  // position without a model call.
+  var already = qs.decisions.some(function (d) { return d && d.agent === agentId; });
+  if (already) {
+    advanceBatchPos(rec);
+    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    return { ok: true, skipped: true, qid: qid, agent: agentId };
+  }
+  var body = { input: batchAgentInput(qs, agentId), disabledAgents: rec.disabledAgents || [] };
+  if (rec.provider && rec.provider !== 'auto') body.provider = rec.provider;
+  var out;
+  try {
+    var res = await runAgent(agent, body, env, null);
+    out = await res.json();
+  } catch (e) {
+    return batchTickRecordAttempt(env, rec, qs, agentId, 'runAgent threw: ' + (e && e.message ? e.message : String(e)));
+  }
+  if (out && out.error) {
+    if (out.error === 'PROVIDER_STOPPED' || out.error === 'DAILY_CAP_REACHED') {
+      rec.status = 'paused-cap';
+      rec.stoppedReason = out.detail || out.error;
+      rec.stoppedDay = utcDay();
+      try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+      return { ok: true, paused: true, reason: out.error, qid: qid, agent: agentId };
+    }
+    if (out.error === 'GUARD_STORE_UNAVAILABLE' || out.error === 'NO_API_KEY') {
+      rec.status = 'paused-error';
+      rec.stoppedReason = out.detail || out.error;
+      rec.stoppedDay = utcDay();
+      try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+      return { ok: true, paused: true, reason: out.error, qid: qid, agent: agentId };
+    }
+    return batchTickRecordAttempt(env, rec, qs, agentId, (out.error || 'MODEL_ERROR') + ': ' + (out.detail || ''));
+  }
+  var decision = {
+    id: 'b-' + rec.id + '-' + qid + '-' + agentId,
+    agent: agentId,
+    stage: agent.stage,
+    decision: out.decision || 'ok',
+    confidence: typeof out.confidence === 'number' ? out.confidence : 0,
+    reason: out.reason || '',
+    result: (out.result && typeof out.result === 'object') ? out.result : null,
+    provider: out.provider || null,
+    model: out.model || null,
+    serverMs: typeof out.serverMs === 'number' ? out.serverMs : null,
+    usage: (out.usage && typeof out.usage === 'object') ? out.usage : null,
+    curriculumVersion: out.curriculumVersion || rec.curriculumVersion || CURRICULUM_VERSION,
+    curriculumExcerptUsed: false,
+    ts: Date.now()
+  };
+  qs.decisions.push(decision);
+  rec.stats = rec.stats || { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 };
+  rec.stats.stepsDone++;
+  if (out.model) rec.stats.callsMade++;
+  if (out.usage && typeof out.usage.total === 'number') rec.stats.tokensUsed += out.usage.total;
+  var questionDone = (pos.ai + 1) >= rec.agentIds.length;
+  if (questionDone) {
+    qs.outcome = batchQuestionOutcome(qs);
+    rec.stats.questionsDone++;
+    if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
+  }
+  advanceBatchPos(rec);
+  if (rec.pos.qi >= rec.qids.length) {
+    rec.status = 'finished';
+    rec.finishedAt = Date.now();
+  }
+  try {
+    await kv.put(batchQuestionKey(rec.id, qid), JSON.stringify(qs));
+    await batchPutRecord(env, rec);
+  } catch (e) {
+    // The decision may or may not be durable; the idempotency check
+    // at the top of the next tick makes a retry safe (no second model
+    // call for an already-recorded step). Pause so an admin sees it.
+    try {
+      rec.status = 'paused-error';
+      rec.stoppedReason = 'KV write failed while recording ' + agentId + ' on ' + qid + ': ' + (e && e.message ? e.message : String(e));
+      await batchPutRecord(env, rec);
+    } catch (e2) { /* nothing left to persist to */ }
+    return { ok: false, error: 'BATCH_WRITE_FAILED', qid: qid, agent: agentId };
+  }
+  return { ok: true, qid: qid, agent: agentId, decision: decision.decision, questionDone: questionDone };
+}
+
+function advanceBatchPos(rec) {
+  var pos = rec.pos || { qi: 0, ai: 0 };
+  pos.ai++;
+  if (pos.ai >= rec.agentIds.length) { pos.ai = 0; pos.qi++; }
+  rec.pos = pos;
+}
+
+// A model error is transient: count the attempt, retry on a later
+// tick, up to BATCH_MAX_ATTEMPTS. After that the step is recorded as
+// an 'error' decision and the question routes to a human at sync.
+async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
+  var kv = guardKv(env);
+  qs.attempts = (qs.attempts && typeof qs.attempts === 'object') ? qs.attempts : {};
+  qs.attempts[agentId] = (qs.attempts[agentId] || 0) + 1;
+  var tries = qs.attempts[agentId];
+  if (tries < BATCH_MAX_ATTEMPTS) {
+    try { await kv.put(batchQuestionKey(rec.id, qs.qid), JSON.stringify(qs)); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    return { ok: true, retried: true, qid: qs.qid, agent: agentId, attempts: tries, detail: detail };
+  }
+  qs.decisions = Array.isArray(qs.decisions) ? qs.decisions : [];
+  qs.decisions.push({
+    id: 'b-' + rec.id + '-' + qs.qid + '-' + agentId,
+    agent: agentId,
+    stage: (findAgent(agentId) || {}).stage || null,
+    decision: 'error',
+    confidence: 0,
+    reason: 'Agent failed ' + tries + ' times, last: ' + detail + ' — routed to a human.',
+    result: null,
+    provider: null,
+    model: null,
+    serverMs: null,
+    usage: null,
+    curriculumVersion: rec.curriculumVersion || CURRICULUM_VERSION,
+    curriculumExcerptUsed: false,
+    ts: Date.now()
+  });
+  rec.stats = rec.stats || { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 };
+  rec.stats.stepsDone++;
+  var questionDone = (rec.pos.ai + 1) >= rec.agentIds.length;
+  if (questionDone) {
+    qs.outcome = batchQuestionOutcome(qs);
+    rec.stats.questionsDone++;
+    if (qs.outcome.needsHuman) rec.stats.questionsNeedsHuman++;
+  }
+  advanceBatchPos(rec);
+  if (rec.pos.qi >= rec.qids.length) {
+    rec.status = 'finished';
+    rec.finishedAt = Date.now();
+  }
+  try {
+    await kv.put(batchQuestionKey(rec.id, qs.qid), JSON.stringify(qs));
+    await batchPutRecord(env, rec);
+  } catch (e) {
+    return { ok: false, error: 'BATCH_WRITE_FAILED' };
+  }
+  return { ok: true, qid: qs.qid, agent: agentId, decision: 'error', attempts: tries, questionDone: questionDone };
+}
+
+/**
  * Provider routing. `body.provider` forces one provider ('gemini',
  * 'groq', 'openrouter'); `body.providers` gives an explicit order;
  * otherwise the default order is Gemini → Groq → OpenRouter. A forced
@@ -991,7 +1360,7 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING } });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS } });
     } else if (request.method === 'GET' && path === '/agents') {
       res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
@@ -1069,6 +1438,140 @@ export default {
           res = json(status);
         }
       }
+    } else if (request.method === 'POST' && path === '/batch/create') {
+      var bauth = checkRunAuth(request, env);
+      if (!bauth.ok) {
+        res = json({ error: bauth.error, detail: bauth.detail }, bauth.status);
+      } else if (!guardKv(env)) {
+        res = json({ error: 'GUARD_STORE_UNAVAILABLE', detail: 'The batch store is the same KV binding as the cost guard (' + GUARD_KV_BINDING + ') — it is not attached.' }, 503);
+      } else {
+        var bbody = {};
+        try { bbody = await request.json(); } catch (e) { bbody = {}; }
+        var bproblems = batchValidateCreate(bbody);
+        if (bproblems.length) {
+          res = json({ error: 'INVALID_BATCH', problems: bproblems }, 400);
+        } else {
+          var existing = await batchGetActive(env);
+          if (existing && batchIsResumable(existing.status)) {
+            res = json({ error: 'BATCH_ACTIVE', detail: 'A batch is already ' + existing.status + ' (' + existing.id + ', ' + existing.qids.length + ' questions). Pause or stop it before creating another.' }, 409);
+          } else {
+            var batchId = batchNewId();
+            var agentIds = AGENTS.filter(function (a) { return a.enabled !== false; }).map(function (a) { return a.id; });
+            var disabled = Array.isArray(bbody.disabledAgents) ? bbody.disabledAgents.filter(function (id) { return typeof id === 'string'; }) : [];
+            agentIds = agentIds.filter(function (id) { return disabled.indexOf(id) === -1; });
+            if (!agentIds.length) {
+              res = json({ error: 'INVALID_BATCH', problems: ['all agents are disabled — enable at least one'] }, 400);
+            } else {
+              var rec = {
+                id: batchId,
+                status: 'active',
+                selection: bbody.selection,
+                qids: bbody.questions.map(function (q) { return q.qid; }),
+                agentIds: agentIds,
+                provider: (bbody.provider && bbody.provider !== 'auto') ? bbody.provider : 'auto',
+                disabledAgents: disabled,
+                curriculumVersion: CURRICULUM_VERSION,
+                pos: { qi: 0, ai: 0 },
+                stats: { stepsDone: 0, callsMade: 0, tokensUsed: 0, questionsDone: 0, questionsNeedsHuman: 0 },
+                stoppedReason: null,
+                stoppedDay: null,
+                createdAt: Date.now(),
+                createdBy: bbody.createdBy || 'admin',
+                finishedAt: null
+              };
+              var kv = guardKv(env);
+              for (var qi = 0; qi < bbody.questions.length; qi++) {
+                var qq = bbody.questions[qi];
+                await kv.put(batchQuestionKey(batchId, qq.qid), JSON.stringify({
+                  qid: qq.qid,
+                  payload: { qid: qq.qid, question: qq.question, text: qq.text, originalFile: qq.originalFile || 'unknown', sourceType: qq.sourceType || 'unknown', curriculumExcerpt: qq.curriculumExcerpt || null, curriculumCitation: qq.curriculumCitation || null, curriculumExcerptMissing: qq.curriculumExcerptMissing === true, curriculumVersion: qq.curriculumVersion || CURRICULUM_VERSION },
+                  decisions: [],
+                  attempts: {},
+                  outcome: null
+                }));
+              }
+              await kv.put(batchKey(batchId), JSON.stringify(rec));
+              await kv.put(BATCH_ACTIVE_KEY, batchId);
+              res = json({ ok: true, batchId: batchId, questions: rec.qids.length, agents: agentIds, status: 'active' });
+            }
+          }
+        }
+      }
+    } else if (request.method === 'POST' && (path === '/batch/pause' || path === '/batch/resume' || path === '/batch/stop')) {
+      var bcauth = checkRunAuth(request, env);
+      if (!bcauth.ok) {
+        res = json({ error: bcauth.error, detail: bcauth.detail }, bcauth.status);
+      } else if (!guardKv(env)) {
+        res = json({ error: 'GUARD_STORE_UNAVAILABLE', detail: 'The batch store (' + GUARD_KV_BINDING + ') is not attached.' }, 503);
+      } else {
+        var brec = await batchGetActive(env);
+        if (!brec) {
+          res = json({ error: 'NO_BATCH', detail: 'No batch exists yet.' }, 404);
+        } else if (path === '/batch/pause' && brec.status === 'active') {
+          brec.status = 'paused';
+          brec.stoppedReason = 'Paused by an admin.';
+          await batchPutRecord(env, brec);
+          res = json({ ok: true, batchId: brec.id, status: 'paused' });
+        } else if (path === '/batch/resume' && (brec.status === 'paused' || brec.status === 'paused-cap' || brec.status === 'paused-error')) {
+          brec.status = 'active';
+          brec.stoppedReason = null;
+          brec.stoppedDay = null;
+          await batchPutRecord(env, brec);
+          res = json({ ok: true, batchId: brec.id, status: 'active' });
+        } else if (path === '/batch/stop' && batchIsResumable(brec.status)) {
+          brec.status = 'stopped';
+          brec.stoppedReason = 'Stopped by an admin — remaining questions stay unprocessed.';
+          brec.finishedAt = Date.now();
+          await batchPutRecord(env, brec);
+          res = json({ ok: true, batchId: brec.id, status: 'stopped' });
+        } else {
+          res = json({ error: 'INVALID_BATCH_STATE', detail: 'Cannot ' + path.slice('/batch/'.length) + ' a batch in status ' + brec.status + '.' }, 409);
+        }
+      }
+    } else if (request.method === 'GET' && path === '/batch/status') {
+      var bsauth = checkRunAuth(request, env);
+      if (!bsauth.ok) {
+        res = json({ error: bsauth.error, detail: bsauth.detail }, bsauth.status);
+      } else if (!guardKv(env)) {
+        res = json({ error: 'GUARD_STORE_UNAVAILABLE', detail: 'The batch store (' + GUARD_KV_BINDING + ') is not attached.' }, 503);
+      } else {
+        var sbrec = await batchGetActive(env);
+        if (!sbrec) {
+          res = json({ ok: true, batch: null, questions: [] });
+        } else {
+          var sums = [];
+          var kv2 = guardKv(env);
+          for (var si = 0; si < sbrec.qids.length; si++) {
+            var sraw = await kv2.get(batchQuestionKey(sbrec.id, sbrec.qids[si]));
+            var sqs = null;
+            try { sqs = sraw ? JSON.parse(sraw) : null; } catch (e) { sqs = null; }
+            sums.push(sqs ? batchQuestionSummary(sqs) : { qid: sbrec.qids[si], done: false, needsHuman: false, stepsDone: 0, lastAgent: null, outcome: null });
+          }
+          res = json({ ok: true, batch: sbrec, questions: sums });
+        }
+      }
+    } else if (request.method === 'GET' && path === '/batch/sync') {
+      var byauth = checkRunAuth(request, env);
+      if (!byauth.ok) {
+        res = json({ error: byauth.error, detail: byauth.detail }, byauth.status);
+      } else if (!guardKv(env)) {
+        res = json({ error: 'GUARD_STORE_UNAVAILABLE', detail: 'The batch store (' + GUARD_KV_BINDING + ') is not attached.' }, 503);
+      } else {
+        var ybrec = await batchGetActive(env);
+        if (!ybrec) {
+          res = json({ ok: true, batch: null, questions: [] });
+        } else {
+          var full = [];
+          var kv3 = guardKv(env);
+          for (var yi = 0; yi < ybrec.qids.length; yi++) {
+            var yraw = await kv3.get(batchQuestionKey(ybrec.id, ybrec.qids[yi]));
+            var yqs = null;
+            try { yqs = yraw ? JSON.parse(yraw) : null; } catch (e) { yqs = null; }
+            if (yqs) full.push(yqs);
+          }
+          res = json({ ok: true, batch: ybrec, questions: full });
+        }
+      }
     } else {
       res = json({ error: 'NOT_FOUND', path: path }, 404);
     }
@@ -1076,5 +1579,15 @@ export default {
     // site origin), including errors — the browser must be able to read
     // a 503 NO_API_KEY or a 404 to show it to the user.
     return withCors(res, request);
+  },
+
+  // Cron Trigger: one agent step per tick. The schedule itself lives in
+  // wrangler.toml [triggers] — and, because API script uploads replace
+  // the trigger list (same lesson as the KV binding), it must be
+  // re-applied after every API deploy (dashboard or the schedules API).
+  // A tick that throws is lost (Cloudflare never retries a cron), so
+  // batchTick never throws: it returns a result object instead.
+  async scheduled(event, env, ctx) {
+    return batchTick(env);
   }
 };

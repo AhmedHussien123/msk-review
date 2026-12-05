@@ -291,6 +291,29 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
             <p class="token-note">من غير الرمز ده الأدمن مش هيشغّل أي وكيل من الموقع — الـ Worker بيرفض أي طلب مش شايله (<span class="mono">401 UNAUTHORIZED</span>). الرمز بيتبعت في هيدر <span class="mono">x-worker-token</span> مع كل تشغيلة، وبيفضل على الجهاز ده بس: مش بيتحفظ في الريبو، ومش بيظهر في سجل التشغيل أبدًا.</p>
           </div>
         </section>
+        <section class="card token-panel" aria-label="الدفعات — تشغيل خط الإنتاج على أسئلة كتير">
+          <div class="panel-head"><h3>الدفعات — خط الإنتاج على أسئلة كتير</h3><span class="ph-sub mono">Worker cron · خطوة وكيل واحدة في الدقيقة</span><div class="ph-end"><span class="badge" id="batchState">مفيش دفعة شغالة</span></div></div>
+          <div class="token-body">
+            <div class="token-row">
+              <label class="prov-pick" for="batchScopeSelect">النطاق
+                <select id="batchScopeSelect" aria-label="نطاق الدفعة"></select>
+              </label>
+              <span class="hint" id="batchEligibleCount"></span>
+            </div>
+            <div class="token-row">
+              <button class="btn primary" type="button" id="batchStartBtn">▶ بدء الدفعة</button>
+              <button class="btn" type="button" id="batchPauseBtn">⏸ إيقاف مؤقت</button>
+              <button class="btn" type="button" id="batchResumeBtn">▶ استئناف</button>
+              <button class="btn" type="button" id="batchStopBtn">■ إيقاف نهائي</button>
+              <button class="btn" type="button" id="batchSyncBtn">⬇ مزامنة النتائج للبنك</button>
+              <button class="btn" type="button" id="batchRefreshBtn">↻ تحديث الحالة</button>
+            </div>
+            <p class="token-note">الدفعة بتمشي على الـ Worker لوحده (Cron Trigger كل دقيقة — خطوة وكيل واحدة في كل مرة)، فالمتصفح مش لازم يفضل مفتوح. الأسئلة المؤهلة بس اللي بتدخل: مش معتمدة، مش محذوفة، مش محتاجة بشري، ولسه موصلتش لمرحلة المراجعة. لما حد الإنفاق اليومي يخلص، الدفعة بتقف لوحدها وبتكمل من نفس المكان بكره. النتائج بتوصل للبنك لما تدوس «مزامنة النتائج» — ومفيش سؤال بيتعتمد أو بيوصل «تم» من غير اعتماد بشري.</p>
+            <div class="hint" id="batchStatus"></div>
+            <div class="hint" id="batchProgress"></div>
+            <div id="batchQuestions"></div>
+          </div>
+        </section>
         <div class="alert" id="agentsAlert429" role="alert" hidden>
           <div class="ic">⚠</div>
           <div>
