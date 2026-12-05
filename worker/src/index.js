@@ -227,16 +227,16 @@ async function callGemini(apiKey, prompt) {
  * Groq (verified 2026-12-04, console.groq.com/docs/rate-limits):
  * model openai/gpt-oss-120b, free tier 30 RPM / 1,000 RPD / 8,000 TPM /
  * 200,000 TPD, limits per organization. Key: env.GROQ_API_KEY only.
- * body.groqModel overrides the model per run (S3 measurement:
- * per-model budget test + quality A/B on openai/gpt-oss-20b and
- * qwen/qwen3.8-27b). An unknown id fails upstream and surfaces as
- * MODEL_ERROR, the same as an unknown body.openrouterModel.
- * Speedup S3: without an override, the model comes from the
- * per-agent split routing (GROQ_SPLIT_CHAIN — classifier and
- * excerpt-grounded solver on qwen -> 20b -> 120b, everything else
- * on 120b), with in-Groq failover on 5xx. RPD is per-model
- * (measured 2026-12-05); TPD per-model is unverified, so the
- * token cap is shared across Groq models (conservative).
+ * Speedup S3: the model comes from the per-agent split routing
+ * (GROQ_SPLIT_CHAIN — classifier and excerpt-grounded solver on
+ * qwen -> 20b -> 120b, everything else on 120b), with in-Groq
+ * failover on 5xx. RPD is per-model (measured 2026-12-05); TPD
+ * per-model is unverified, so the token cap is shared across Groq
+ * models (conservative). There is NO per-run model override: the
+ * measurement-only body.groqModel override was removed (review
+ * fixes, 2026-12-05) because it was the only bypass around the
+ * fabrication protection — it let a caller put the solver on a
+ * small model without a curriculum excerpt.
  *
  * OpenRouter (verified 2026-12-04,
  * openrouter.ai/docs/api_reference/limits): :free models, 20 RPM /
@@ -281,9 +281,6 @@ const GROQ_MODEL = 'openai/gpt-oss-120b';
 //   verification when ungrounded, and 120b honestly abstains.
 // - every other agent: 120b (unmeasured on smaller models — never
 //   route an unmeasured agent on an assumption).
-// - body.groqModel (PR #48) still wins outright for one run
-//   (measurement override): a single-model chain; an unknown id
-//   fails upstream as MODEL_ERROR, like before.
 const GROQ_MODELS = {
   '120b': 'openai/gpt-oss-120b',
   '20b': 'openai/gpt-oss-20b',
@@ -303,11 +300,9 @@ function hasCurriculumExcerpt(input) {
   return !!(input && typeof input.curriculumExcerpt === 'string' && input.curriculumExcerpt.trim());
 }
 
-// The ordered Groq model chain for one agent step. An explicit
-// body.groqModel is a single-model chain (PR #48 measurement
-// override); otherwise the split routing above.
-function groqModelChain(agentId, input, explicitModel) {
-  if (typeof explicitModel === 'string' && explicitModel) return [explicitModel];
+// The ordered Groq model chain for one agent step, from the split
+// routing above.
+function groqModelChain(agentId, input) {
   if (agentId === 'classifier') return GROQ_SPLIT_CHAIN.slice();
   if (agentId === 'solver') return hasCurriculumExcerpt(input) ? GROQ_SPLIT_CHAIN.slice() : [GROQ_MODELS['120b']];
   return [GROQ_MODELS['120b']];
@@ -1104,6 +1099,13 @@ const BATCH_EXCERPT_AGENTS = ['solver', 'skeptic', 'source-reviewer'];
 // this many entries the report shows only the problem questions
 // (needs-human / unverified / changed) plus the counts.
 const BATCH_REPORT_MAX_ENTRIES = 120;
+// Review fixes: the batch-end reporter reads the question records
+// in stages (BATCH_REPORT_READ_PER_TICK per tick) instead of all in
+// one tick — above ~40 questions the read-all loop blew the
+// 50-subrequest cap and the batch hung active forever. A report
+// phase that never finishes escalates after BATCH_REPORT_TIMEOUT_MS.
+const BATCH_REPORT_READ_PER_TICK = 10;
+const BATCH_REPORT_TIMEOUT_MS = 3600000; // 60 minutes
 
 function batchKey(id) { return 'batch:' + id; }
 function batchQuestionKey(id, qid) { return 'batch:' + id + ':q:' + qid; }
@@ -1192,20 +1194,28 @@ function batchPerQuestionSummary(qs) {
     if (typeof cls.chapter === 'string' && cls.chapter) cparts.push(cls.chapter);
     if (cparts.length) entry.classification = cparts.join(' — ');
   }
-  var src = byAgent['source-reviewer'] && byAgent['source-reviewer'].result;
+  var srcD = byAgent['source-reviewer'];
+  var src = srcD && srcD.result;
   if (src && typeof src === 'object') {
     var sparts = [];
     if (typeof src.sourceType === 'string' && src.sourceType) sparts.push(src.sourceType);
     if (typeof src.originalFile === 'string' && src.originalFile) sparts.push(src.originalFile);
     if (sparts.length) entry.source = sparts.join(' — ');
   }
-  var sol = byAgent.solver && byAgent.solver.result;
+  var solD = byAgent.solver;
+  var sol = solD && solD.result;
   var skp = byAgent.skeptic && byAgent.skeptic.result;
+  // Review fixes: a mark means the agent AGREED (decision 'ok' AND
+  // the result affirms it) — not merely that the agent ran. An
+  // 'error' or 'human' decision must not show a green mark: a
+  // source-reviewer that failed never verified the source, and a
+  // solver routed to 'human' can still carry verification:
+  // 'curriculum' in its result (low confidence, unverified answer).
   var verified = {
-    source: !!byAgent['source-reviewer'],
-    duplicate: !!byAgent['source-reviewer'],
-    curriculum: !!(sol && sol.verification === 'curriculum'),
-    wording: !!byAgent.solver
+    source: !!(srcD && srcD.decision === 'ok' && src && src.verified && src.verified.source === true),
+    duplicate: !!(srcD && srcD.decision === 'ok' && src && src.verified && src.verified.duplicate === true),
+    curriculum: !!(solD && solD.decision === 'ok' && sol && sol.verification === 'curriculum'),
+    wording: !!(solD && solD.decision === 'ok')
   };
   // Options completeness comes from the payload's option count (the
   // site sends it with every question); when it is missing the flag
@@ -1222,20 +1232,16 @@ function batchPerQuestionSummary(qs) {
 // overall report from: counts + the stored per-question entries.
 // Above BATCH_REPORT_MAX_ENTRIES only the problem questions are
 // listed (needs-human / unverified / changed); the counts still
-// cover the whole batch, and `truncated` says so.
-function batchReportInput(rec, records) {
-  var entries = [];
-  var counts = { total: records.length, needsHuman: 0, solutionConfirmed: 0, withChanges: 0, errorDecisions: 0 };
-  records.forEach(function (qs) {
-    if (!qs || typeof qs !== 'object') return;
-    var e = qs.perQuestion || null;
-    if (e) {
-      entries.push(e);
-      if (e.finalStatus === 'needs-human') counts.needsHuman++;
-      if (e.solutionConfirmed === true) counts.solutionConfirmed++;
-      if (Array.isArray(e.changes) && e.changes.length) counts.withChanges++;
-    }
-    (qs.decisions || []).forEach(function (d) { if (d && d.decision === 'error') counts.errorDecisions++; });
+// cover the whole batch, and `truncated` says so. The entries form
+// (per-question summaries + the error-decision count) is shared by
+// the records form below and by the staged reads of the review-fix
+// reporter, so both build the same input.
+function batchReportInputFromEntries(rec, entries, errorDecisions, total) {
+  var counts = { total: total, needsHuman: 0, solutionConfirmed: 0, withChanges: 0, errorDecisions: errorDecisions };
+  entries.forEach(function (e) {
+    if (e.finalStatus === 'needs-human') counts.needsHuman++;
+    if (e.solutionConfirmed === true) counts.solutionConfirmed++;
+    if (Array.isArray(e.changes) && e.changes.length) counts.withChanges++;
   });
   var truncated = false;
   var shown = entries;
@@ -1254,6 +1260,18 @@ function batchReportInput(rec, records) {
     questions: shown,
     stats: rec.stats || null
   };
+}
+
+function batchReportInput(rec, records) {
+  var entries = [];
+  var errorDecisions = 0;
+  records.forEach(function (qs) {
+    if (!qs || typeof qs !== 'object') return;
+    var e = qs.perQuestion || null;
+    if (e) entries.push(e);
+    (qs.decisions || []).forEach(function (d) { if (d && d.decision === 'error') errorDecisions++; });
+  });
+  return batchReportInputFromEntries(rec, entries, errorDecisions, records.length);
 }
 
 // Build one agent's input exactly like the site's runAgentOnCurrent:
@@ -1547,11 +1565,21 @@ async function batchTickRecordAttempt(env, rec, qs, agentId, detail) {
 // question is done, and writes the overall report. It is the only
 // reporter call in a batch: the per-question summaries it draws on
 // were already derived and stored by batchPerQuestionSummary, so
-// its input is the compact counts + entries from batchReportInput
-// (never the full decision dumps). A cap error pauses the batch
-// like a normal step; model errors retry up to 3 times, then the
-// report is 'error' and the batch finishes anyway — the
-// per-question summaries are already stored.
+// its input is the compact counts + entries from
+// batchReportInputFromEntries (never the full decision dumps). A cap
+// error pauses the batch like a normal step; model errors retry up
+// to 3 times, then the report is 'error' and the batch finishes
+// anyway — the per-question summaries are already stored.
+//
+// Review fixes: the reads are STAGED — at most
+// BATCH_REPORT_READ_PER_TICK question records per tick (~12
+// subrequests, well under the 50 cap), staged into
+// reportEntries/reportErrorDecisions on the record. The old
+// read-all-in-one-tick loop blew the cap above ~40 questions and
+// the batch hung active forever, because a read failure returned
+// without touching the record. A read failure now escalates through
+// batchTickReportFailed (3 attempts, then 'error'), and a report
+// phase that never finishes escalates on the wall-clock timeout.
 async function batchTickRunReport(env, rec) {
   var kv = guardKv(env);
   if (!kv) return { ok: false, error: 'GUARD_STORE_UNAVAILABLE' };
@@ -1562,14 +1590,38 @@ async function batchTickRunReport(env, rec) {
     try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
     return { ok: true, finished: true, reportSkipped: true };
   }
-  var records = [];
-  for (var i = 0; i < rec.qids.length; i++) {
-    var raw;
-    try { raw = await kv.get(batchQuestionKey(rec.id, rec.qids[i])); } catch (e) { return { ok: false, error: 'BATCH_READ_FAILED' }; }
-    if (!raw) return { ok: false, error: 'BATCH_QUESTION_MISSING', qid: rec.qids[i] };
-    try { records.push(JSON.parse(raw)); } catch (e) { return { ok: false, error: 'BATCH_QUESTION_CORRUPT', qid: rec.qids[i] }; }
+  // Defensive defaults for batches created before the staged reads.
+  if (typeof rec.reportReadOffset !== 'number') rec.reportReadOffset = 0;
+  if (!Array.isArray(rec.reportEntries)) rec.reportEntries = [];
+  if (typeof rec.reportErrorDecisions !== 'number') rec.reportErrorDecisions = 0;
+  if (rec.reportStartedAt === null || rec.reportStartedAt === undefined) rec.reportStartedAt = Date.now();
+  // Wall-clock timeout: a report phase that never finishes (a KV
+  // that keeps failing, a stuck read) must not hold the batch
+  // active forever — finish it with 'error' and say why.
+  if (rec.reportStatus === 'pending' && Date.now() - rec.reportStartedAt > BATCH_REPORT_TIMEOUT_MS) {
+    return batchTickReportFailed(env, rec, 'report timed out after ' + Math.round(BATCH_REPORT_TIMEOUT_MS / 60000) + ' minutes without finishing the read phase', true);
   }
-  var detail = { input: batchReportInput(rec, records), disabledAgents: rec.disabledAgents || [] };
+  if (rec.reportReadOffset < rec.qids.length) {
+    var end = Math.min(rec.qids.length, rec.reportReadOffset + BATCH_REPORT_READ_PER_TICK);
+    for (var i = rec.reportReadOffset; i < end; i++) {
+      var raw;
+      try { raw = await kv.get(batchQuestionKey(rec.id, rec.qids[i])); } catch (e) { return batchTickReportFailed(env, rec, 'report read failed at ' + rec.qids[i] + ': ' + (e && e.message ? e.message : String(e))); }
+      if (!raw) return batchTickReportFailed(env, rec, 'report read failed: question record missing for ' + rec.qids[i]);
+      var qs;
+      try { qs = JSON.parse(raw); } catch (e) { return batchTickReportFailed(env, rec, 'report read failed: question record corrupt for ' + rec.qids[i]); }
+      if (qs && qs.perQuestion) rec.reportEntries.push(qs.perQuestion);
+      (qs && qs.decisions || []).forEach(function (d) { if (d && d.decision === 'error') rec.reportErrorDecisions++; });
+    }
+    rec.reportReadOffset = end;
+    try { await batchPutRecord(env, rec); } catch (e) { return { ok: false, error: 'BATCH_WRITE_FAILED' }; }
+    // Still more to read: stop here (the next tick continues). But
+    // when this read completed the set, the reporter runs in THIS
+    // tick — a ≤10-record read + one model call is ~12 subrequests,
+    // well under the 50 cap, and it keeps the old one-tick behavior
+    // for small batches (the read tick is only extra for large ones).
+    if (rec.reportReadOffset < rec.qids.length) return { ok: true, reportReading: true, readOffset: rec.reportReadOffset, total: rec.qids.length };
+  }
+  var detail = { input: batchReportInputFromEntries(rec, rec.reportEntries, rec.reportErrorDecisions, rec.qids.length), disabledAgents: rec.disabledAgents || [] };
   if (rec.provider && rec.provider !== 'auto') detail.provider = rec.provider;
   return batchTickReportAttempt(env, rec, detail);
 }
@@ -1619,10 +1671,10 @@ async function batchTickReportAttempt(env, rec, detail) {
   return { ok: true, finished: true, reportDone: true };
 }
 
-async function batchTickReportFailed(env, rec, message) {
+async function batchTickReportFailed(env, rec, message, finishNow) {
   rec.reportAttempts = (rec.reportAttempts || 0) + 1;
   rec.reportError = message;
-  if (rec.reportAttempts >= BATCH_MAX_ATTEMPTS) {
+  if (finishNow || rec.reportAttempts >= BATCH_MAX_ATTEMPTS) {
     // The report is lost, but the per-question summaries are
     // already stored — finish the batch anyway, with the error
     // recorded so the site can say so.
@@ -1660,21 +1712,20 @@ function isValidProvider(p) {
 
 /**
  * Groq call with the S3 split routing + in-Groq failover. The model
- * chain comes from groqModelChain (agent + excerpt presence, or an
- * explicit body.groqModel override). Each model attempt gets its own
- * per-model guard check + count (each attempt is a real Groq request
- * against that model's 1,000/day budget) and records its tokens
- * after success; a failed model falls through to the next one in
- * the chain. Returns {ok:true, call, failedAttempts} on success, or
- * {ok:false, error, detail, failedAttempts} when every model failed.
- * The failure aggregate is the first GUARD error in the chain when
- * any model was guard-blocked (the batch pauses on it and resumes
- * tomorrow — the caps are the binding failure), otherwise a
- * MODEL_ERROR listing every model's failure (transient — the batch
- * retries, then routes to a human).
+ * chain comes from groqModelChain (agent + excerpt presence). Each
+ * model attempt gets its own per-model guard check + count (each
+ * attempt is a real Groq request against that model's 1,000/day
+ * budget) and records its tokens after success; a failed model falls
+ * through to the next one in the chain. Returns {ok:true, call,
+ * failedAttempts} on success, or {ok:false, error, detail,
+ * failedAttempts} when every model failed. The failure aggregate is
+ * the first GUARD error in the chain when any model was guard-blocked
+ * (the batch pauses on it and resumes tomorrow — the caps are the
+ * binding failure), otherwise a MODEL_ERROR listing every model's
+ * failure (transient — the batch retries, then routes to a human).
  */
-async function callGroqChain(prompt, keys, env, agentId, input, explicitModel) {
-  var chain = groqModelChain(agentId, input, explicitModel);
+async function callGroqChain(prompt, keys, env, agentId, input) {
+  var chain = groqModelChain(agentId, input);
   var failed = [];
   var ctx = {}; // memoizes the shared token total across the chain
   for (var i = 0; i < chain.length; i++) {
@@ -1789,7 +1840,7 @@ async function runCrosscheck(agent, body, env, request, started) {
     if (provider === 'groq') {
       // Speedup S3: the Groq leg follows the same split routing +
       // in-Groq failover as a normal run (same agent, same chain).
-      var chained = await callGroqChain(promptFn(body.input || {}), keys, env, agent.id, body.input, body.groqModel);
+      var chained = await callGroqChain(promptFn(body.input || {}), keys, env, agent.id, body.input);
       if (!chained.ok) {
         runs.push({ provider: provider, ok: false, error: chained.error, detail: chained.detail });
         continue;
@@ -1803,7 +1854,7 @@ async function runCrosscheck(agent, body, env, request, started) {
       }
       await guardCount(provider, env, g);
       try {
-        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
+        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
       } catch (err) {
         runs.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
         continue;
@@ -1879,7 +1930,7 @@ async function runAgent(agent, body, env, request) {
       // recording; a failed model is recorded in the trace, and the
       // step only fails over to the next provider when every model
       // in the chain failed.
-      var chained = await callGroqChain(promptFn(body.input || {}), keys, env, agent.id, body.input, body.groqModel);
+      var chained = await callGroqChain(promptFn(body.input || {}), keys, env, agent.id, body.input);
       if (!chained.ok) {
         attempts.push({ provider: 'groq', ok: false, error: chained.error, detail: chained.detail });
         continue;
@@ -1894,7 +1945,7 @@ async function runAgent(agent, body, env, request) {
       }
       await guardCount(provider, env, gc);
       try {
-        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel, groqModel: body.groqModel });
+        call = await callProvider(provider, promptFn(body.input || {}), keys, { openrouterModel: body.openrouterModel });
       } catch (err) {
         attempts.push({ provider: provider, ok: false, error: 'MODEL_ERROR', detail: String((err && err.message) || err).slice(0, 500) });
         continue;
@@ -2110,7 +2161,15 @@ export default {
                 report: null,
                 reportStatus: 'pending',
                 reportAttempts: 0,
-                reportError: null
+                reportError: null,
+                // Review fixes: the staged report reads. reportEntries
+                // + reportErrorDecisions accumulate across ticks (at
+                // most BATCH_REPORT_READ_PER_TICK records per tick);
+                // reportStartedAt bounds the phase with the timeout.
+                reportReadOffset: 0,
+                reportEntries: [],
+                reportErrorDecisions: 0,
+                reportStartedAt: null
               };
               var kv = guardKv(env);
               for (var qi = 0; qi < bbody.questions.length; qi++) {

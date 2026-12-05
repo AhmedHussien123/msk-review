@@ -1245,8 +1245,13 @@ async function loadPage(port, seedStorage, opts) {
     $15('runCrosscheck').checked = false;
     $15('runCrosscheck').dispatchEvent(new w15.Event('change', { bubbles: true }));
     check('guard section shows the three providers with their daily caps', $15('agentsHealth').textContent.indexOf('حارس التكلفة') !== -1 && $15('agentsHealth').textContent.indexOf('20 طلب اليوم') !== -1 && $15('agentsHealth').textContent.indexOf('1000 طلب اليوم') !== -1 && $15('agentsHealth').textContent.indexOf('50 طلب اليوم') !== -1, $15('agentsHealth').textContent.slice(0, 200));
-    w15.MSK_APP._testSetGuardStatus({ day: '2026-12-04', providers: { gemini: { stopped: false, todayCount: 3, cap: 20 }, groq: { stopped: true, todayCount: 0, cap: 1000 }, openrouter: { stopped: false, todayCount: 50, cap: 50 } } });
+    // Review fixes: the groq fixture is the real /guard/status shape
+    // (cap 3000 = the TOTAL across models, per-model breakdown, the
+    // shared token cap) — the old fixture used the pre-S3 single cap.
+    w15.MSK_APP._testSetGuardStatus({ day: '2026-12-04', providers: { gemini: { stopped: false, todayCount: 3, cap: 20 }, groq: { stopped: true, todayCount: 3, cap: 3000, todayTokens: 4606, tokenCap: 200000, models: { '120b': { todayCount: 2, cap: 1000, todayTokens: 2347 }, '20b': { todayCount: 0, cap: 1000, todayTokens: 0 }, qwen: { todayCount: 1, cap: 1000, todayTokens: 2259 } } }, openrouter: { stopped: false, todayCount: 50, cap: 50 } } });
     check('guard section shows live usage, a stopped provider and a capped provider', $15('agentsHealth').textContent.indexOf('3 / 20 طلب اليوم') !== -1 && $15('agentsHealth').textContent.indexOf('متوقف') !== -1 && $15('agentsHealth').textContent.indexOf('وصل للحد') !== -1, $15('agentsHealth').textContent.slice(0, 300));
+    check('guard section labels the groq cap per model with the implied total', $15('agentsHealth').textContent.indexOf('الحد اليومي لكل موديل') !== -1 && $15('agentsHealth').textContent.indexOf('3000 طلب في اليوم') !== -1 && $15('agentsHealth').textContent.indexOf('3 / 3000 طلب اليوم') !== -1, $15('agentsHealth').textContent.slice(0, 500));
+    check('guard section shows the per-model breakdown and the shared token cap', $15('agentsHealth').textContent.indexOf('120b: 2 / 1000') !== -1 && $15('agentsHealth').textContent.indexOf('qwen: 1 / 1000') !== -1 && $15('agentsHealth').textContent.indexOf('4606 / 200000') !== -1, $15('agentsHealth').textContent.slice(0, 500));
     check('guard stop button is enabled for the admin once status is loaded', d15.querySelector('[data-guard-toggle="groq"]') && d15.querySelector('[data-guard-toggle="groq"]').disabled === false);
     // Cross-check display: both legs + agreement + the honesty line.
     w15.MSK_APP._testLogAgentRun('classifier', 'ARM-001', { ok: true, decision: 'ok', confidence: 98, reason: 'Supraspinatus initiates abduction.', provider: 'crosscheck', model: null, serverMs: 1200, usage: null, crosscheck: { agree: true, providers: ['gemini', 'groq'], runs: [{ provider: 'gemini', model: 'gemini-3.6-flash', ok: true, decision: 'ok', confidence: 98, reason: 'Supraspinatus.' }, { provider: 'groq', model: 'openai/gpt-oss-120b', ok: true, decision: 'ok', confidence: 95, reason: 'Supraspinatus.' }], agreementNote: 'Agreement between two models is agreement only — it is NOT proof of correctness. Ground truth is the human-written answer sources.' } });
@@ -1936,16 +1941,40 @@ async function loadPage(port, seedStorage, opts) {
     const pay27 = w27.MSK_APP._testBatchPayload(qPay27);
     check('batch payload carries the option count (Speedup S2)', !!pay27 && typeof pay27.optionCount === 'number' && pay27.optionCount >= 2, JSON.stringify(pay27 && pay27.optionCount));
     // The derived per-question summary, from recorded decisions only.
+    // (Review fixes: the derivation gates on the decision — a mark
+    // means the agent AGREED, so the fixture carries realistic
+    // decision fields like the records the Worker writes.)
     const sum27 = w27.MSK_APP._testBuildPerQuestionSummary(
       { qid: 'Q-SUM', optionA: 'x', optionB: 'y', optionC: 'z', optionD: 'w' },
       { outcome: { needsHuman: false }, decisions: [
-        { agent: 'classifier', result: { limb: 'UL', chapter: 'Scapular Ms' } },
-        { agent: 'source-reviewer', result: { sourceType: 'mock', originalFile: 'Upper limb test.pdf' } },
-        { agent: 'solver', result: { answer: 'A', verified: true, verification: 'curriculum', changes: [{ what: 'fixed wording', why: 'typo' }] } },
-        { agent: 'skeptic', result: { solutionVerified: true } },
-        { agent: 'general-reviewer', result: { brief: {} } }
+        { agent: 'classifier', decision: 'ok', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+        { agent: 'source-reviewer', decision: 'ok', result: { sourceType: 'mock', originalFile: 'Upper limb test.pdf', verified: { source: true, duplicate: true, curriculum: true } } },
+        { agent: 'solver', decision: 'ok', result: { answer: 'A', verified: true, verification: 'curriculum', changes: [{ what: 'fixed wording', why: 'typo' }] } },
+        { agent: 'skeptic', decision: 'ok', result: { solutionVerified: true } },
+        { agent: 'general-reviewer', decision: 'human', result: { brief: {} } }
       ] });
     check('derived per-question summary carries classification + source + verifications', !!sum27 && sum27.classification === 'UL — Scapular Ms' && sum27.source === 'mock — Upper limb test.pdf' && sum27.verified && sum27.verified.source === true && sum27.verified.curriculum === true && sum27.verified.options === true && sum27.solutionConfirmed === true && Array.isArray(sum27.changes) && sum27.changes.length === 1 && sum27.finalStatus === 'in-review', JSON.stringify(sum27));
+    // Review fixes: an 'error' source-reviewer shows NO marks, and a
+    // solver routed to 'human' shows NO curriculum/wording marks
+    // even when its result still carries verification: 'curriculum'.
+    const sumErr27 = w27.MSK_APP._testBuildPerQuestionSummary(
+      { qid: 'Q-ERR', optionA: 'x', optionB: 'y', optionC: 'z', optionD: 'w' },
+      { outcome: { needsHuman: true }, decisions: [
+        { agent: 'classifier', decision: 'ok', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+        { agent: 'source-reviewer', decision: 'error', confidence: 0, reason: 'Agent failed 3 times', result: null },
+        { agent: 'solver', decision: 'ok', result: { answer: 'A', verified: true, verification: 'curriculum' } },
+        { agent: 'skeptic', decision: 'ok', result: { solutionVerified: true } }
+      ] });
+    check('error source-reviewer shows NO verified source/duplicate marks', !!sumErr27 && sumErr27.verified && sumErr27.verified.source === false && sumErr27.verified.duplicate === false && sumErr27.verified.curriculum === true, JSON.stringify(sumErr27 && sumErr27.verified));
+    const sumHum27 = w27.MSK_APP._testBuildPerQuestionSummary(
+      { qid: 'Q-HUM', optionA: 'x', optionB: 'y', optionC: 'z', optionD: 'w' },
+      { outcome: { needsHuman: true }, decisions: [
+        { agent: 'classifier', decision: 'ok', result: { limb: 'UL', chapter: 'Scapular Ms' } },
+        { agent: 'source-reviewer', decision: 'ok', result: { sourceType: 'mock', originalFile: 'f.pdf', verified: { source: true, duplicate: true, curriculum: true } } },
+        { agent: 'solver', decision: 'human', confidence: 60, reason: 'Confidence 60% is below the 75% threshold', result: { answer: 'A', verified: true, verification: 'curriculum' } },
+        { agent: 'skeptic', decision: 'ok', result: { solutionVerified: true } }
+      ] });
+    check('human solver shows NO verified curriculum/wording marks even with verification in its result', !!sumHum27 && sumHum27.verified && sumHum27.verified.curriculum === false && sumHum27.verified.wording === false && sumHum27.verified.source === true, JSON.stringify(sumHum27 && sumHum27.verified));
     // Sync applies the stored per-question summary (no reporter
     // decision in an S2 batch) — and falls back to the derived one.
     const qApply27 = w27.MSK_APP._testBatchEligible()[0];

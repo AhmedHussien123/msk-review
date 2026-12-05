@@ -847,29 +847,6 @@ check('disabled reporter batch has reportStatus skipped', c.status === 200 && c.
 c = await callWorker({ method: 'GET', path: '/', env: s2Env });
 check('GET / reports the batch-end reporter', c.status === 200 && c.json && c.json.batch && c.json.batch.reporter === 'once per batch, at batch end (not per question)', JSON.stringify(c.json && c.json.batch));
 
-// 16. Groq model override (S3 prerequisite): body.groqModel wins,
-// default stays openai/gpt-oss-120b, unknown id fails upstream as
-// MODEL_ERROR — the same handling as an unknown openrouterModel
-// (no validation in the Worker; the upstream error surfaces).
-fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
-seenUrls.length = 0;
-seenBodies.length = 0;
-r = await runSolver({ ip: '127.0.0.16', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'openai/gpt-oss-20b', input: { question: 'Q?' } } });
-check('body.groqModel overrides the default model', r.status === 200 && r.json.model === 'openai/gpt-oss-20b', String(r.json.model));
-check('groqModel override is the model actually sent to Groq', seenBodies.some((b) => { try { return JSON.parse(b).model === 'openai/gpt-oss-20b'; } catch (e) { return false; } }), seenBodies.join(' | ').slice(0, 300));
-r = await runSolver({ ip: '127.0.0.16', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?' } } });
-check('groqModel absent keeps the default openai/gpt-oss-120b', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', String(r.json.model));
-fetchBehaviour = (url, init) => {
-  if (String(url).indexOf('api.groq.com') !== -1) {
-    var sentModel = null;
-    try { sentModel = JSON.parse(String((init && init.body) || '{}')).model; } catch (e) { sentModel = null; }
-    if (sentModel === 'openai/not-a-model') return new Response(JSON.stringify({ error: { message: 'model not found', type: 'invalid_request_error' } }), { status: 404, headers: { 'content-type': 'application/json' } });
-    return openAiOk();
-  }
-  return geminiOk();
-};
-r = await runSolver({ ip: '127.0.0.16', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'openai/not-a-model', input: { question: 'Q?' } } });
-check('unknown groqModel fails upstream as MODEL_ERROR, like an unknown openrouterModel', r.status === 502 && r.json.error === 'MODEL_ERROR', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
 // 17. Speedup S3: multi-model split on Groq (measured 2026-12-05).
 //     Classifier + excerpt-grounded solver run on qwen -> 20b ->
 //     120b; solver without an excerpt and every other agent stay on
@@ -941,9 +918,13 @@ r = await runSolver({ ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, bod
 check('solver WITHOUT an excerpt stays on 120b (smaller models fabricate verification when ungrounded)', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', 'status=' + r.status + ' model=' + r.json.model);
 check('solver without an excerpt never calls a smaller groq model', groqModelsSent().every((m) => m === 'openai/gpt-oss-120b'), groqModelsSent().join(','));
 
-// Explicit override still wins outright (measurement override, by design).
+// Review fixes: the measurement-only body.groqModel override is
+// gone — a solver without an excerpt must stay on 120b even when a
+// caller asks for a smaller model in the body.
+seenBodies.length = 0;
 r = await runSolver({ ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'qwen/qwen3.8-27b', input: { question: 'Q?', curriculumExcerptMissing: true } } });
-check('explicit body.groqModel still wins outright (measurement override)', r.status === 200 && r.json.model === 'qwen/qwen3.8-27b', 'status=' + r.status + ' model=' + r.json.model);
+check('body.groqModel is ignored: solver without an excerpt still stays on 120b', r.status === 200 && r.json.model === 'openai/gpt-oss-120b', 'status=' + r.status + ' model=' + r.json.model);
+check('ignored groqModel never reaches groq (only 120b is sent)', groqModelsSent().every((m) => m === 'openai/gpt-oss-120b'), groqModelsSent().join(','));
 
 // Unmeasured agents stay on 120b.
 r = await runAgent('source-reviewer', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', input: { question: 'Q?', originalFile: 'f.pdf', sourceType: 'mock' } } });
@@ -1015,8 +996,9 @@ c = await callWorker({ method: 'GET', path: '/agents', env: {} });
 const groqEntry = c.json && c.json.providers && c.json.providers.find((p) => p.id === 'groq');
 check('GET /agents lists the three groq models with per-model caps', !!groqEntry && Array.isArray(groqEntry.models) && groqEntry.models.length === 3 && groqEntry.models.every((m) => m.dailyCap === 1000) && groqEntry.dailyCapPerModel === true && groqEntry.sharedTokenCap === 200000, JSON.stringify(groqEntry));
 
-// The split routes inside the Worker, so the batch tick — which
-// never passes groqModel — gets the same routing as a manual run.
+// The split routes inside the Worker, so the batch tick gets the
+// same routing as a manual run (there is no per-run model override
+// anymore — the tick never passed one).
 const s3BatchKv = mockKv();
 const s3BatchEnv = { MSK_GUARD_KV: s3BatchKv, GROQ_API_KEY: 'groq-key-1' };
 const s3BatchTick = () => worker.scheduled({ cron: '* * * * *' }, s3BatchEnv, {});
@@ -1113,6 +1095,160 @@ for (const a of Object.keys(s4Prompts)) {
   check('S4 ' + a + ' prompt is shorter than before (' + s4Prompts[a].length + ' <= ' + (s4Before[a] - 100) + ' chars)', s4Prompts[a].length <= s4Before[a] - 100, 'len=' + s4Prompts[a].length);
 }
 check('S4 total prompt size is shorter than before (' + s4Total + ' <= 20300 chars, was 21591)', s4Total <= 20300, 'total=' + s4Total);
+// 19. Review fixes (user review of PRs #46-#49, 2026-12-05).
+//     (a) verified marks come from the agent's DECISION (not from
+//     "the agent ran"); (b) the batch-end reporter reads in stages
+//     (10/tick) with escalation instead of hanging active forever;
+//     (c) the measurement-only body.groqModel override is gone.
+function fixModelResponse(init) {
+  var s = String((init && init.body) || '');
+  if (s.indexOf('You are the Reporter') !== -1) return geminiText('{"perQuestion":[],"report":"# تقرير الدفعة\\n\\nخلصت.","confidence":100}');
+  if (s.indexOf('You are the Classifier') !== -1) return geminiText('{"limb":"UL","chapter":"Scapular Ms","status":"verified","confidence":95,"reason":"ok"}');
+  if (s.indexOf('You are the Source Reviewer') !== -1) return geminiText('{"sourceType":"mock","originalFile":"Upper limb test.pdf","duplicateOf":"","verified":{"source":true,"duplicate":true,"curriculum":true},"confidence":90,"reason":"ok"}');
+  if (s.indexOf('You are the Solver') !== -1) return geminiText('{"answer":"A","reason":"curriculum supports it","verified":true,"verification":"curriculum","curriculumRef":"تجميعات UL p3","confidence":90}');
+  if (s.indexOf('You are the Skeptic') !== -1) return geminiText('{"verdict":"no-break","solutionVerified":true,"confidence":90,"reason":"ok"}');
+  return geminiOk();
+}
+async function fixBatchRecord(kv) {
+  var raw = await kv.get('batch:active');
+  if (!raw) return null;
+  return JSON.parse(await kv.get('batch:' + raw));
+}
+
+// (a) Verified marks: an 'error' source-reviewer must show NO
+// source/duplicate marks; an 'ok' one shows them; a solver routed
+// to 'human' shows NO curriculum/wording marks even when its result
+// still carries verification: 'curriculum'.
+const fixKvA = mockKv();
+const fixEnvA = { MSK_GUARD_KV: fixKvA, GEMINI_API_KEY: 'env-key-123' };
+const fixTickA = () => worker.scheduled({ cron: '* * * * *' }, fixEnvA, {});
+let fixFailLeft = 3;
+fetchBehaviour = (url, init) => {
+  var s = String((init && init.body) || '');
+  if (s.indexOf('You are the Source Reviewer') !== -1) {
+    if (fixFailLeft > 0) { fixFailLeft--; throw new Error('network down'); }
+  }
+  return fixModelResponse(init);
+};
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fixEnvA });
+check('fix batch A (error source-reviewer) created', c.status === 200 && c.json && c.json.ok === true, 'status=' + c.status);
+for (let i = 0; i < 7; i++) { t = await fixTickA(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fixEnvA });
+const fixQa = c.json && c.json.questions && c.json.questions[0];
+check('error source-reviewer shows NO verified source/duplicate marks', !!fixQa && !!fixQa.perQuestion && fixQa.perQuestion.verified && fixQa.perQuestion.verified.source === false && fixQa.perQuestion.verified.duplicate === false, JSON.stringify(fixQa && fixQa.perQuestion && fixQa.perQuestion.verified));
+check('error source-reviewer decision is recorded as error', !!fixQa && (fixQa.decisions || []).some((d) => d.agent === 'source-reviewer' && d.decision === 'error'), JSON.stringify(fixQa && fixQa.decisions && fixQa.decisions.map((d) => d.agent + ':' + d.decision)));
+
+const fixKvB = mockKv();
+const fixEnvB = { MSK_GUARD_KV: fixKvB, GEMINI_API_KEY: 'env-key-123' };
+const fixTickB = () => worker.scheduled({ cron: '* * * * *' }, fixEnvB, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fixEnvB });
+for (let i = 0; i < 5; i++) { t = await fixTickB(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fixEnvB });
+const fixQb = c.json && c.json.questions && c.json.questions[0];
+check('ok source-reviewer shows verified source + duplicate + curriculum + wording marks', !!fixQb && !!fixQb.perQuestion && fixQb.perQuestion.verified && fixQb.perQuestion.verified.source === true && fixQb.perQuestion.verified.duplicate === true && fixQb.perQuestion.verified.curriculum === true && fixQb.perQuestion.verified.wording === true, JSON.stringify(fixQb && fixQb.perQuestion && fixQb.perQuestion.verified));
+
+const fixKvC = mockKv();
+const fixEnvC = { MSK_GUARD_KV: fixKvC, GEMINI_API_KEY: 'env-key-123' };
+const fixTickC = () => worker.scheduled({ cron: '* * * * *' }, fixEnvC, {});
+fetchBehaviour = (url, init) => {
+  var s = String((init && init.body) || '');
+  if (s.indexOf('You are the Solver') !== -1) return geminiText('{"answer":"A","reason":"low confidence","verified":true,"verification":"curriculum","confidence":60}');
+  return fixModelResponse(init);
+};
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fixEnvC });
+for (let i = 0; i < 5; i++) { t = await fixTickC(); }
+fetchBehaviour = null;
+c = await callWorker({ method: 'GET', path: '/batch/sync', env: fixEnvC });
+const fixQc = c.json && c.json.questions && c.json.questions[0];
+check('human solver shows NO verified curriculum/wording marks even with verification in its result', !!fixQc && !!fixQc.perQuestion && fixQc.perQuestion.verified && fixQc.perQuestion.verified.curriculum === false && fixQc.perQuestion.verified.wording === false && fixQc.perQuestion.verified.source === true, JSON.stringify(fixQc && fixQc.perQuestion && fixQc.perQuestion.verified));
+check('human solver decision is recorded as human (low confidence)', !!fixQc && (fixQc.decisions || []).some((d) => d.agent === 'solver' && d.decision === 'human'), JSON.stringify(fixQc && fixQc.decisions && fixQc.decisions.map((d) => d.agent + ':' + d.decision)));
+
+// (b) Reporter hang: a 45-question batch finishes with the report
+// done, and no tick ever reads more than 10 question records.
+const fixKv45 = mockKv();
+// 45 questions × 5 agents = 225 Gemini calls — above the default
+// 20/day cap, so raise the test cap first (the cap itself is
+// covered by the section-13 checks).
+await fixKv45.put('guard:cap:gemini', '1000');
+let fixQGets = 0;
+let fixMaxQGets = 0;
+const fixCountKv = {
+  _store: fixKv45._store,
+  get: async (k) => { if (String(k).indexOf(':q:') !== -1) fixQGets++; return fixKv45.get(k); },
+  put: fixKv45.put,
+  delete: fixKv45.delete
+};
+const fixEnv45c = { MSK_GUARD_KV: fixCountKv, GEMINI_API_KEY: 'env-key-123' };
+const fixTick45c = () => worker.scheduled({ cron: '* * * * *' }, fixEnv45c, {});
+const fixQs45 = [];
+for (let i = 1; i <= 45; i++) fixQs45.push({ qid: 'FIX-45-' + String(i).padStart(3, '0'), question: 'FIX-45-' + String(i).padStart(3, '0') + '\nWhich muscle initiates shoulder abduction?\nA) Supraspinatus\nB) Deltoid', originalFile: 'Upper limb test.pdf', sourceType: 'mock', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p3', curriculumVersion: '2026-12-03' });
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: fixQs45, selection: { rule: 'all-eligible' } }, env: fixEnv45c });
+check('45-question batch created', c.status === 200 && c.json && c.json.ok === true && c.json.questions === 45, 'status=' + c.status);
+let fixRec45 = null;
+for (let i = 0; i < 400; i++) {
+  fixQGets = 0;
+  t = await fixTick45c();
+  if (fixQGets > fixMaxQGets) fixMaxQGets = fixQGets;
+  fixRec45 = await fixBatchRecord(fixKv45);
+  if (fixRec45 && fixRec45.status === 'finished') break;
+}
+fetchBehaviour = null;
+check('45-question batch finishes with the report done', !!fixRec45 && fixRec45.status === 'finished' && fixRec45.reportStatus === 'done' && fixRec45.report && typeof fixRec45.report.report === 'string' && fixRec45.report.report.indexOf('تقرير الدفعة') !== -1, JSON.stringify(fixRec45 && { status: fixRec45.status, reportStatus: fixRec45.reportStatus }));
+check('no tick ever reads more than 10 question records (staged reads)', fixMaxQGets <= 10, 'max=' + fixMaxQGets);
+check('staged reads covered all 45 questions (offset + entries)', !!fixRec45 && fixRec45.reportReadOffset === 45 && Array.isArray(fixRec45.reportEntries) && fixRec45.reportEntries.length === 45, JSON.stringify(fixRec45 && { offset: fixRec45.reportReadOffset, entries: fixRec45.reportEntries && fixRec45.reportEntries.length }));
+
+// Read failures escalate instead of hanging active forever.
+const fixKvF = mockKv();
+const fixEnvF = { MSK_GUARD_KV: fixKvF, GEMINI_API_KEY: 'env-key-123' };
+const fixTickF = () => worker.scheduled({ cron: '* * * * *' }, fixEnvF, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0], batchQs[1]], selection: { rule: 'all-eligible' } }, env: fixEnvF });
+for (let i = 0; i < 10; i++) { t = await fixTickF(); }
+let fixRecF = await fixBatchRecord(fixKvF);
+check('read-failure batch reached the report phase', !!fixRecF && fixRecF.pos.qi >= 2 && fixRecF.reportStatus === 'pending', JSON.stringify(fixRecF && { pos: fixRecF.pos, reportStatus: fixRecF.reportStatus }));
+const fixFailKv = {
+  _store: fixKvF._store,
+  get: async (k) => { if (String(k).indexOf(':q:') !== -1) throw new Error('kv down'); return fixKvF.get(k); },
+  put: fixKvF.put,
+  delete: fixKvF.delete
+};
+const fixEnvFail = { MSK_GUARD_KV: fixFailKv, GEMINI_API_KEY: 'env-key-123' };
+const fixTickFail = () => worker.scheduled({ cron: '* * * * *' }, fixEnvFail, {});
+for (let i = 0; i < 3; i++) { t = await fixTickFail(); }
+fetchBehaviour = null;
+fixRecF = await fixBatchRecord(fixKvF);
+check('read failures escalate the batch to reportStatus error (not stuck active)', !!fixRecF && fixRecF.reportStatus === 'error' && fixRecF.status === 'finished' && (fixRecF.reportError || '').indexOf('report read failed') !== -1, JSON.stringify(fixRecF && { reportStatus: fixRecF.reportStatus, status: fixRecF.status, reportError: fixRecF.reportError }));
+c = await callWorker({ method: 'GET', path: '/batch/status', env: fixEnvF });
+check('/batch/status surfaces the report error', c.status === 200 && c.json && c.json.batch && c.json.batch.reportStatus === 'error' && typeof c.json.batch.reportError === 'string' && c.json.batch.reportError.indexOf('report read failed') !== -1, JSON.stringify(c.json && c.json.batch && { reportStatus: c.json.batch.reportStatus, reportError: c.json.batch.reportError }));
+
+// A stale report phase times out instead of hanging active forever.
+const fixKvT = mockKv();
+const fixEnvT = { MSK_GUARD_KV: fixKvT, GEMINI_API_KEY: 'env-key-123' };
+const fixTickT = () => worker.scheduled({ cron: '* * * * *' }, fixEnvT, {});
+fetchBehaviour = (url, init) => fixModelResponse(init);
+c = await callWorker({ method: 'POST', path: '/batch/create', body: { questions: [batchQs[0]], selection: { rule: 'all-eligible' } }, env: fixEnvT });
+for (let i = 0; i < 5; i++) { t = await fixTickT(); }
+let fixRecT = await fixBatchRecord(fixKvT);
+check('timeout batch reached the report phase', !!fixRecT && fixRecT.pos.qi >= 1 && fixRecT.reportStatus === 'pending', JSON.stringify(fixRecT && { pos: fixRecT.pos, reportStatus: fixRecT.reportStatus }));
+fixRecT.reportStartedAt = Date.now() - 61 * 60 * 1000;
+await fixKvT.put('batch:' + fixRecT.id, JSON.stringify(fixRecT));
+t = await fixTickT();
+fetchBehaviour = null;
+fixRecT = await fixBatchRecord(fixKvT);
+check('stale report phase times out to reportStatus error', !!fixRecT && fixRecT.reportStatus === 'error' && fixRecT.status === 'finished' && (fixRecT.reportError || '').indexOf('timed out') !== -1, JSON.stringify(fixRecT && { reportStatus: fixRecT.reportStatus, reportError: fixRecT.reportError }));
+
+// (c) The measurement-only override is gone: a body.groqModel is
+// ignored on the classifier too (the solver case is covered in
+// section 17) — the split routing wins.
+fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk() : geminiOk();
+seenBodies.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1' }, body: { provider: 'groq', groqModel: 'openai/gpt-oss-20b', input: { question: 'Q?' } } });
+check('body.groqModel is ignored for the classifier (split routing wins)', r.status === 200 && r.json.model === 'qwen/qwen3.8-27b', 'status=' + r.status + ' model=' + r.json.model);
+check('ignored groqModel never reaches groq on the classifier either', groqModelsSent().join(',') === 'qwen/qwen3.8-27b', groqModelsSent().join(','));
 fetchBehaviour = null;
 
 globalThis.fetch = realFetch;

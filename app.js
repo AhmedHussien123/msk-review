@@ -1536,7 +1536,7 @@
    * Gemini 20, Groq 1,000, OpenRouter 50 requests. */
   var GUARD_PROVIDERS = ['gemini', 'groq', 'openrouter'];
   var GUARD_DEFAULT_CAPS = { gemini: 20, groq: 1000, openrouter: 50 };
-  var guardStatus = null; // { day, providers: { gemini: { stopped, todayCount, cap }, ... } }
+  var guardStatus = null; // { day, providers: { gemini: { stopped, todayCount, cap }, groq: { stopped, todayCount, cap, todayTokens, tokenCap, models: { '120b'|'20b'|qwen: { todayCount, cap, todayTokens } } }, ... } }
   var guardError = '';
   var guardStatusLoading = false;
   var guardStatusFetched = false;
@@ -1546,11 +1546,30 @@
     var out = { day: typeof data.day === 'string' ? data.day : '', providers: {} };
     GUARD_PROVIDERS.forEach(function (p) {
       var info = data.providers[p] || {};
-      out.providers[p] = {
+      var entry = {
         stopped: info.stopped === true,
         todayCount: typeof info.todayCount === 'number' ? info.todayCount : 0,
         cap: typeof info.cap === 'number' ? info.cap : GUARD_DEFAULT_CAPS[p]
       };
+      // Review fixes: the Worker already returns the per-model
+      // breakdown + the shared token cap for Groq — keep them
+      // instead of dropping them, or the panel can only show the
+      // misleading total. todayTokens/tokenCap/models are numbers
+      // or objects from the Worker, never user input.
+      if (typeof info.todayTokens === 'number') entry.todayTokens = info.todayTokens;
+      if (typeof info.tokenCap === 'number') entry.tokenCap = info.tokenCap;
+      if (info.models && typeof info.models === 'object') {
+        entry.models = {};
+        Object.keys(info.models).forEach(function (mk) {
+          var mi = info.models[mk] || {};
+          entry.models[mk] = {
+            todayCount: typeof mi.todayCount === 'number' ? mi.todayCount : 0,
+            cap: typeof mi.cap === 'number' ? mi.cap : 0,
+            todayTokens: typeof mi.todayTokens === 'number' ? mi.todayTokens : 0
+          };
+        });
+      }
+      out.providers[p] = entry;
     });
     return out;
   }
@@ -1645,7 +1664,12 @@
         return false;
       }
       guardCapDrafts[provider] = '';
-      toast(n === null ? ('رجع حد ' + PROVIDER_LABEL[provider] + ' للافتراضي (' + GUARD_DEFAULT_CAPS[provider] + ' طلب في اليوم).') : ('اتظبط الحد اليومي لـ ' + PROVIDER_LABEL[provider] + ' على ' + n + ' طلب.'));
+      // Review fixes: for Groq the cap is per model — say the
+      // implied total in the toast, or "500" reads as 500/day when
+      // it is really 1500. The Worker answers perModel: true.
+      if (provider === 'groq' && out.data && out.data.perModel === true && n !== null) toast('اتظبط الحد اليومي لـ ' + PROVIDER_LABEL[provider] + ' على ' + n + ' طلب لكل موديل (الإجمالي ' + (n * 3) + ' طلب).');
+      else if (provider === 'groq' && n === null) toast('رجع حد ' + PROVIDER_LABEL[provider] + ' للافتراضي (1000 طلب لكل موديل، 3000 إجمالي).');
+      else toast(n === null ? ('رجع حد ' + PROVIDER_LABEL[provider] + ' للافتراضي (' + GUARD_DEFAULT_CAPS[provider] + ' طلب في اليوم).') : ('اتظبط الحد اليومي لـ ' + PROVIDER_LABEL[provider] + ' على ' + n + ' طلب.'));
       guardStatusFetched = false;
       fetchGuardStatus();
       return true;
@@ -2097,20 +2121,26 @@
       if (typeof cls.chapter === 'string' && cls.chapter) cparts.push(cls.chapter);
       if (cparts.length) entry.classification = cparts.join(' — ');
     }
-    var src = byAgent['source-reviewer'] && byAgent['source-reviewer'].result;
+    var srcD = byAgent['source-reviewer'];
+    var src = srcD && srcD.result;
     if (src && typeof src === 'object') {
       var sparts = [];
       if (typeof src.sourceType === 'string' && src.sourceType) sparts.push(src.sourceType);
       if (typeof src.originalFile === 'string' && src.originalFile) sparts.push(src.originalFile);
       if (sparts.length) entry.source = sparts.join(' — ');
     }
-    var sol = byAgent.solver && byAgent.solver.result;
+    var solD = byAgent.solver;
+    var sol = solD && solD.result;
     var skp = byAgent.skeptic && byAgent.skeptic.result;
+    // Review fixes: a mark means the agent AGREED (decision 'ok' AND
+    // the result affirms it) — not merely that the agent ran. Must
+    // match the Worker's batchPerQuestionSummary exactly, so the two
+    // never disagree.
     var verified = {
-      source: !!byAgent['source-reviewer'],
-      duplicate: !!byAgent['source-reviewer'],
-      curriculum: !!(sol && sol.verification === 'curriculum'),
-      wording: !!byAgent.solver
+      source: !!(srcD && srcD.decision === 'ok' && src && src.verified && src.verified.source === true),
+      duplicate: !!(srcD && srcD.decision === 'ok' && src && src.verified && src.verified.duplicate === true),
+      curriculum: !!(solD && solD.decision === 'ok' && sol && sol.verification === 'curriculum'),
+      wording: !!(solD && solD.decision === 'ok')
     };
     var optCount = ['A', 'B', 'C', 'D', 'E', 'F'].filter(function (k) { return !!q['option' + k]; }).length;
     verified.options = optCount >= 4;
@@ -3069,19 +3099,45 @@
       var overCap = info ? (count >= cap) : false;
       var pct = cap > 0 ? Math.min(100, Math.round((count || 0) / cap * 100)) : 100;
       var badge = stopped ? '<span class="badge fail">متوقف</span>' : (overCap ? '<span class="badge warn">وصل للحد</span>' : '<span class="badge ok">شغال</span>');
-      var sub = (count != null ? count : '—') + ' / ' + cap + ' طلب اليوم';
+      var sub = (count != null ? count : '—') + ' / ' + cap + ' طلب اليوم' + (p === 'groq' ? ' (الإجمالي)' : '');
       var draft = guardCapDrafts[p];
       var canAct = admin && !!guardStatus;
+      // Review fixes: for Groq the cap is PER MODEL (Speedup S3) —
+      // the input sets each model's cap, so the label says so and
+      // the implied total (cap x 3) is shown, with the per-model
+      // breakdown and the shared token cap underneath. Without this
+      // the panel showed the 3000 total while the input set 1000.
+      var capLabel = 'الحد اليومي (طلبات)';
+      var capPlaceholder = cap;
+      var extra = '';
+      if (p === 'groq') {
+        capLabel = 'الحد اليومي لكل موديل (طلبات)';
+        var gmodels = (info && info.models) || null;
+        var perModelCap = (gmodels && gmodels['120b'] && typeof gmodels['120b'].cap === 'number') ? gmodels['120b'].cap : GUARD_DEFAULT_CAPS.groq;
+        capPlaceholder = perModelCap;
+        extra += '<div class="meter-note">الإجمالي: ' + (perModelCap * 3) + ' طلب في اليوم (الحد × 3 موديلات).</div>';
+        if (gmodels) {
+          var mparts = ['120b', '20b', 'qwen'].map(function (mk) {
+            var mi = gmodels[mk] || {};
+            return mk + ': ' + (typeof mi.todayCount === 'number' ? mi.todayCount : '—') + ' / ' + (typeof mi.cap === 'number' ? mi.cap : '—');
+          });
+          extra += '<div class="meter-note">لكل موديل — ' + esc(mparts.join(' · ')) + '</div>';
+        }
+        if (info && typeof info.todayTokens === 'number' && typeof info.tokenCap === 'number') {
+          extra += '<div class="meter-note">التوكنز (مشتركة بين الموديلات): ' + info.todayTokens + ' / ' + info.tokenCap + '</div>';
+        }
+      }
       return '<div class="prov-row"><div class="prov-main"><b>' + PROVIDER_LABEL[p] + '</b><span>' + sub + '</span></div>' +
         badge +
         '<button type="button" class="btn-stop' + (stopped ? ' armed' : '') + '" data-guard-toggle="' + p + '"' + (canAct ? '' : ' disabled') + '>' + (stopped ? 'متوقف — دوس للتشغيل' : 'إيقاف المصدر') + '</button></div>' +
         '<div class="meter"><i style="width:' + pct + '%"></i></div>' +
-        '<div class="cap-row"><label for="guardCapInput-' + p + '">الحد اليومي (طلبات)</label>' +
-        '<input class="cap-input mono" id="guardCapInput-' + p + '" type="number" min="0" step="1" placeholder="' + cap + '" value="' + esc(draft != null ? draft : '') + '"' + (canAct ? '' : ' disabled') + '>' +
+        extra +
+        '<div class="cap-row"><label for="guardCapInput-' + p + '">' + capLabel + '</label>' +
+        '<input class="cap-input mono" id="guardCapInput-' + p + '" type="number" min="0" step="1" placeholder="' + capPlaceholder + '" value="' + esc(draft != null ? draft : '') + '"' + (canAct ? '' : ' disabled') + '>' +
         '<button type="button" class="btn small" data-guard-cap-save="' + p + '"' + (canAct ? '' : ' disabled') + '>حفظ الحد</button></div>';
     }).join('');
     return '<h4>حارس التكلفة — استخدام اليوم</h4>' + statusLine + rows +
-      '<div class="meter-note">الحارس متنفذ في الـ Worker نفسه (KV) — الإيقاف والحد بيمنعوا أي تشغيلة جديدة على المصدر فورًا، وده غير إيقاف وكيل بعينه من كارته. سيب الحد فاضي ودوس «حفظ الحد» عشان يرجع للافتراضي (Gemini ‏20، Groq ‏1000، OpenRouter ‏50). العدّاد بيتصفر كل يوم UTC.</div>' +
+      '<div class="meter-note">الحارس متنفذ في الـ Worker نفسه (KV) — الإيقاف والحد بيمنعوا أي تشغيلة جديدة على المصدر فورًا، وده غير إيقاف وكيل بعينه من كارته. سيب الحد فاضي ودوس «حفظ الحد» عشان يرجع للافتراضي (Gemini ‏20، Groq ‏1000 لكل موديل = 3000 إجمالي، OpenRouter ‏50). حد التوكنز المشترك لـ Groq: 200,000 توكن في اليوم. العدّاد بيتصفر كل يوم UTC.</div>' +
       '<div class="cap-row"><button type="button" class="btn small" data-guard-refresh' + (admin ? '' : ' disabled') + '>تحديث حالة الحارس</button></div>';
   }
   function renderAgentsHealth(admin) {
