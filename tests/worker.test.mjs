@@ -494,6 +494,39 @@ r = await runSolver({ ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123', GR
 check('cross-check leg with verified:false routes to a human', r.status === 200 && r.json.crosscheck && r.json.crosscheck.runs[0].decision === 'human' && r.json.crosscheck.runs[1].decision === 'ok' && r.json.decision === 'human', 'status=' + r.status + ' ' + JSON.stringify(r.json.crosscheck && r.json.crosscheck.runs.map((x) => x.decision)));
 fetchBehaviour = null;
 
+// 12. Retrieval wiring: the curriculum excerpt travels to the
+// solver, skeptic and source-reviewer prompts only, with its citation
+// and version; a missing excerpt is recorded as missing; the response
+// echoes the curriculum version.
+fetchBehaviour = null;
+seenBodies.length = 0;
+r = await runAgent('solver', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p.3', curriculumVersion: '2026-12-03' } } });
+var solverExcerptPrompt = seenBodies.join('\n');
+check('solver prompt carries the curriculum excerpt + citation + version', solverExcerptPrompt.indexOf('Curriculum reference') !== -1 && solverExcerptPrompt.indexOf('Supraspinatus initiates abduction') !== -1 && solverExcerptPrompt.indexOf('Upper limb تجميعات.pdf p.3') !== -1 && solverExcerptPrompt.indexOf('2026-12-03') !== -1, solverExcerptPrompt.slice(0, 200));
+check('solver response echoes the curriculum version', r.status === 200 && r.json.curriculumVersion === '2026-12-03', 'status=' + r.status + ' version=' + r.json.curriculumVersion);
+seenBodies.length = 0;
+r = await runAgent('skeptic', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p.3', curriculumVersion: '2026-12-03' } } });
+var skepticExcerptPrompt = seenBodies.join('\n');
+check('skeptic prompt carries the curriculum excerpt + citation', skepticExcerptPrompt.indexOf('Curriculum reference') !== -1 && skepticExcerptPrompt.indexOf('Supraspinatus initiates abduction') !== -1 && skepticExcerptPrompt.indexOf('Upper limb تجميعات.pdf p.3') !== -1, '');
+seenBodies.length = 0;
+r = await runAgent('source-reviewer', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?', originalFile: 'f.pdf', sourceType: 'mock', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p.3', curriculumVersion: '2026-12-03' } } });
+var srcExcerptPrompt = seenBodies.join('\n');
+check('source-reviewer prompt carries the curriculum excerpt + citation', srcExcerptPrompt.indexOf('Curriculum reference') !== -1 && srcExcerptPrompt.indexOf('Supraspinatus initiates abduction') !== -1 && srcExcerptPrompt.indexOf('Upper limb تجميعات.pdf p.3') !== -1, '');
+seenBodies.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?', curriculumExcerpt: 'Supraspinatus initiates abduction from 0 to 18 degrees.', curriculumCitation: 'Upper limb تجميعات.pdf p.3', curriculumVersion: '2026-12-03' } } });
+var classifierExcerptPrompt = seenBodies.join('\n');
+check('classifier prompt does NOT carry a curriculum reference', classifierExcerptPrompt.indexOf('Curriculum reference') === -1, classifierExcerptPrompt.slice(0, 200));
+seenBodies.length = 0;
+r = await runAgent('solver', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?', curriculumExcerptMissing: true, curriculumVersion: '2026-12-03' } } });
+var missingPrompt = seenBodies.join('\n');
+check('solver prompt with no excerpt carries the "none attached" note', missingPrompt.indexOf('Curriculum reference: none attached') !== -1 && missingPrompt.indexOf('Do not invent one') !== -1, '');
+check('solver response without an excerpt still echoes the version', r.status === 200 && r.json.curriculumVersion === '2026-12-03', 'status=' + r.status);
+seenBodies.length = 0;
+r = await runAgent('solver', { ip: '127.0.0.39', env: { GEMINI_API_KEY: 'env-key-123' }, body: { input: { question: 'Q?' } } });
+var plainPrompt = seenBodies.join('\n');
+check('solver prompt without any excerpt field has no reference block (back-compat)', plainPrompt.indexOf('Curriculum reference') === -1, '');
+fetchBehaviour = null;
+
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
 process.exit(fails ? 1 : 0);

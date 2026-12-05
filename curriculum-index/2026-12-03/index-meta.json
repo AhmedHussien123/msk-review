@@ -1,0 +1,192 @@
+{
+  "version": "2026-12-03",
+  "chunk_chars": 600,
+  "overlap_chars": 100,
+  "files": [
+    {
+      "file": "upper limb university book modified .pdf",
+      "slug": "upper_limb_university_book_modified_5f65d9",
+      "source": "ocr",
+      "pages": 77,
+      "chunks": 262,
+      "chars": 127460,
+      "parts": [
+        "index-upper_limb_university_book_modified_5f65d9.json"
+      ]
+    },
+    {
+      "file": "lower limb university book modified .pdf",
+      "slug": "lower_limb_university_book_modified_7d0b45",
+      "source": "ocr",
+      "pages": 65,
+      "chunks": 251,
+      "chars": 122795,
+      "parts": [
+        "index-lower_limb_university_book_modified_7d0b45.json"
+      ]
+    },
+    {
+      "file": "Upper limb مذكرة.pdf",
+      "slug": "Upper_limb_b186ab",
+      "source": "text",
+      "pages": 85,
+      "chunks": 125,
+      "chars": 55607,
+      "parts": [
+        "index-Upper_limb_b186ab.json"
+      ]
+    },
+    {
+      "file": "Lower limb مذكرة.pdf",
+      "slug": "Lower_limb_5f4e44",
+      "source": "text",
+      "pages": 96,
+      "chunks": 152,
+      "chars": 67747,
+      "parts": [
+        "index-Lower_limb_5f4e44.json"
+      ]
+    },
+    {
+      "file": "Upper limb تجميعات.pdf",
+      "slug": "Upper_limb_32d82e",
+      "source": "text",
+      "pages": 14,
+      "chunks": 29,
+      "chars": 13701,
+      "parts": [
+        "index-Upper_limb_32d82e.json"
+      ]
+    },
+    {
+      "file": "Lower limb تجميعات.pdf",
+      "slug": "Lower_limb_1b62ca",
+      "source": "ocr",
+      "pages": 13,
+      "chunks": 31,
+      "chars": 13266,
+      "parts": [
+        "index-Lower_limb_1b62ca.json"
+      ]
+    },
+    {
+      "file": "upper limb مكثف طلبة.pdf",
+      "slug": "upper_limb_f6b647",
+      "source": "text",
+      "pages": 32,
+      "chunks": 60,
+      "chars": 25962,
+      "parts": [
+        "index-upper_limb_f6b647.json"
+      ]
+    },
+    {
+      "file": "lower limb -  مكثف طلبة.pdf",
+      "slug": "lower_limb_-_7d288a",
+      "source": "text",
+      "pages": 45,
+      "chunks": 77,
+      "chars": 34595,
+      "parts": [
+        "index-lower_limb_-_7d288a.json"
+      ]
+    },
+    {
+      "file": "Anatomy by Dr.Jalal [Lower Limb] .pdf",
+      "slug": "Anatomy_by_Dr.Jalal_Lower_Limb_25f06c",
+      "source": "text",
+      "pages": 51,
+      "chunks": 206,
+      "chars": 105512,
+      "parts": [
+        "index-Anatomy_by_Dr.Jalal_Lower_Limb_25f06c.json"
+      ]
+    },
+    {
+      "file": "Anatomy by Dr.Jalal [Lower Slides].pdf",
+      "slug": "Anatomy_by_Dr.Jalal_Lower_Slides_819993",
+      "source": "text",
+      "pages": 118,
+      "chunks": 116,
+      "chars": 5394,
+      "parts": [
+        "index-Anatomy_by_Dr.Jalal_Lower_Slides_819993.json"
+      ]
+    },
+    {
+      "file": "Mock MCQs .pdf",
+      "slug": "Mock_MCQs_9f2443",
+      "source": "text",
+      "pages": 53,
+      "chunks": 99,
+      "chars": 44828,
+      "parts": [
+        "index-Mock_MCQs_9f2443.json"
+      ]
+    },
+    {
+      "file": "MSK MOCK 2022.pdf",
+      "slug": "MSK_MOCK_2022_71607c",
+      "source": "text",
+      "pages": 9,
+      "chunks": 4,
+      "chars": 1915,
+      "parts": [
+        "index-MSK_MOCK_2022_71607c.json"
+      ]
+    },
+    {
+      "file": "MOCK Exam Part1.pdf",
+      "slug": "MOCK_Exam_Part1_6c9fa5",
+      "source": "text",
+      "pages": 10,
+      "chunks": 23,
+      "chars": 10717,
+      "parts": [
+        "index-MOCK_Exam_Part1_6c9fa5.json"
+      ]
+    },
+    {
+      "file": "part 1 previous years.pdf",
+      "slug": "part_1_previous_years_c2dd46",
+      "source": "text",
+      "pages": 21,
+      "chunks": 53,
+      "chars": 24760,
+      "parts": [
+        "index-part_1_previous_years_c2dd46.json"
+      ]
+    },
+    {
+      "file": "part 2 previous years.pdf",
+      "slug": "part_2_previous_years_32e315",
+      "source": "text",
+      "pages": 23,
+      "chunks": 64,
+      "chars": 29438,
+      "parts": [
+        "index-part_2_previous_years_32e315.json"
+      ]
+    },
+    {
+      "file": "mock exam solved.pdf",
+      "slug": "mock_exam_solved_3683c6",
+      "source": "ocr",
+      "pages": 50,
+      "chunks": 51,
+      "chars": 14966,
+      "parts": [
+        "index-mock_exam_solved_3683c6.json"
+      ]
+    }
+  ],
+  "totals": {
+    "files": 16,
+    "pages": 762,
+    "chunks": 1603,
+    "text_chars": 420176,
+    "ocr_chars": 278487
+  },
+  "manifest": "manifest-24-2026-12-05.json",
+  "manifest_version": "2026-12-05"
+}
