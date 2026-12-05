@@ -1536,7 +1536,7 @@
    * Gemini 20, Groq 1,000, OpenRouter 50 requests. */
   var GUARD_PROVIDERS = ['gemini', 'groq', 'openrouter'];
   var GUARD_DEFAULT_CAPS = { gemini: 20, groq: 1000, openrouter: 50 };
-  var guardStatus = null; // { day, providers: { gemini: { stopped, todayCount, cap }, groq: { stopped, todayCount, cap, todayTokens, tokenCap, models: { '120b'|'20b'|qwen: { todayCount, cap, todayTokens } } }, ... } }
+  var guardStatus = null; // { day, providers: { gemini: { stopped, todayCount, cap }, groq: { stopped, todayCount, cap, todayTokens, tokenCap, models: { '120b'|'20b'|qwen: { todayCount, cap, todayTokens, keys: [{ slot, todayCount, cap, todayTokens, tokenCap }] } } }, ... } } — groq tokenCap is the TOTAL effective cap (200,000 x configured keys); each key entry carries its own 200,000/day token cap.
   var guardError = '';
   var guardStatusLoading = false;
   var guardStatusFetched = false;
@@ -1552,10 +1552,10 @@
         cap: typeof info.cap === 'number' ? info.cap : GUARD_DEFAULT_CAPS[p]
       };
       // Review fixes: the Worker already returns the per-model
-      // breakdown + the shared token cap for Groq — keep them
-      // instead of dropping them, or the panel can only show the
-      // misleading total. todayTokens/tokenCap/models are numbers
-      // or objects from the Worker, never user input.
+      // breakdown + the total token cap for Groq (200,000 x keys)
+      // — keep them instead of dropping them, or the panel can only
+      // show the misleading total. todayTokens/tokenCap/models are
+      // numbers or objects from the Worker, never user input.
       if (typeof info.todayTokens === 'number') entry.todayTokens = info.todayTokens;
       if (typeof info.tokenCap === 'number') entry.tokenCap = info.tokenCap;
       if (info.models && typeof info.models === 'object') {
@@ -3136,8 +3136,9 @@
       // Review fixes: for Groq the cap is PER MODEL (Speedup S3) —
       // the input sets each model's cap, so the label says so and
       // the implied total (cap x 3) is shown, with the per-model
-      // breakdown and the shared token cap underneath. Without this
-      // the panel showed the 3000 total while the input set 1000.
+      // breakdown and the per-key token total underneath. Without
+      // this the panel showed the 3000 total while the input set
+      // 1000.
       var capLabel = 'الحد اليومي (طلبات)';
       var capPlaceholder = cap;
       var extra = '';
@@ -3155,7 +3156,7 @@
           extra += '<div class="meter-note">لكل موديل — ' + esc(mparts.join(' · ')) + '</div>';
         }
         if (info && typeof info.todayTokens === 'number' && typeof info.tokenCap === 'number') {
-          extra += '<div class="meter-note">التوكنز (مشتركة بين الموديلات): ' + info.todayTokens + ' / ' + info.tokenCap + '</div>';
+          extra += '<div class="meter-note">التوكنز: ' + info.todayTokens + ' / ' + info.tokenCap + ' (200 ألف لكل مفتاح)</div>';
         }
       }
       return '<div class="prov-row"><div class="prov-main"><b>' + PROVIDER_LABEL[p] + '</b><span>' + sub + '</span></div>' +
@@ -3168,7 +3169,7 @@
         '<button type="button" class="btn small" data-guard-cap-save="' + p + '"' + (canAct ? '' : ' disabled') + '>حفظ الحد</button></div>';
     }).join('');
     return '<h4>حارس التكلفة — استخدام اليوم</h4>' + statusLine + rows +
-      '<div class="meter-note">الحارس متنفذ في الـ Worker نفسه (KV) — الإيقاف والحد بيمنعوا أي تشغيلة جديدة على المصدر فورًا، وده غير إيقاف وكيل بعينه من كارته. سيب الحد فاضي ودوس «حفظ الحد» عشان يرجع للافتراضي (Gemini ‏20، Groq ‏1000 لكل موديل = 3000 إجمالي، OpenRouter ‏50). حد التوكنز المشترك لـ Groq: 200,000 توكن في اليوم. العدّاد بيتصفر كل يوم UTC.</div>' +
+      '<div class="meter-note">الحارس متنفذ في الـ Worker نفسه (KV) — الإيقاف والحد بيمنعوا أي تشغيلة جديدة على المصدر فورًا، وده غير إيقاف وكيل بعينه من كارته. سيب الحد فاضي ودوس «حفظ الحد» عشان يرجع للافتراضي (Gemini ‏20، Groq ‏1000 لكل موديل = 3000 إجمالي، OpenRouter ‏50). حد التوكنز لـ Groq: 200,000 توكن في اليوم لكل مفتاح (الإجمالي = 200,000 × عدد المفاتيح). العدّاد بيتصفر كل يوم UTC.</div>' +
       '<div class="cap-row"><button type="button" class="btn small" data-guard-refresh' + (admin ? '' : ' disabled') + '>تحديث حالة الحارس</button></div>';
   }
   function renderAgentsHealth(admin) {

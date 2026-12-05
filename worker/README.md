@@ -51,7 +51,7 @@ One OpenAI-compatible call path covers Groq and OpenRouter
 | Provider | Base URL | Model | Free tier (verified 2026-12-04) | Key |
 |---|---|---|---|---|
 | Gemini | native `generativelanguage.googleapis.com` | `gemini-3.6-flash` (fallback `gemini-3.5-flash-lite`) | 20 requests/day/model **per key** (multi-key rotation — see below) | body `apiKey` / `x-gemini-key` / `GEMINI_API_KEY` secret (slot 0), `GEMINI_API_KEY_2` … `GEMINI_API_KEY_20` (slots 1–19) |
-| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` (default), `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` (Speedup S3 split — see below) | 30 RPM / 1,000 RPD **per model per key** (measured 2026-12-05) / 8,000 TPM / 200,000 TPD shared across keys and models, per organization ([rate limits](https://console.groq.com/docs/rate-limits)) | `GROQ_API_KEY` Worker secret only (slot 0), `GROQ_API_KEY_2` … `GROQ_API_KEY_20` (slots 1–19) |
+| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` (default), `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` (Speedup S3 split — see below) | 30 RPM / 1,000 RPD **per model per key** (measured 2026-12-05) / 8,000 TPM / 200,000 TPD **per account** (each configured key is a different Groq account, user-confirmed 2026-12-06; per-key TPD is unverified live — no TPD header — a 40-question test batch proves it) ([rate limits](https://console.groq.com/docs/rate-limits)) | `GROQ_API_KEY` Worker secret only (slot 0), `GROQ_API_KEY_2` … `GROQ_API_KEY_20` (slots 1–19) |
 | OpenRouter | `https://openrouter.ai/api/v1` | read from `GET /api/v1/models` (see below) | `:free` models: 20 RPM / 50 RPD without credits, 1,000 RPD after ≥ $10 credits ([limits](https://openrouter.ai/docs/api_reference/limits)) | `OPENROUTER_API_KEY` Worker secret only |
 
 Routing: `body.provider` forces one provider (`gemini`, `groq`,
@@ -95,11 +95,13 @@ routes inside the Worker, so manual runs, cross-check legs and batch
 ticks all get the same routing. Measured: RPD is PER-MODEL (each
 model's remaining-requests counter starts at 999 and decrements only
 on its own calls — 3,000 requests/day across the three models).
-**TPD is unverified** (Groq answers no TPD header), so the token cap
-is shared across Groq models (conservative) and the split does NOT
-claim 3× questions/day as verified — only the 3× request budget is
-measured. `GET /` reports the routing under `groqSplit`; `GET
-/agents` lists the three models with per-model caps.
+**TPD is per-account, unverified live** (Groq answers no TPD
+header), so the token cap is per key — 200,000/day each — and the
+split does NOT claim 3× questions/day as verified — only the 3×
+request budget is measured. A 40-question test batch (after deploy)
+proves live whether Groq serves past 200,000 total tokens in a day.
+`GET /` reports the routing under `groqSplit`; `GET /agents` lists
+the three models with per-model caps.
 
 **Speedup S4 — prompt compression + reason cap (measured
 2026-12-05, deterministic, offline):** the approved prompts (PR #43
@@ -163,18 +165,22 @@ counts (total calls across slots % number of slots) — zero extra KV
 writes. Traces and batch decisions carry only the slot number
 (`keySlot`), never a key value. OpenRouter stays a single spare key.
 
-**Groq token cap (Speedup S3, conservative):** Groq answers no TPD
-header, so per-model TPD is unverified — the Worker enforces a
-SHARED token cap of 200,000/day across all Groq models (the official
-TPD, assumed shared). Tokens are recorded per model after each
-successful call (`guard:tokens:groq:<model>:<day>`); the cap is
-checked against the sum. If TPD turns out to be per-model, this
-becomes a per-model cap. The token accounting is best-effort (a
-failed token put never fails a run that already succeeded); the
-per-model request caps are the primary guard. **Rotation does not
-change the token cap: it stays SHARED 200,000/day across all keys
-and models — per-key TPD is unverified, so the request caps multiply
-per key but the token cap does not.**
+**Groq token cap (Speedup S3, per-key since 2026-12-06):** Groq
+answers no TPD header, so per-account TPD is unverified live — but
+each configured key is a different Groq account (user-confirmed
+2026-12-06), so the Worker enforces a PER-KEY token cap of
+200,000/day: each key gets its own 200,000 tokens/day, total
+200,000 x configured keys. Tokens are recorded per model per key
+after each successful call (`guard:tokens:groq:<model>:<day>` for
+slot 0, `guard:tokens:groq:key<N>:<model>:<day>` for slots 1–19);
+the cap is checked against that key's sum across models. A
+40-question test batch (after deploy) proves live whether Groq
+serves past 200,000 total tokens in a day; if it 429s, TPD is
+org-shared after all and the cap returns to shared. The token
+accounting is best-effort (a failed token put never fails a run
+that already succeeded); the per-model request caps are the
+primary guard. **Rotation multiplies the token cap too: the
+request caps AND the token cap scale per key.**
 
 **Fail closed:** if the KV binding is missing, every provider call is
 refused with `503 GUARD_STORE_UNAVAILABLE`. There is deliberately no
@@ -198,14 +204,14 @@ Control endpoints (all require the `x-worker-token` header, same as
 - `GET /guard/status` — each provider's stopped flag, today's count
   and cap. For Groq the count/cap are the TOTALS across models, with
   a per-model breakdown in `models` plus `todayTokens` / `tokenCap`
-  (the shared 200,000/day token cap). With rotation, each Groq model
-  also carries a per-key breakdown in `models[<model>].keys`
-  (`[{slot, todayCount, cap}]`), and Gemini carries `keys`
-  (`[{slot, todayCount, cap}]`); the totals stay SUMS across keys, so
-  the site guard panel keeps working. `GET /` reports the rotation
-  under `rotation` (key counts per provider, per-key caps, shared
-  token cap note); `GET /agents` reports `keys` + `perKeyDailyCap`
-  per provider.
+  (the total token cap = 200,000 x configured keys). With rotation,
+  each Groq model also carries a per-key breakdown in
+  `models[<model>].keys` (`[{slot, todayCount, cap, todayTokens,
+  tokenCap}]`), and Gemini carries `keys` (`[{slot, todayCount,
+  cap}]`); the totals stay SUMS across keys, so the site guard
+  panel keeps working. `GET /` reports the rotation under `rotation`
+  (key counts per provider, per-key caps, per-key token cap note);
+  `GET /agents` reports `keys` + `perKeyDailyCap` per provider.
 
 **One user step remains before this build works live:** attach the KV
 binding to the Worker. The namespace already exists; only the binding
