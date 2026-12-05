@@ -20,7 +20,7 @@ Endpoints:
 | `GET /agents` | Full registry (stages, thresholds, permissions) |
 | `POST /run/:agent` | Run one agent on one input. Requires the shared run token (see below). Body: `{ "input": {...}, "apiKey": "…", "disabledAgents": ["solver"] }`. The Gemini key is resolved in order — body `apiKey`, `x-gemini-key` header, then the `GEMINI_API_KEY` Worker secret — and is never stored in the repo. Returns the decision + confidence + reason, with the confidence rule and emergency stop already applied. Run trace (Phase 1): every decision response also carries `provider` (the provider actually used), `model` (the model actually used — primary or fallback), `serverMs` (server-side time around the model call) and `usage` (`{prompt, completion, total, thoughts, cached}` from Gemini `usageMetadata`, or `null`; `total` is Gemini's own number and may exceed prompt + completion because thinking tokens are counted in it). The general-reviewer returns `model: null`, `usage: null` and a small `serverMs` (no model call). Rate-limited: 30 calls per minute per IP. **Multi-provider (Phase 2):** the worker can also call Groq (`openai/gpt-oss-120b`) and OpenRouter (`:free` models) through one OpenAI-compatible path; see below. |
 | `POST /run/:agent` with `crosscheck: true` | Run the same agent on two providers (default Gemini + Groq, or `crosscheckProviders: ["gemini", "groq"]`) and return both decisions plus `crosscheck: {agree: true/false/null, providers, runs, agreementNote}`. **Agreement is agreement only — it is never proof of correctness**; ground truth is the human-written answer sources. |
-| `POST /guard/stop`, `POST /guard/start`, `POST /guard/cap`, `GET /guard/status` | Cost-guard control (Phase 2, token required): stop/start a provider, set a per-provider daily cap override (`{provider, cap}`, `cap: null` clears the override), and read each provider's stopped flag, today's count and cap. See below. |
+| `POST /guard/stop`, `POST /guard/start`, `POST /guard/cap`, `GET /guard/status` | Cost-guard control (Phase 2, token required): stop/start a provider, set a per-provider daily cap override (`{provider, cap}`, `cap: null` clears the override; optional `key` 1–3 scopes it to one key slot), and read each provider's stopped flag, today's count and cap (with a per-key breakdown). See below. |
 | `POST /batch/create`, `POST /batch/pause`, `POST /batch/resume`, `POST /batch/stop`, `GET /batch/status`, `GET /batch/sync` | Batch runner (Phase 3, token required): create a batch of questions, pause/resume/stop it, read its progress, and fetch the full recorded decisions for applying them to the bank. See below. |
 | `POST /audit` | Validates one audit-log entry shape (the caller persists it to Firebase `/audit`). |
 
@@ -50,8 +50,8 @@ One OpenAI-compatible call path covers Groq and OpenRouter
 
 | Provider | Base URL | Model | Free tier (verified 2026-12-04) | Key |
 |---|---|---|---|---|
-| Gemini | native `generativelanguage.googleapis.com` | `gemini-3.6-flash` (fallback `gemini-3.5-flash-lite`) | 20 requests/day/model | body `apiKey` / `x-gemini-key` / `GEMINI_API_KEY` secret |
-| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` (default), `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` (Speedup S3 split — see below) | 30 RPM / 1,000 RPD **per model** (measured 2026-12-05) / 8,000 TPM / 200,000 TPD, per organization ([rate limits](https://console.groq.com/docs/rate-limits)) | `GROQ_API_KEY` Worker secret only |
+| Gemini | native `generativelanguage.googleapis.com` | `gemini-3.6-flash` (fallback `gemini-3.5-flash-lite`) | 20 requests/day/model **per key** (multi-key rotation — see below) | body `apiKey` / `x-gemini-key` / `GEMINI_API_KEY` secret (slot 0), `GEMINI_API_KEY_2` / `GEMINI_API_KEY_3` (slots 1–2) |
+| Groq | `https://api.groq.com/openai/v1` | `openai/gpt-oss-120b` (default), `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` (Speedup S3 split — see below) | 30 RPM / 1,000 RPD **per model per key** (measured 2026-12-05) / 8,000 TPM / 200,000 TPD shared across keys and models, per organization ([rate limits](https://console.groq.com/docs/rate-limits)) | `GROQ_API_KEY` Worker secret only (slot 0), `GROQ_API_KEY_2` / `GROQ_API_KEY_3` (slots 1–2) |
 | OpenRouter | `https://openrouter.ai/api/v1` | read from `GET /api/v1/models` (see below) | `:free` models: 20 RPM / 50 RPD without credits, 1,000 RPD after ≥ $10 credits ([limits](https://openrouter.ai/docs/api_reference/limits)) | `OPENROUTER_API_KEY` Worker secret only |
 
 Routing: `body.provider` forces one provider (`gemini`, `groq`,
@@ -142,15 +142,28 @@ Per-source stop + daily request cap, stored in Cloudflare KV bound as
 id `63af6cf441ce46358751629fc255e840`). A stopped provider is never
 called, even with a valid token; a provider over its daily cap is not
 called either. Defaults are the free-tier daily request caps:
-Gemini 20/day, Groq 1,000/day **per model** (Speedup S3 — RPD is
-per-model, measured 2026-12-05: 3,000 requests/day across
-`openai/gpt-oss-120b`, `openai/gpt-oss-20b` and `qwen/qwen3.8-27b`),
-OpenRouter 50/day. All three providers are free tier, so the cap is
-a REQUEST cap (spend is $0). Counts are per UTC day and are
-incremented before the provider call (a failed call still counts —
-it still hit the provider). KV has no atomic increment, so
+Gemini 20/day **per key**, Groq 1,000/day **per model per key**
+(Speedup S3 — RPD is per-model, measured 2026-12-05: 3,000
+requests/day across `openai/gpt-oss-120b`, `openai/gpt-oss-20b` and
+`qwen/qwen3.8-27b` on ONE key; each additional key adds another
+1,000/day/model), OpenRouter 50/day. All three providers are free
+tier, so the cap is a REQUEST cap (spend is $0). Counts are per UTC
+day and are incremented before the provider call (a failed call still
+counts — it still hit the provider). KV has no atomic increment, so
 concurrent calls can undercount by one; the cap is a guardrail, not
 an exact billing meter.
+
+**Multi-key rotation (2026-12-05):** Groq rotates round-robin across
+`GROQ_API_KEY`, `GROQ_API_KEY_2`, `GROQ_API_KEY_3`; Gemini rotates
+across `GEMINI_API_KEY`, `GEMINI_API_KEY_2`, `GEMINI_API_KEY_3`. If
+a key answers 429 or is over its per-key cap, the next key is tried
+in the same request. A key that is not configured is skipped, never
+breaks a run; the same key value in two slots counts once. Slot 0
+(the original secret) keeps the legacy guard keys, so today's counts
+carry over a deploy. The round-robin start is derived from the guard
+counts (total calls across slots % number of slots) — zero extra KV
+writes. Traces and batch decisions carry only the slot number
+(`keySlot`), never a key value. OpenRouter stays a single spare key.
 
 **Groq token cap (Speedup S3, conservative):** Groq answers no TPD
 header, so per-model TPD is unverified — the Worker enforces a
@@ -160,7 +173,10 @@ successful call (`guard:tokens:groq:<model>:<day>`); the cap is
 checked against the sum. If TPD turns out to be per-model, this
 becomes a per-model cap. The token accounting is best-effort (a
 failed token put never fails a run that already succeeded); the
-per-model request caps are the primary guard.
+per-model request caps are the primary guard. **Rotation does not
+change the token cap: it stays SHARED 200,000/day across all keys
+and models — per-key TPD is unverified, so the request caps multiply
+per key but the token cap does not.**
 
 **Fail closed:** if the KV binding is missing, every provider call is
 refused with `503 GUARD_STORE_UNAVAILABLE`. There is deliberately no
@@ -173,15 +189,25 @@ Control endpoints (all require the `x-worker-token` header, same as
 
 - `POST /guard/stop` `{provider}` — stop a provider (never called).
 - `POST /guard/start` `{provider}` — start it again.
-- `POST /guard/cap` `{provider, cap, model?}` — set a daily cap override
+- `POST /guard/cap` `{provider, cap, model?, key?}` — set a daily cap override
   (`cap` integer ≥ 0; `0` blocks the provider entirely; `cap: null`
   clears the override back to the default). For Groq the cap is PER
   MODEL: without `model` it sets all three models' caps; with `model`
-  (`120b` | `20b` | `qwen`) it sets one model's cap.
+  (`120b` | `20b` | `qwen`) it sets one model's cap. `key` (1, 2 or 3)
+  scopes the override to one key slot (1 = the original secret, 2 =
+  `_2`, 3 = `_3`); without `key` it sets slot 0, exactly as before
+  rotation. `key` must be 1 for OpenRouter (single key).
 - `GET /guard/status` — each provider's stopped flag, today's count
   and cap. For Groq the count/cap are the TOTALS across models, with
   a per-model breakdown in `models` plus `todayTokens` / `tokenCap`
-  (the shared 200,000/day token cap).
+  (the shared 200,000/day token cap). With rotation, each Groq model
+  also carries a per-key breakdown in `models[<model>].keys`
+  (`[{slot, todayCount, cap}]`), and Gemini carries `keys`
+  (`[{slot, todayCount, cap}]`); the totals stay SUMS across keys, so
+  the site guard panel keeps working. `GET /` reports the rotation
+  under `rotation` (key counts per provider, per-key caps, shared
+  token cap note); `GET /agents` reports `keys` + `perKeyDailyCap`
+  per provider.
 
 **One user step remains before this build works live:** attach the KV
 binding to the Worker. The namespace already exists; only the binding
@@ -372,7 +398,10 @@ wired to the Worker before the CORS build is live.
 6. (Recommended) Set a shared key as a secret so calls need no
    per-call key: `wrangler secret put GEMINI_API_KEY`. Only a human
    with the account can do this; the secret lives in Cloudflare, never
-   in this repo.
+   in this repo. Extra keys for rotation are the same kind of secret:
+   `wrangler secret put GROQ_API_KEY_2`, `GROQ_API_KEY_3`,
+   `GEMINI_API_KEY_2`, `GEMINI_API_KEY_3` — a key that is not set is
+   simply skipped, so a deploy is safe before all of them exist.
 
 ## What is blocked
 
