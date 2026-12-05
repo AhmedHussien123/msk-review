@@ -2059,11 +2059,17 @@
     var scope = $('batchScopeSelect') ? $('batchScopeSelect').value : 'all';
     var list = batchEligibleQuestions();
     if (scope !== 'all') list = list.filter(function (q) { return (q.sourceFile || '') === scope; });
+    // Batch count picker: a number N takes the first N eligible
+    // questions in bank order; empty/invalid/≤0 means all eligible.
+    var limitEl = $('batchCountInput');
+    var limit = limitEl ? parseInt(limitEl.value, 10) : NaN;
+    if (!(limit >= 1)) limit = null;
+    if (limit) list = list.slice(0, limit);
     if (!list.length) { toast('مفيش أسئلة مؤهلة في النطاق ده.'); return Promise.resolve(false); }
     if (!batchAgentIds().length) { toast('كل الوكلاء موقوفين — شغّل واحد على الأقل الأول.'); return Promise.resolve(false); }
     var body = {
       questions: list.map(batchQuestionPayload),
-      selection: { rule: scope === 'all' ? 'all-eligible' : 'source-file', sourceFile: scope === 'all' ? null : scope },
+      selection: { rule: scope === 'all' ? 'all-eligible' : 'source-file', sourceFile: scope === 'all' ? null : scope, limit: limit },
       provider: getRunProvider(),
       disabledAgents: AGENTS_UI.filter(function (a) { return !isAgentEnabled(a.id); }).map(function (a) { return a.id; }),
       createdBy: (typeof reviewer === 'string' && reviewer) ? reviewer : 'admin'
@@ -2255,7 +2261,11 @@
       var scope = sel ? sel.value : 'all';
       var n = batchEligibleQuestions().length;
       if (scope !== 'all') n = batchEligibleQuestions().filter(function (q) { return (q.sourceFile || '') === scope; }).length;
-      cnt.textContent = n ? n + ' سؤال مؤهل في النطاق ده' : 'مفيش أسئلة مؤهلة في النطاق ده';
+      var limEl = $('batchCountInput');
+      var lim = limEl ? parseInt(limEl.value, 10) : NaN;
+      if (!(lim >= 1)) lim = null;
+      var eff = lim ? Math.min(lim, n) : n;
+      cnt.textContent = n ? (n + ' سؤال مؤهل في النطاق ده' + (lim ? ' — الدفعة هتاخد أول ' + eff : '')) : 'مفيش أسئلة مؤهلة في النطاق ده';
     }
     var st = $('batchState');
     if (st) {
@@ -2264,6 +2274,7 @@
     }
     function dis(id, v) { var el = $(id); if (el) el.disabled = !!v; }
     var resumable = !!(b && (b.status === 'active' || b.status === 'paused' || b.status === 'paused-cap' || b.status === 'paused-error'));
+    dis('batchCountInput', !admin);
     dis('batchStartBtn', !admin || resumable);
     dis('batchPauseBtn', !admin || !b || b.status !== 'active');
     dis('batchResumeBtn', !admin || !b || !(b.status === 'paused' || b.status === 'paused-cap' || b.status === 'paused-error'));
@@ -4855,6 +4866,8 @@
   if (ls2) ls2.addEventListener('input', function () { logSearchTerm = ls2.value; applyLogFilters(); });
   var bsc = $('batchScopeSelect');
   if (bsc) bsc.addEventListener('change', function () { renderAgentsBatch(); });
+  var bci = $('batchCountInput');
+  if (bci) bci.addEventListener('input', function () { renderAgentsBatch(); });
   var al2 = $('agentsList');
   if (al2) al2.addEventListener('keydown', function (e) {
     if (e.key !== 'Enter' && e.key !== ' ') return;
