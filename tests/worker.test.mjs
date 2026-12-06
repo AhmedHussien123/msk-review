@@ -378,7 +378,7 @@ guardKv = mockKv();
 let g = await callWorker({ method: 'POST', path: '/guard/stop', body: { provider: 'groq' }, env: { MSK_GUARD_KV: guardKv } });
 check('POST /guard/stop marks the provider stopped', g.status === 200 && g.json.ok === true && g.json.stopped === true, 'status=' + g.status + ' ' + JSON.stringify(g.json));
 g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: guardKv } });
-check('GET /guard/status reports the stopped provider and its total cap (3000 = 3 models x 1000) + per-model caps', g.status === 200 && g.json.providers.groq.stopped === true && g.json.providers.groq.cap === 3000 && g.json.providers.groq.models && g.json.providers.groq.models['120b'].cap === 1000 && g.json.providers.groq.models['20b'].cap === 1000 && g.json.providers.groq.models.qwen.cap === 1000 && g.json.providers.groq.tokenCap === 200000 && g.json.providers.gemini.cap === 20 && g.json.providers.openrouter.cap === 50, JSON.stringify(g.json).slice(0, 500));
+check('GET /guard/status reports the stopped provider and its total cap (3000 = 3 models x 1000) + per-model caps', g.status === 200 && g.json.providers.groq.stopped === true && g.json.providers.groq.cap === 3000 && g.json.providers.groq.models && g.json.providers.groq.models['120b'].cap === 1000 && g.json.providers.groq.models['20b'].cap === 1000 && g.json.providers.groq.models.qwen.cap === 1000 && g.json.providers.groq.tokenCap === 600000 && g.json.providers.gemini.cap === 20 && g.json.providers.openrouter.cap === 50, JSON.stringify(g.json).slice(0, 500));
 g = await callWorker({ method: 'POST', path: '/guard/start', body: { provider: 'groq' }, env: { MSK_GUARD_KV: guardKv } });
 check('POST /guard/start clears the stop', g.status === 200 && g.json.ok === true && g.json.stopped === false, 'status=' + g.status);
 g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: guardKv } });
@@ -850,9 +850,9 @@ check('GET / reports the batch-end reporter', c.status === 200 && c.json && c.js
 // 17. Speedup S3: multi-model split on Groq (measured 2026-12-05).
 //     Classifier + excerpt-grounded solver run on qwen -> 20b ->
 //     120b; solver without an excerpt and every other agent stay on
-//     120b; guard caps are per model; a per-key token cap
-//     (200k/day/key) bounds each key's Groq models together
-//     (TPD per-account, unverified live).
+//     120b; guard caps are per model; a per-model token cap
+//     (200k/day/model/key) bounds each model on each key
+//     separately (TPD per model per account, unverified live).
 function groqModelsSent() {
   const models = [];
   seenBodies.forEach((b) => {
@@ -941,22 +941,39 @@ r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-
 check('capped qwen does not block 20b (per-model caps)', r.status === 200 && r.json.model === 'openai/gpt-oss-20b', 'status=' + r.status + ' model=' + r.json.model);
 check('capped qwen attempt is recorded in the trace', Array.isArray(r.json.attempts) && r.json.attempts.some((a) => a.provider === 'groq' && a.model === 'qwen/qwen3.8-27b' && a.ok === false && a.error === 'DAILY_CAP_REACHED'), JSON.stringify(r.json.attempts));
 
-// Shared token cap blocks every groq model, without a call.
+// Per-model token cap: a capped 120b does not block qwen on the same key.
 const s3TokKv = mockKv();
 await s3TokKv.put('guard:tokens:groq:120b:' + today, '200000');
 seenUrls.length = 0;
 r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: s3TokKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
-check('single-key token cap blocks every groq model (slot 0 at 200k, only key)', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
+check('per-model token cap: slot-0 120b at 200k does not block slot-0 qwen', r.status === 200 && r.json.model === 'qwen/qwen3.8-27b' && r.json.keySlot === 0, 'status=' + r.status + ' model=' + (r.json && r.json.model) + ' keySlot=' + (r.json && r.json.keySlot));
+check('per-model token cap: the qwen call records tokens against the qwen key, slot-0 120b untouched', (await s3TokKv.get('guard:tokens:groq:qwen:' + today)) === '180' && (await s3TokKv.get('guard:tokens:groq:120b:' + today)) === '200000', 'qwen=' + await s3TokKv.get('guard:tokens:groq:qwen:' + today) + ' slot0 120b=' + await s3TokKv.get('guard:tokens:groq:120b:' + today));
+
+// All three models at their token cap on one key block the chain, without a call.
+await s3TokKv.put('guard:tokens:groq:20b:' + today, '200000');
+await s3TokKv.put('guard:tokens:groq:qwen:' + today, '200000');
+seenUrls.length = 0;
+r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: s3TokKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('all three models at their token cap block the chain (429, no groq call)', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED', 'status=' + r.status + ' ' + JSON.stringify(r.json).slice(0, 200));
 check('token-cap block never calls groq', seenUrls.every((u) => u.indexOf('api.groq.com') === -1), seenUrls.join(' | '));
 
-// Per-key token cap: slot 0 at its 200k does not block slot 1.
+// Per-model token cap: slot-0 120b at 200k does not block slot-0 qwen.
 const s3Tok2Kv = mockKv();
 await s3Tok2Kv.put('guard:tokens:groq:120b:' + today, '200000');
 seenUrls.length = 0;
 r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', MSK_GUARD_KV: s3Tok2Kv }, body: { provider: 'groq', input: { question: 'Q?' } } });
-check('per-key token cap: slot 0 at 200k does not block slot 1 (call succeeds on key 2)', r.status === 200 && r.json.keySlot === 1, 'status=' + r.status + ' keySlot=' + (r.json && r.json.keySlot));
-check('per-key token cap: the slot-1 call records tokens against the slot-1 key, slot 0 untouched', (await s3Tok2Kv.get('guard:tokens:groq:key2:qwen:' + today)) === '180' && (await s3Tok2Kv.get('guard:tokens:groq:120b:' + today)) === '200000', 'key2 qwen=' + await s3Tok2Kv.get('guard:tokens:groq:key2:qwen:' + today) + ' slot0 120b=' + await s3Tok2Kv.get('guard:tokens:groq:120b:' + today));
-check('spending past 200,000 total tokens across two keys is allowed', (await s3Tok2Kv.get('guard:tokens:groq:120b:' + today)) === '200000' && (await s3Tok2Kv.get('guard:tokens:groq:key2:qwen:' + today)) === '180', 'total=200180');
+check('per-model token cap: slot-0 120b at 200k does not block slot-0 qwen (call succeeds on key 1)', r.status === 200 && r.json.keySlot === 0 && r.json.model === 'qwen/qwen3.8-27b', 'status=' + r.status + ' keySlot=' + (r.json && r.json.keySlot) + ' model=' + (r.json && r.json.model));
+check('per-model token cap: the slot-0 qwen call records tokens against the slot-0 qwen key, slot-0 120b untouched', (await s3Tok2Kv.get('guard:tokens:groq:qwen:' + today)) === '180' && (await s3Tok2Kv.get('guard:tokens:groq:120b:' + today)) === '200000', 'slot0 qwen=' + await s3Tok2Kv.get('guard:tokens:groq:qwen:' + today) + ' slot0 120b=' + await s3Tok2Kv.get('guard:tokens:groq:120b:' + today));
+check('spending past 200,000 tokens on one key is allowed when the models differ', (await s3Tok2Kv.get('guard:tokens:groq:120b:' + today)) === '200000' && (await s3Tok2Kv.get('guard:tokens:groq:qwen:' + today)) === '180', 'total=200180');
+
+// One model past 200,000 tokens across keys is allowed: slot-0 120b
+// at cap does not block slot-1 120b (per-model cap, not per-key).
+const s3TokSpreadKv = mockKv();
+await s3TokSpreadKv.put('guard:tokens:groq:120b:' + today, '200000');
+await s3TokSpreadKv.put('guard:tokens:groq:key2:120b:' + today, '150000');
+r = await runSolver({ ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', MSK_GUARD_KV: s3TokSpreadKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
+check('one model past 200,000 tokens across keys is allowed (solver answers on key 2)', r.status === 200 && r.json.keySlot === 1 && r.json.model === 'openai/gpt-oss-120b', 'status=' + r.status + ' keySlot=' + (r.json && r.json.keySlot));
+check('one model past 200,000 tokens across keys: 120b total is 350,180', (await s3TokSpreadKv.get('guard:tokens:groq:key2:120b:' + today)) === '150180' && (await s3TokSpreadKv.get('guard:tokens:groq:120b:' + today)) === '200000', 'key2 120b=' + await s3TokSpreadKv.get('guard:tokens:groq:key2:120b:' + today) + ' slot0 120b=' + await s3TokSpreadKv.get('guard:tokens:groq:120b:' + today));
 
 // Token recording: a successful groq call records its tokens per model.
 const s3RecKv = mockKv();
@@ -964,14 +981,14 @@ fetchBehaviour = (url) => String(url).indexOf('api.groq.com') !== -1 ? openAiOk(
 r = await runAgent('classifier', { ip: '127.0.0.17', env: { GROQ_API_KEY: 'groq-key-1', MSK_GUARD_KV: s3RecKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
 check('successful groq call records its tokens against its model key', r.status === 200 && (await s3RecKv.get('guard:tokens:groq:qwen:' + today)) === '180', 'tokens=' + await s3RecKv.get('guard:tokens:groq:qwen:' + today));
 g = await callWorker({ method: 'GET', path: '/guard/status', env: { MSK_GUARD_KV: s3RecKv } });
-check('guard status reports per-model counts + per-key token cap (1 key = 200,000 total)', g.status === 200 && g.json.providers.groq.todayCount === 1 && g.json.providers.groq.cap === 3000 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.todayCount === 1 && g.json.providers.groq.models.qwen.todayTokens === 180 && g.json.providers.groq.todayTokens === 180 && g.json.providers.groq.tokenCap === 200000 && g.json.providers.groq.models['120b'].todayCount === 0 && g.json.providers.groq.models.qwen.keys && g.json.providers.groq.models.qwen.keys[0].todayTokens === 180 && g.json.providers.groq.models.qwen.keys[0].tokenCap === 200000, JSON.stringify(g.json.providers.groq));
+check('guard status reports per-model counts + per-model token cap (1 key = 600,000 total)', g.status === 200 && g.json.providers.groq.todayCount === 1 && g.json.providers.groq.cap === 3000 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.todayCount === 1 && g.json.providers.groq.models.qwen.todayTokens === 180 && g.json.providers.groq.todayTokens === 180 && g.json.providers.groq.tokenCap === 600000 && g.json.providers.groq.models['120b'].todayCount === 0 && g.json.providers.groq.models.qwen.keys && g.json.providers.groq.models.qwen.keys[0].todayTokens === 180 && g.json.providers.groq.models.qwen.keys[0].tokenCap === 200000, JSON.stringify(g.json.providers.groq));
 
-// /guard/status shows per-key token counts with two keys.
+// /guard/status shows per-model token counts with two keys.
 const s3Stat2Kv = mockKv();
 await s3Stat2Kv.put('guard:tokens:groq:qwen:' + today, '100000');
 await s3Stat2Kv.put('guard:tokens:groq:key2:qwen:' + today, '50000');
 g = await callWorker({ method: 'GET', path: '/guard/status', env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', MSK_GUARD_KV: s3Stat2Kv } });
-check('guard status shows per-key token counts and a 400,000 total cap with two keys', g.status === 200 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.keys && g.json.providers.groq.models.qwen.keys[0].todayTokens === 100000 && g.json.providers.groq.models.qwen.keys[0].tokenCap === 200000 && g.json.providers.groq.models.qwen.keys[1].todayTokens === 50000 && g.json.providers.groq.models.qwen.keys[1].tokenCap === 200000 && g.json.providers.groq.models.qwen.todayTokens === 150000 && g.json.providers.groq.todayTokens === 150000 && g.json.providers.groq.tokenCap === 400000, JSON.stringify(g.json.providers.groq));
+check('guard status shows per-model token counts and a 1,200,000 total cap with two keys', g.status === 200 && g.json.providers.groq.models && g.json.providers.groq.models.qwen.keys && g.json.providers.groq.models.qwen.keys[0].todayTokens === 100000 && g.json.providers.groq.models.qwen.keys[0].tokenCap === 200000 && g.json.providers.groq.models.qwen.keys[1].todayTokens === 50000 && g.json.providers.groq.models.qwen.keys[1].tokenCap === 200000 && g.json.providers.groq.models.qwen.todayTokens === 150000 && g.json.providers.groq.todayTokens === 150000 && g.json.providers.groq.tokenCap === 1200000, JSON.stringify(g.json.providers.groq));
 
 // /guard/cap per model: one model, all models, invalid model, clear.
 const s3CapKv = mockKv();
@@ -1008,10 +1025,10 @@ fetchBehaviour = null;
 
 // GET / + GET /agents expose the split.
 c = await callWorker({ method: 'GET', path: '/', env: {} });
-check('GET / reports the groq split routing + caps', c.status === 200 && c.json && c.json.groqSplit && c.json.groqSplit.models.qwen === 'qwen/qwen3.8-27b' && (c.json.groqSplit.routing.classifier || '').indexOf('qwen/qwen3.8-27b') !== -1 && (c.json.groqSplit.routing.solverWithoutExcerpt || '').indexOf('only') !== -1 && c.json.groqSplit.requestCapPerModel === 1000 && c.json.groqSplit.tokenCapPerKey === 200000 && c.json.groqSplit.tokenCapTotal === 200000, JSON.stringify(c.json && c.json.groqSplit));
+check('GET / reports the groq split routing + caps', c.status === 200 && c.json && c.json.groqSplit && c.json.groqSplit.models.qwen === 'qwen/qwen3.8-27b' && (c.json.groqSplit.routing.classifier || '').indexOf('qwen/qwen3.8-27b') !== -1 && (c.json.groqSplit.routing.solverWithoutExcerpt || '').indexOf('only') !== -1 && c.json.groqSplit.requestCapPerModel === 1000 && c.json.groqSplit.tokenCapPerModel === 200000 && c.json.groqSplit.tokenCapTotal === 600000, JSON.stringify(c.json && c.json.groqSplit));
 c = await callWorker({ method: 'GET', path: '/agents', env: {} });
 const groqEntry = c.json && c.json.providers && c.json.providers.find((p) => p.id === 'groq');
-check('GET /agents lists the three groq models with per-model caps', !!groqEntry && Array.isArray(groqEntry.models) && groqEntry.models.length === 3 && groqEntry.models.every((m) => m.dailyCap === 1000) && groqEntry.dailyCapPerModel === true && groqEntry.tokenCapPerKey === 200000 && groqEntry.tokenCapTotal === 200000, JSON.stringify(groqEntry));
+check('GET /agents lists the three groq models with per-model caps', !!groqEntry && Array.isArray(groqEntry.models) && groqEntry.models.length === 3 && groqEntry.models.every((m) => m.dailyCap === 1000) && groqEntry.dailyCapPerModel === true && groqEntry.tokenCapPerModel === 200000 && groqEntry.tokenCapTotal === 600000, JSON.stringify(groqEntry));
 
 // The split routes inside the Worker, so the batch tick gets the
 // same routing as a manual run (there is no per-run model override
@@ -1488,11 +1505,12 @@ fetchBehaviour = null;
 // 21. Multi-key rotation (PR #53, extended to 20 slots 2026-12-05):
 //     Groq GROQ_API_KEY/_2.../_20 and Gemini GEMINI_API_KEY/_2.../_20
 //     rotate round-robin, fail over to the next key
-//     on 429 or a per-key cap, and are guarded PER KEY (Groq 1,000
-//     req/day/model/key, Gemini 20/day/key). The Groq token cap stays
-//     SHARED 200,000/day across all keys and models (TPD per-key is
-//     unverified — the request caps multiply per key, the token cap
-//     does not). A key that is not configured is skipped, never breaks
+//     on 429 or a per-model cap, and are guarded PER KEY (Groq 1,000
+//     req/day/model/key, Gemini 20/day/key). The Groq token cap is
+//     PER MODEL 200,000/day per model per key (TPD is per model per
+//     organization, Groq docs — per-model TPD unverified live; the
+//     request caps AND the token cap multiply per model and per key).
+//     A key that is not configured is skipped, never breaks
 //     a run; the same key value in two slots counts once; slot 0 keeps
 //     the legacy guard keys so counts carry over a deploy. Traces and
 //     batch decisions carry only the slot number (keySlot), never a
@@ -1588,8 +1606,8 @@ await rotKv.put('guard:tokens:groq:120b:' + today, '200000');
 fetchBehaviour = groqOkCapture;
 seenUrls.length = 0;
 r = await runSolver({ ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
-check('per-key token cap blocks only the capped key (slot 1 answers)', r.status === 200 && r.json.keySlot === 1, 'status=' + r.status + ' keySlot=' + (r.json && r.json.keySlot));
-check('per-key token cap failover records tokens against the answering key only', (await rotKv.get('guard:tokens:groq:key2:120b:' + today)) === '180' && (await rotKv.get('guard:tokens:groq:120b:' + today)) === '200000', 'key2 120b=' + await rotKv.get('guard:tokens:groq:key2:120b:' + today));
+check('per-model token cap blocks only the capped model/key (slot 1 answers)', r.status === 200 && r.json.keySlot === 1, 'status=' + r.status + ' keySlot=' + (r.json && r.json.keySlot));
+check('per-model token cap failover records tokens against the answering key only', (await rotKv.get('guard:tokens:groq:key2:120b:' + today)) === '180' && (await rotKv.get('guard:tokens:groq:120b:' + today)) === '200000', 'key2 120b=' + await rotKv.get('guard:tokens:groq:key2:120b:' + today));
 
 // (f2) Every key at its own token cap blocks the whole chain.
 rotKv = mockKv();
@@ -1598,7 +1616,7 @@ await rotKv.put('guard:tokens:groq:key2:120b:' + today, '200000');
 await rotKv.put('guard:tokens:groq:key3:120b:' + today, '200000');
 seenUrls.length = 0;
 r = await runSolver({ ip: rotIp, env: { GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', MSK_GUARD_KV: rotKv }, body: { provider: 'groq', input: { question: 'Q?' } } });
-check('all keys at their token cap block the chain (429, no groq call)', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED' && seenUrls.every((u) => u.indexOf('api.groq.com') === -1), 'status=' + r.status + ' urls=' + seenUrls.join('|'));
+check('all keys at their 120b token cap block the chain (429, no groq call)', r.status === 429 && r.json.error === 'DAILY_CAP_REACHED' && seenUrls.every((u) => u.indexOf('api.groq.com') === -1), 'status=' + r.status + ' urls=' + seenUrls.join('|'));
 fetchBehaviour = null;
 
 // (g) /guard/cap with a key param scopes the override to one slot;
@@ -1767,6 +1785,8 @@ fetchBehaviour = null;
 const env4 = { MSK_GUARD_KV: mockKv(), GROQ_API_KEY: 'groq-key-1', GROQ_API_KEY_2: 'groq-key-2', GROQ_API_KEY_3: 'groq-key-3', GROQ_API_KEY_4: 'groq-key-4', GEMINI_API_KEY: 'gem-key-1', GEMINI_API_KEY_2: 'gem-key-2', GEMINI_API_KEY_3: 'gem-key-3', GEMINI_API_KEY_4: 'gem-key-4' };
 g = await callWorker({ method: 'GET', path: '/', env: env4 });
 check('GET / reports rotation key counts 4 and 4 with four keys configured', g.status === 200 && g.json.rotation && g.json.rotation.groqKeys === 4 && g.json.rotation.geminiKeys === 4, JSON.stringify(g.json.rotation));
+g = await callWorker({ method: 'GET', path: '/guard/status', env: env4 });
+check('guard status shows a 2,400,000 total token cap with four keys (200,000 x 3 models x 4 keys)', g.status === 200 && g.json.providers.groq.tokenCap === 2400000 && g.json.providers.groq.models && g.json.providers.groq.models['120b'].keys && g.json.providers.groq.models['120b'].keys.length === 4 && g.json.providers.groq.models['120b'].keys.every((k) => k.tokenCap === 200000), JSON.stringify(g.json.providers.groq).slice(0, 300));
 
 globalThis.fetch = realFetch;
 console.log('TOTAL: worker key-resolution checks, ' + fails + ' failed');
