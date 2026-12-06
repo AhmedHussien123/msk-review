@@ -29,11 +29,12 @@
  * that is rate-limited (429) or over its daily cap is skipped and
  * the next key is tried in the same request. A slot whose secret is
  * not configured is simply skipped, never an error. Guard caps are
- * PER KEY (Groq 1,000/day/model/key + 200,000 tokens/day/key,
- * Gemini 20/day/key); the Groq token cap is per key because each
- * key is a different Groq account (user-confirmed 2026-12-06) —
- * per-key TPD is unverified live, so never claim the multiplied
- * total as proven until the 40-question test batch runs.
+ * PER KEY (Groq 1,000/day/model/key + 200,000 tokens/day/model/key,
+ * Gemini 20/day/key); the Groq token cap is per model per key
+ * because Groq's TPD is 200,000/day per model per organization and
+ * each key is a different Groq account (user-confirmed 2026-12-06) —
+ * per-model TPD is unverified live, so never claim the multiplied
+ * total as proven until a big test batch runs.
  * Traces carry only the slot number (keySlot), never a key value.
  *
  * Cross-check: POST /run/:agent with `crosscheck: true` runs the same
@@ -259,14 +260,15 @@ async function callGemini(apiKey, prompt) {
  * 200,000 TPD, limits per organization. Keys: env.GROQ_API_KEY /
  * GROQ_API_KEY_2 ... GROQ_API_KEY_20 (multi-key rotation, 2026-12-05 —
  * round-robin, failover on 429/cap; caps are PER KEY per model).
- * 200,000 TPD is the token cap PER KEY (each key is a different
- * Groq account — per-key TPD unverified live, see the guard
- * section).
+ * 200,000 TPD is the token cap PER MODEL PER KEY (each key is a
+ * different Groq account — per-model TPD unverified live, see the
+ * guard section).
  * Speedup S3: the model comes from the per-agent split routing
  * (GROQ_SPLIT_CHAIN — classifier and excerpt-grounded solver on
  * qwen -> 20b -> 120b, everything else on 120b), with in-Groq
  * failover on 5xx. RPD is per-model (measured 2026-12-05); TPD
- * is per-account (unverified live), so the token cap is per key.
+ * is per model per account (unverified live), so the token cap is
+ * per model per key.
  * There is NO per-run model override: the
  * measurement-only body.groqModel override was removed (review
  * fixes, 2026-12-05) because it was the only bypass around the
@@ -885,9 +887,10 @@ function checkRateLimit(request) {
  * - Groq only: guard:tokens:groq:<120b|20b|qwen|other>:<YYYY-MM-DD>
  *   = tokens used by successful calls on that model on slot 0 that
  *   UTC day (recorded after the call); slots 1-19 use
- *   guard:tokens:groq:key<N>:<model>:<day>. The per-key token cap
- *   (200,000/day per key) is enforced against the SUM of the four
- *   model keys for that slot — TPD is per-account (unverified live).
+ *   guard:tokens:groq:key<N>:<model>:<day>. The per-model token cap
+ *   (200,000/day per model per key) is enforced against EACH model
+ *   key for that slot separately — TPD is per model per account
+ *   (unverified live).
  * - Groq cap overrides are per model too:
  *   guard:cap:groq:<120b|20b|qwen>.
  * - Multi-key rotation (2026-12-05): counts and caps are PER KEY
@@ -899,12 +902,12 @@ function checkRateLimit(request) {
  *   1,000 requests/day/model and each Gemini key 20/day — the caps
  *   multiply per key because Groq's limits are per account and each
  *   team key is a different account (RPD per-model measured
- *   2026-12-05). The Groq token cap DOES multiply per key:
- *   200,000/day per key (TPD is per-account — each key is a
- *   different Groq account, user-confirmed 2026-12-06 — but
- *   per-key TPD is unverified live, Groq answers no TPD header,
- *   so never claim the multiplied total as proven until the
- *   40-question test batch runs).
+ *   2026-12-05). The Groq token cap DOES multiply per model and
+ *   per key: 200,000/day per model per key (TPD is per model per
+ *   account — each key is a different Groq account,
+ *   user-confirmed 2026-12-06 — but per-model TPD is unverified
+ *   live, Groq answers no TPD header, so never claim the
+ *   multiplied total as proven until a big test batch runs).
  *
  * Defaults are the free-tier daily request caps (verified 2026-12-04):
  * Gemini 20/day, Groq 1,000/day, OpenRouter 50/day. All three
@@ -923,19 +926,24 @@ const GUARD_KV_BINDING = 'MSK_GUARD_KV';
 const PROVIDERS = ['gemini', 'groq', 'openrouter'];
 // Daily REQUEST caps. Groq's 1,000 is PER MODEL (Speedup S3 —
 // measured per-model RPD, 2026-12-05): 3,000 requests/day across
-// the three models. Tokens are capped separately, per key (below).
+// the three models. Tokens are capped separately, per model per key (below).
 const DAILY_CAPS = { gemini: 20, groq: 1000, openrouter: 50 };
 const GROQ_REQUEST_CAP_PER_MODEL = 1000;
-// The official Groq TPD is 200,000/day per account, and Groq
-// answers no TPD header, so per-account TPD is unverified — this
-// cap is PER KEY (one Groq account per key, user-confirmed
-// 2026-12-06: the 4 configured keys are 4 different accounts).
-// Each key gets its own 200,000 tokens/day; the total effective
-// cap is 200,000 x configured keys. A 40-question test batch
-// (after deploy) proves live whether Groq serves past 200,000
-// total tokens in a day; if it 429s, TPD is org-shared after all
-// and this returns to a shared cap.
-const GROQ_TOKEN_CAP_PER_KEY = 200000;
+// The official Groq TPD is 200,000/day PER MODEL per organization
+// (console.groq.com/docs/rate-limits), and Groq answers no TPD
+// header, so per-model TPD is unverified — this cap is PER MODEL
+// PER KEY (one Groq account per key, user-confirmed 2026-12-06:
+// the 4 configured keys are 4 different accounts). Each model on
+// each key gets its own 200,000 tokens/day; the total effective
+// cap is 200,000 x 3 models x configured keys (2,400,000/day
+// with 4 keys). Honest ceiling: measured load concentrates on
+// 120b (~4,400 tokens/question, 83%), so the 120b cap binds first
+// at ~45 q/day/account (~180/day for 4 accounts) until load
+// spreads across models — do NOT claim 390/day. A big test batch
+// (after deploy) proves live whether Groq serves past the
+// per-model caps; if it 429s early, TPD is shared after all and
+// this returns to a shared cap.
+const GROQ_TOKEN_CAP_PER_MODEL = 200000;
 
 function utcDay() {
   return new Date().toISOString().slice(0, 10);
@@ -1002,8 +1010,8 @@ async function guardCapFor(provider, modelKey, kv, slot) {
 // error, detail}. Never throws on a missing store — it reports it.
 // For Groq, modelKey is the model bucket ('120b' | '20b' | 'qwen' |
 // 'other') and the request cap is per model; ctx (optional, one per
-// Groq chain) memoizes each slot's token total so a 3-model chain
-// reads it once per slot instead of once per model attempt.
+// Groq chain) memoizes each (slot, model) token bucket so a 3-model
+// chain reads each bucket once instead of once per model attempt.
 // Multi-key rotation: slot is the key slot (0 = first configured
 // key); the request cap is per slot, so each key gets its own
 // budget. knownCount (optional, from rotationOrder) skips re-reading
@@ -1025,33 +1033,46 @@ async function guardCheck(provider, env, modelKey, ctx, slot, knownCount) {
   if (count >= cap) {
     return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Provider ' + provider + (provider === 'groq' && modelKey ? ' model ' + modelKey : '') + (slot > 0 ? ' key ' + (slot + 1) : '') + ' reached its daily cap of ' + cap + ' requests (' + count + ' used today, UTC day ' + day + '). It is not called again until tomorrow, or until an admin raises the cap with POST /guard/cap.' };
   }
-  // Groq token cap (Speedup S3, per-key since 2026-12-06): the
-  // official TPD is 200,000/day per account — each key is a
-  // different Groq account (user-confirmed 2026-12-06) — so the cap
-  // is PER KEY: this slot's tokens across all models, compared to
-  // GROQ_TOKEN_CAP_PER_KEY. The total is read once per chain per
-  // slot (ctx memo) because a failed model call records no tokens
-  // and the chain stops at the first success.
+  // Groq token cap (Speedup S3; per-model since 2026-12-06): the
+  // official TPD is 200,000/day PER MODEL per organization
+  // (console.groq.com/docs/rate-limits) — each key is a different
+  // Groq account (user-confirmed 2026-12-06) — so each model on
+  // each key gets its own 200,000/day. Only THIS (slot, model)
+  // bucket is checked: a capped 120b on a key never blocks that
+  // key's qwen/20b, and a capped key never blocks the other keys.
+  // The bucket is read once per chain per (slot, model) (ctx memo)
+  // because a failed model call records no tokens and the chain
+  // stops at the first success. The 'other' bucket (an explicit
+  // unknown body.groqModel) is its own bucket with the same
+  // 200,000 cap per key — no documented TPD for it; conservative
+  // consistent choice.
   var tokenTotal = null;
   if (provider === 'groq') {
-    if (ctx && ctx.groqTokenTotals && typeof ctx.groqTokenTotals[slot] === 'number') {
-      tokenTotal = ctx.groqTokenTotals[slot];
+    var bucketKeys = modelKey ? [modelKey] : GROQ_MODEL_KEYS.concat(['other']);
+    var memoKey = slot + ':' + (modelKey || '*');
+    if (ctx && ctx.groqModelTokens && typeof ctx.groqModelTokens[memoKey] === 'number') {
+      tokenTotal = ctx.groqModelTokens[memoKey];
     } else {
       tokenTotal = 0;
-      var tokenKeys = GROQ_MODEL_KEYS.concat(['other']);
-      for (var ti = 0; ti < tokenKeys.length; ti++) {
-        tokenTotal += await guardReadCount(kv, guardTokensKey(tokenKeys[ti], day, slot));
+      for (var ti = 0; ti < bucketKeys.length; ti++) {
+        tokenTotal += await guardReadCount(kv, guardTokensKey(bucketKeys[ti], day, slot));
       }
       if (ctx) {
-        if (!ctx.groqTokenTotals) ctx.groqTokenTotals = {};
-        ctx.groqTokenTotals[slot] = tokenTotal;
+        if (!ctx.groqModelTokens) ctx.groqModelTokens = {};
+        ctx.groqModelTokens[memoKey] = tokenTotal;
       }
     }
-    if (tokenTotal >= GROQ_TOKEN_CAP_PER_KEY) {
-      return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Groq key ' + (slot + 1) + ' reached its daily token cap of ' + GROQ_TOKEN_CAP_PER_KEY + ' tokens (' + tokenTotal + ' used today, UTC day ' + day + '). TPD is per-account, so other keys keep working. No Groq call on this key again until tomorrow.' };
+    if (modelKey) {
+      if (tokenTotal >= GROQ_TOKEN_CAP_PER_MODEL) {
+        return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Groq key ' + (slot + 1) + ' model ' + modelKey + ' reached its daily token cap of ' + GROQ_TOKEN_CAP_PER_MODEL + ' tokens (' + tokenTotal + ' used today, UTC day ' + day + '). TPD is per model per account, so other models on this key and other keys keep working. No Groq call on this key/model again until tomorrow.' };
+      }
+    } else if (tokenTotal >= GROQ_TOKEN_CAP_PER_MODEL * bucketKeys.length) {
+      // No model given (no Groq path does this today): block only
+      // when every model bucket for the slot is at its cap.
+      return { ok: false, status: 429, error: 'DAILY_CAP_REACHED', detail: 'Groq key ' + (slot + 1) + ' reached its daily token cap of ' + GROQ_TOKEN_CAP_PER_MODEL + ' tokens on every model (' + tokenTotal + ' used today, UTC day ' + day + '). No Groq call on this key again until tomorrow.' };
     }
   }
-  return { ok: true, count: count, cap: cap, countKey: countKey, modelKey: modelKey || null, slot: slot, tokenTotal: tokenTotal, tokenCap: provider === 'groq' ? GROQ_TOKEN_CAP_PER_KEY : null };
+  return { ok: true, count: count, cap: cap, countKey: countKey, modelKey: modelKey || null, slot: slot, tokenTotal: tokenTotal, tokenCap: provider === 'groq' ? GROQ_TOKEN_CAP_PER_MODEL : null };
 }
 
 // Round-robin start for one provider call. Reads the guard counts
@@ -1116,12 +1137,13 @@ async function guardStatus(env) {
     var stopped = await kv.get('guard:stopped:' + p);
     if (p === 'groq') {
       // Speedup S3: per-model request counts/caps (RPD is per-model,
-      // measured 2026-12-05) + the token total, now PER KEY (TPD is
-      // per-account, 200,000/day per key). todayCount/cap stay the
-      // TOTALS across models, so older callers (the site's guard
-      // panel) keep showing a truthful total; the per-model
-      // breakdown rides in `models`. Provider tokenCap is the
-      // TOTAL effective cap (200,000 x configured keys).
+      // measured 2026-12-05) + per-model token caps (TPD is
+      // 200,000/day per model per organization, Groq docs).
+      // todayCount/cap stay the TOTALS across models, so older
+      // callers (the site's guard panel) keep showing a truthful
+      // total; the per-model breakdown rides in `models`. Provider
+      // tokenCap is the TOTAL effective cap (200,000 x 3 models x
+      // configured keys).
       // Multi-key rotation: each model also reports its keys
       // (todayCount/cap/todayTokens/tokenCap per key slot); the
       // model totals stay the SUMS across keys. With no key
@@ -1140,7 +1162,7 @@ async function guardStatus(env) {
           var kCount = await guardReadCount(kv, guardCountKey('groq', day, mk, mSlot));
           var kCap = await guardCapFor('groq', mk, kv, mSlot);
           var kTokens = await guardReadCount(kv, guardTokensKey(mk, day, mSlot));
-          mKeys.push({ slot: mSlot, todayCount: kCount, cap: kCap, todayTokens: kTokens, tokenCap: GROQ_TOKEN_CAP_PER_KEY });
+          mKeys.push({ slot: mSlot, todayCount: kCount, cap: kCap, todayTokens: kTokens, tokenCap: GROQ_TOKEN_CAP_PER_MODEL });
           mCount += kCount;
           mCap += kCap;
           mTokens += kTokens;
@@ -1160,12 +1182,12 @@ async function guardStatus(env) {
         oTokens += await guardReadCount(kv, guardTokensKey('other', day, groqKeys[oi].slot));
       }
       if (oCount > 0 || oTokens > 0) {
-        models.other = { todayCount: oCount, cap: DAILY_CAPS.groq, todayTokens: oTokens };
+        models.other = { todayCount: oCount, cap: DAILY_CAPS.groq, todayTokens: oTokens, tokenCap: GROQ_TOKEN_CAP_PER_MODEL };
         totalCount += oCount;
         totalCap += DAILY_CAPS.groq;
         totalTokens += oTokens;
       }
-      providers[p] = { stopped: stopped === '1', todayCount: totalCount, cap: totalCap, todayTokens: totalTokens, tokenCap: GROQ_TOKEN_CAP_PER_KEY * groqKeys.length, models: models };
+      providers[p] = { stopped: stopped === '1', todayCount: totalCount, cap: totalCap, todayTokens: totalTokens, tokenCap: GROQ_TOKEN_CAP_PER_MODEL * GROQ_MODEL_KEYS.length * groqKeys.length, models: models };
     } else if (p === 'gemini') {
       // Multi-key rotation: per-key counts/caps; the totals stay
       // the SUMS across keys (same slot-0 fallback as Groq above).
@@ -2017,10 +2039,10 @@ function isValidProvider(p) {
  * budget) and records its tokens after success; a failed model falls
  * through to the next one in the chain. Multi-key rotation: inside
  * each model, the keys are tried in round-robin order (rotationOrder)
- * — a key that is rate-limited (429) or over its per-key cap is
- * skipped and the next key is tried in the same request, so one
- * exhausted key never blocks the step while another key still has
- * budget. Returns {ok:true, call, keySlot, failedAttempts} on
+ * — a key that is rate-limited (429) or over its per-model token
+ * cap is skipped and the next key is tried in the same request, so
+ * one exhausted key never blocks the step while another key still
+ * has budget. Returns {ok:true, call, keySlot, failedAttempts} on
  * success, or {ok:false, error, detail, failedAttempts} when every
  * model failed on every key. The failure aggregate is the first
  * GUARD error in the chain when any model was guard-blocked (the
@@ -2028,13 +2050,14 @@ function isValidProvider(p) {
  * binding failure), otherwise a MODEL_ERROR listing every model's
  * failure (transient — the batch retries, then routes to a human).
  * Failed attempts carry keySlot so the trace shows which key was
- * tried; the token cap is per key (200,000/day each), so a capped
- * key fails over to the next key instead of stopping the chain.
+ * tried; the token cap is per model per key (200,000/day each), so
+ * a capped model/key fails over to the next model or key instead
+ * of stopping the chain.
  */
 async function callGroqChain(prompt, keys, env, agentId, input) {
   var chain = groqModelChain(agentId, input);
   var failed = [];
-  var ctx = {}; // memoizes each slot's token total across the chain
+  var ctx = {}; // memoizes each (slot, model) token bucket across the chain
   var keyList = Array.isArray(keys.groq) ? keys.groq : (keys.groq ? [{ slot: 0, key: keys.groq }] : []);
   for (var i = 0; i < chain.length; i++) {
     var model = chain[i];
@@ -2400,9 +2423,9 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, tokenCapPerKey: GROQ_TOKEN_CAP_PER_KEY, tokenCapTotal: GROQ_TOKEN_CAP_PER_KEY * Math.max(groqKeyList(env).length, 1), tokenCapNote: 'TPD is per-account (200,000/day per key; each key is a different Groq account, user-confirmed 2026-12-06) — the token cap is per key, so the total scales with the number of configured keys. Per-key TPD is still unverified live (no TPD header); a 40-question test batch proves it.' }, rotation: { groqKeys: groqKeyList(env).length, geminiKeys: envGeminiKeyList(env).length, perKeyRequestCap: { groqPerModel: GROQ_REQUEST_CAP_PER_MODEL, gemini: DAILY_CAPS.gemini }, tokenCapNote: 'Groq token cap is PER KEY 200,000/day (TPD per-account) — the request caps AND the token cap multiply per key. Total = 200,000 x configured keys.' } });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, tokenCapPerModel: GROQ_TOKEN_CAP_PER_MODEL, tokenCapTotal: GROQ_TOKEN_CAP_PER_MODEL * GROQ_MODEL_KEYS.length * Math.max(groqKeyList(env).length, 1), tokenCapNote: 'TPD is 200,000/day per model per organization (Groq docs); each key is a different Groq account (user-confirmed 2026-12-06) — each model on each key gets its own 200,000/day, so the total scales with models x keys. Per-model TPD is still unverified live (no TPD header); the account limits page + a big batch prove it. Measured load concentrates on 120b (~4,400 tokens/question), so the 120b cap binds first (~45 q/day/account) until load spreads.' }, rotation: { groqKeys: groqKeyList(env).length, geminiKeys: envGeminiKeyList(env).length, perKeyRequestCap: { groqPerModel: GROQ_REQUEST_CAP_PER_MODEL, gemini: DAILY_CAPS.gemini }, tokenCapNote: 'Groq token cap is PER MODEL 200,000/day (TPD per model per organization) — the request caps AND the token cap multiply per model and per key. Total = 200,000 x 3 models x configured keys.' } });
     } else if (request.method === 'GET' && path === '/agents') {
-      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini, keys: envGeminiKeyList(env).length, perKeyDailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq, dailyCapPerModel: true, keys: groqKeyList(env).length, perKeyDailyCap: GROQ_REQUEST_CAP_PER_MODEL, models: GROQ_MODEL_KEYS.map(function (k) { return { key: k, model: GROQ_MODELS[k], dailyCap: GROQ_REQUEST_CAP_PER_MODEL }; }), tokenCapPerKey: GROQ_TOKEN_CAP_PER_KEY, tokenCapTotal: GROQ_TOKEN_CAP_PER_KEY * Math.max(groqKeyList(env).length, 1) }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
+      res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini, keys: envGeminiKeyList(env).length, perKeyDailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq, dailyCapPerModel: true, keys: groqKeyList(env).length, perKeyDailyCap: GROQ_REQUEST_CAP_PER_MODEL, models: GROQ_MODEL_KEYS.map(function (k) { return { key: k, model: GROQ_MODELS[k], dailyCap: GROQ_REQUEST_CAP_PER_MODEL }; }), tokenCapPerModel: GROQ_TOKEN_CAP_PER_MODEL, tokenCapTotal: GROQ_TOKEN_CAP_PER_MODEL * GROQ_MODEL_KEYS.length * Math.max(groqKeyList(env).length, 1) }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {
       var agentId = decodeURIComponent(path.slice('/run/'.length));
       var agent = findAgent(agentId);
