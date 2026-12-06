@@ -1536,7 +1536,7 @@
    * Gemini 20, Groq 1,000, OpenRouter 50 requests. */
   var GUARD_PROVIDERS = ['gemini', 'groq', 'openrouter'];
   var GUARD_DEFAULT_CAPS = { gemini: 20, groq: 1000, openrouter: 50 };
-  var guardStatus = null; // { day, providers: { gemini: { stopped, todayCount, cap }, groq: { stopped, todayCount, cap, todayTokens, tokenCap, models: { '120b'|'20b'|qwen: { todayCount, cap, todayTokens, keys: [{ slot, todayCount, cap, todayTokens, tokenCap }] } } }, ... } } — groq tokenCap is the TOTAL effective cap (200,000 x configured keys); each key entry carries its own 200,000/day token cap.
+  var guardStatus = null; // { day, providers: { gemini: { stopped, todayCount, cap }, groq: { stopped, todayCount, cap, todayTokens, tokenCap, models: { '120b'|'20b'|qwen: { todayCount, cap, todayTokens, keys: [{ slot, todayCount, cap, todayTokens, tokenCap }] } } }, ... } } — groq tokenCap is the TOTAL effective cap (200,000 x 3 models x configured keys); each (model, key) entry carries its own 200,000/day token cap.
   var guardError = '';
   var guardStatusLoading = false;
   var guardStatusFetched = false;
@@ -3147,7 +3147,7 @@
       // Review fixes: for Groq the cap is PER MODEL (Speedup S3) —
       // the input sets each model's cap, so the label says so and
       // the implied total (cap x 3) is shown, with the per-model
-      // breakdown and the per-key token total underneath. Without
+      // breakdown and the per-model token total underneath. Without
       // this the panel showed the 3000 total while the input set
       // 1000.
       var capLabel = 'الحد اليومي (طلبات)';
@@ -3167,7 +3167,7 @@
           extra += '<div class="meter-note">لكل موديل — ' + esc(mparts.join(' · ')) + '</div>';
         }
         if (info && typeof info.todayTokens === 'number' && typeof info.tokenCap === 'number') {
-          extra += '<div class="meter-note">التوكنز: ' + info.todayTokens + ' / ' + info.tokenCap + ' (200 ألف لكل مفتاح)</div>';
+          extra += '<div class="meter-note">التوكنز: ' + info.todayTokens + ' / ' + info.tokenCap + ' (200 ألف لكل موديل في كل مفتاح)</div>';
         }
       }
       return '<div class="prov-row"><div class="prov-main"><b>' + PROVIDER_LABEL[p] + '</b><span>' + sub + '</span></div>' +
@@ -3180,7 +3180,7 @@
         '<button type="button" class="btn small" data-guard-cap-save="' + p + '"' + (canAct ? '' : ' disabled') + '>حفظ الحد</button></div>';
     }).join('');
     return '<h4>حارس التكلفة — استخدام اليوم</h4>' + statusLine + rows +
-      '<div class="meter-note">الحارس متنفذ في الـ Worker نفسه (KV) — الإيقاف والحد بيمنعوا أي تشغيلة جديدة على المصدر فورًا، وده غير إيقاف وكيل بعينه من كارته. سيب الحد فاضي ودوس «حفظ الحد» عشان يرجع للافتراضي (Gemini ‏20، Groq ‏1000 لكل موديل = 3000 إجمالي، OpenRouter ‏50). حد التوكنز لـ Groq: 200,000 توكن في اليوم لكل مفتاح (الإجمالي = 200,000 × عدد المفاتيح). العدّاد بيتصفر كل يوم UTC.</div>' +
+      '<div class="meter-note">الحارس متنفذ في الـ Worker نفسه (KV) — الإيقاف والحد بيمنعوا أي تشغيلة جديدة على المصدر فورًا، وده غير إيقاف وكيل بعينه من كارته. سيب الحد فاضي ودوس «حفظ الحد» عشان يرجع للافتراضي (Gemini ‏20، Groq ‏1000 لكل موديل = 3000 إجمالي، OpenRouter ‏50). حد التوكنز لـ Groq: 200,000 توكن في اليوم لكل موديل في كل مفتاح (الإجمالي = 200,000 × 3 موديلات × عدد المفاتيح). العدّاد بيتصفر كل يوم UTC.</div>' +
       '<div class="cap-row"><button type="button" class="btn small" data-guard-refresh' + (admin ? '' : ' disabled') + '>تحديث حالة الحارس</button></div>';
   }
   function renderAgentsHealth(admin) {
