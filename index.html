@@ -67,6 +67,8 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
       </div>
     </header>
 
+    <div id="writeDeniedBanner" class="write-denied" hidden></div>
+
     <main class="content">
       <!-- Loading gate: the working sections below stay hidden until the
            first sync settles (live data arrived, or sync proved
@@ -790,6 +792,11 @@ try { var _t = localStorage.getItem('msk-review-theme'); document.documentElemen
     <div class="modal-actions">
       <button class="btn primary" id="nameGo" type="button" disabled>دخول وبدء المراجعة</button>
       <button class="btn" id="nameCancel" type="button" hidden>إلغاء</button>
+    </div>
+    <div style="margin-top:14px; border-top:1px solid var(--line); padding-top:12px">
+      <button class="btn primary" id="googleSignInBtn" type="button" data-google-signin>تسجيل الدخول بجوجل</button>
+      <p class="hint" style="margin:8px 0 0">دخول جوجل بيبدّل الجلسة المجهولة بجلسة حقيقية — دي اللي بتخلي الكتابة في البنك ممكنة بعد ما الأدمن يضيف الـ UID بتاعك لقايمة الكتابة. دخول الأدمن بالإيميل والـ PIN زي ما هم.</p>
+      <div class="pin-err" id="googleSignInErr" role="alert"></div>
     </div>
   </div>
 </div>

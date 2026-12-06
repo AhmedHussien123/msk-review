@@ -2065,7 +2065,60 @@ async function loadPage(port, seedStorage, opts) {
     check('manual solver run succeeds first', solverOk27 === true, String(solverOk27));
     const skepOk27 = await w27.MSK_APP._testRunAgent('skeptic');
     const skepBody27 = runBodies27.find((b) => b.agent === 'skeptic');
-    check('manual skeptic run carries the solver answer to check', skepOk27 === true && !!skepBody27 && skepBody27.body && skepBody27.body.input && skepBody27.body.input.solverAnswer && skepBody27.body.input.solverAnswer.answer === 'B' && skepBody27.body.input.solverAnswer.reason === 'the excerpt points at the deltoid', JSON.stringify(skepBody27 && skepBody27.body && skepBody27.body.input && skepBody27.body.input.solverAnswer));
+    check('manual skeptic run carries the solver answer to check', skepOk27 === true && !!skepBody27 && !!skepBody27.body && !!skepBody27.body.input && !!skepBody27.body.input.solverAnswer && skepBody27.body.input.solverAnswer.answer === 'B' && skepBody27.body.input.solverAnswer.reason === 'the excerpt points at the deltoid', JSON.stringify(skepBody27 && skepBody27.body && skepBody27.body.input && skepBody27.body.input.solverAnswer));
+    // 37. Google sign-in (reviewers): gate button, write-status card,
+    //     and the PERMISSION_DENIED banner. sync.js is disabled in
+    //     tests, so MSK_SYNC is mocked — the app seams are what is
+    //     checked here (the real Firebase calls are verified live
+    //     after merge, once Google is enabled in the console).
+    const dom28 = await loadPage(port, null, { skipGate: false });
+    const w28 = dom28.window; const d28 = w28.document;
+    errors = errors.concat(dom28._errors);
+    const $28 = (id) => d28.getElementById(id);
+    const click28 = (el) => el.dispatchEvent(new w28.MouseEvent('click', { bubbles: true, cancelable: true }));
+    check('gate shows a Google sign-in button next to the PIN form', !!$28('googleSignInBtn') && $28('googleSignInBtn').textContent.indexOf('جوجل') !== -1, $28('googleSignInBtn') ? $28('googleSignInBtn').textContent : 'no googleSignInBtn');
+    // Successful Google sign-in: the session becomes the Google user
+    // (mock swaps the fields the way sync.js does), the toast confirms
+    // the anonymous session was replaced, and the profile shows the
+    // UID plus the write status.
+    w28.MSK_SYNC = { ready: true, uid: 'anon-uid-1', adminAuth: false, adminEmail: '', googleAuth: false, googleEmail: '', canWrite: false, writeStatus: 'anonymous', refreshWriteAccess: function () { return Promise.resolve(false); }, signInWithGoogle: function () { w28.MSK_SYNC.uid = 'google-uid-123'; w28.MSK_SYNC.googleAuth = true; w28.MSK_SYNC.googleEmail = 'malak@example.com'; w28.MSK_SYNC.canWrite = true; w28.MSK_SYNC.writeStatus = 'writer'; return Promise.resolve(true); } };
+    click28($28('googleSignInBtn'));
+    await sleep(100);
+    check('successful Google sign-in toasts that the anonymous session was replaced', !!$28('toast') && $28('toast').textContent.indexOf('الجلسة المجهولة اتبدلت') !== -1, $28('toast') ? $28('toast').textContent : 'no toast');
+    w28.MSK_APP._testSetReviewer('ملك', 'reviewer');
+    click28($28('meBtn'));
+    await sleep(50);
+    check('profile shows the Google UID with a copy button after sign-in', !!$28('profCopyUidBtn') && d28.getElementById('profileBody').textContent.indexOf('google-uid-123') !== -1, d28.getElementById('profileBody') ? d28.getElementById('profileBody').textContent.slice(0, 200) : 'no profileBody');
+    check('profile shows the writer status clearly after sign-in', d28.getElementById('profileBody').textContent.indexOf('تقدر تكتب في البنك') !== -1, d28.getElementById('profileBody').textContent.slice(0, 300));
+    // Signed in but not yet authorized: the status names the missing
+    // step (UID not in the write list — send it to the admin).
+    w28.MSK_SYNC.canWrite = false; w28.MSK_SYNC.writeStatus = 'unauthorized';
+    w28.MSK_APP.onWriteAccessChanged();
+    check('unauthorized Google session says the UID is not in the write list yet', d28.getElementById('profileBody').textContent.indexOf('لسه مش في قايمة الكتابة') !== -1, d28.getElementById('profileBody').textContent.slice(0, 300));
+    // Anonymous session: the profile says writes will be refused and
+    // offers the Google button there too.
+    w28.MSK_SYNC.googleAuth = false; w28.MSK_SYNC.googleEmail = ''; w28.MSK_SYNC.uid = 'anon-uid-1'; w28.MSK_SYNC.canWrite = false; w28.MSK_SYNC.writeStatus = 'anonymous';
+    w28.MSK_APP.onWriteAccessChanged();
+    check('anonymous session shows the write refusal warning and a Google button in the profile', d28.getElementById('profileBody').textContent.indexOf('الكتابة في البنك هتترفض') !== -1 && !!$28('profGoogleSignInBtn'), d28.getElementById('profileBody').textContent.slice(0, 300));
+    // A failed Google sign-in shows its specific reason in the gate,
+    // not a generic failure (Google provider not enabled in console).
+    w28.MSK_SYNC.signInWithGoogle = function () { return Promise.reject({ code: 'auth/operation-not-allowed' }); };
+    click28($28('googleSignInBtn'));
+    await sleep(100);
+    check('failed Google sign-in shows the console-enablement reason', $28('googleSignInErr').textContent.indexOf('تسجيل الدخول بجوجل لسه مش مفعّل') !== -1, $28('googleSignInErr').textContent);
+    // PERMISSION_DENIED banner: names the failed action and the likely
+    // cause, stays visible (separate from the sync notice), and the
+    // dismiss button hides it.
+    w28.MSK_APP.onWriteDenied('حفظ البنك');
+    check('PERMISSION_DENIED shows a persistent banner naming the action and the cause', $28('writeDeniedBanner').hidden === false && $28('writeDeniedBanner').textContent.indexOf('حفظ البنك') !== -1 && $28('writeDeniedBanner').textContent.indexOf('جوجل') !== -1, $28('writeDeniedBanner').textContent);
+    check('denied banner offers Google sign-in from the banner itself', !!$28('deniedGoogleBtn'), $28('writeDeniedBanner').innerHTML.slice(0, 200));
+    click28($28('deniedDismissBtn'));
+    check('denied banner dismiss hides it', $28('writeDeniedBanner').hidden === true, String($28('writeDeniedBanner').hidden));
+    // The Agents page must not call a Google session "anonymous".
+    w28.MSK_SYNC = { ready: true, uid: 'google-uid-123', adminAuth: false, adminEmail: '', googleAuth: true, googleEmail: 'malak@example.com', canWrite: false, writeStatus: 'unauthorized', refreshWriteAccess: function () { return Promise.resolve(false); } };
+    w28.MSK_APP._testSetReviewer('عبد الرحمن', 'admin');
+    click28(d28.querySelector('[data-view="agents"]'));
+    check('Agents page names the Google session instead of "anonymous"', $28('adminAuthStatus').textContent.indexOf('مسجّل دخول بجوجل') !== -1 && $28('adminAuthStatus').textContent.indexOf('دخول مجهول') === -1, $28('adminAuthStatus').textContent);
   } catch (e) {
     results.push('FAIL — test crashed: ' + (e && e.stack || e));
   } finally {

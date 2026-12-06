@@ -788,6 +788,54 @@
     else openNameGate();
   });
 
+  /* ---------- Google sign-in (reviewers) ----------
+   * A button in the name gate (and in the profile auth card, and in
+   * the write-denied banner) signs the reviewer in with Google. The
+   * Firebase session becomes the Google user — the anonymous session
+   * is replaced, never kept alongside. The PIN name is separate:
+   * Google gives the Firebase identity (the UID the future
+   * /bankWriters rules check); the PIN name is what the activity log
+   * attributes work to. So a reviewer may sign in with Google first
+   * and still pick a name + PIN after, or the other way round. The
+   * admin email sign-in and the PIN gate are untouched. */
+  function hideGoogleSignInErr() { var e = $('googleSignInErr'); if (e) { e.textContent = ''; e.classList.remove('show'); } }
+  function showGoogleSignInErr(msg) { var e = $('googleSignInErr'); if (e) { e.textContent = msg; e.classList.add('show'); } }
+  function googleAuthErrorText(err) {
+    var code = (err && err.code) || '';
+    if (code === 'auth/operation-not-allowed') return 'تسجيل الدخول بجوجل لسه مش مفعّل في Firebase — فعّله من Authentication > Sign-in method > Google، وبعدين حاول تاني.';
+    if (code === 'auth/popup-closed-by-user') return 'اتقفلت نافذة جوجل قبل ما تكمل — دوس تاني وحاول تكمل الدخول.';
+    if (code === 'auth/popup-blocked') return 'المتصفح منع نافذة جوجل — اسمح بالنوافذ المنبثقة للموقع ده وحاول تاني.';
+    if (code === 'auth/unauthorized-domain') return 'الدومين ده مش مسموح في Firebase — ضيف ahmedhussien123.github.io في Authentication > Settings > Authorized domains.';
+    if (code === 'auth/cancelled-popup-request') return 'فيه محاولة دخول تانية شغالة — استنى ثانية وحاول تاني.';
+    return 'تعذر تسجيل الدخول بجوجل' + (code ? ' (' + code + ')' : '') + ' — تحقق من الاتصال وحاول تاني.';
+  }
+  function signInWithGoogleFlow() {
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.signInWithGoogle !== 'function') { showGoogleSignInErr('المزامنة مش متاحة دلوقتي — تسجيل دخول جوجل محتاج اتصال.'); return; }
+    hideGoogleSignInErr();
+    var btns = document.querySelectorAll('[data-google-signin]');
+    btns.forEach(function (b) { b.disabled = true; });
+    s.signInWithGoogle().then(function () {
+      btns.forEach(function (b) { b.disabled = false; });
+      toast('تم تسجيل الدخول بجوجل — الجلسة المجهولة اتبدلت بالحقيقية.');
+      renderMe(); renderProfile();
+    }).catch(function (err) {
+      btns.forEach(function (b) { b.disabled = false; });
+      showGoogleSignInErr(googleAuthErrorText(err));
+      renderProfile();
+    });
+  }
+  function signOutGoogleFlow() {
+    var s = window.MSK_SYNC;
+    if (!s || typeof s.signOutGoogle !== 'function') return;
+    s.signOutGoogle().then(function () {
+      toast('تم تسجيل خروج جوجل — رجعت للدخول المجهول.');
+      renderMe(); renderProfile();
+    }).catch(function () { renderProfile(); });
+  }
+  var googleGateBtn = $('googleSignInBtn');
+  if (googleGateBtn) googleGateBtn.addEventListener('click', signInWithGoogleFlow);
+
   /* ---------- forgot PIN — a reset REQUEST goes to the admin ----------
    * «نسيت الـ PIN؟» never opens a self-service reset form: the reviewer
    * only confirms their name and sends a request; the admin sets a new
@@ -936,12 +984,57 @@
     openNameGate();
     toast('سجّلت خروجك — ادخل تاني بالـ PIN لما ترجع.');
   }
+  /* ---------- Firebase identity card (profile) ----------
+   * Shows the real Firebase session and whether it can write to the
+   * bank — read from window.MSK_SYNC after auth settles. The PIN name
+   * is separate from the Firebase identity: the name attributes work,
+   * Google gives the UID the future /bankWriters rules check. */
+  function authCardHtml() {
+    var s = window.MSK_SYNC;
+    if (!s || !s.ready) return '<div class="card"><h3>حساب Firebase</h3><p class="hint">المزامنة مش متاحة دلوقتي (محلي بس) — حالة الدخول والكتابة هتظهر لما الاتصال يرجع.</p></div>';
+    var uid = s.uid || '';
+    var who = s.adminAuth ? ('أدمن — ' + (s.adminEmail || '')) : (s.googleAuth ? ('جوجل — ' + (s.googleEmail || '')) : 'دخول مجهول');
+    var status = s.writeStatus || 'anonymous';
+    var statusHtml;
+    if (status === 'admin') statusHtml = '<span class="chip green">✅ تقدر تكتب في البنك (أدمن)</span>';
+    else if (status === 'writer') statusHtml = '<span class="chip green">✅ تقدر تكتب في البنك</span>';
+    else if (status === 'unauthorized') statusHtml = '<span class="chip amber">⚠️ مسجّل دخول بجوجل، بس الـ UID بتاعك لسه مش في قايمة الكتابة — انسخه وابعه للأدمن في رسالة خاصة</span>';
+    else statusHtml = '<span class="chip red">⚠️ دخول مجهول — الكتابة في البنك هتترفض. سجّل دخول بجوجل من هنا.</span>';
+    var googleBtn = s.googleAuth
+      ? '<button class="btn small" type="button" id="profGoogleSignOutBtn">تسجيل خروج جوجل</button>'
+      : '<button class="btn primary small" type="button" id="profGoogleSignInBtn" data-google-signin>تسجيل الدخول بجوجل</button>';
+    var refreshBtn = (s.googleAuth || s.adminAuth) ? '<button class="btn small" type="button" id="profRefreshAccessBtn">تحقق تاني من صلاحية الكتابة</button>' : '';
+    return '<div class="card"><h3>حساب Firebase</h3>' +
+      '<p style="margin:0 0 6px"><b>' + esc(who) + '</b></p>' +
+      (uid ? '<p class="hint" style="margin:0 0 6px">الـ UID: <span class="mono" dir="ltr">' + esc(uid) + '</span> <button class="btn small" type="button" id="profCopyUidBtn">نسخ الـ UID</button></p>' : '') +
+      '<p style="margin:0 0 10px">' + statusHtml + '</p>' +
+      '<div style="display:flex; gap:8px; flex-wrap:wrap">' + googleBtn + refreshBtn + '</div>' +
+      '<p class="hint" style="margin:10px 0 0">دخول الأدمن بالإيميل والـ PIN زي ما هم — جوجل للمراجعين بس، وبيعطي الـ UID اللي الأدمن بيضيفه لقايمة الكتابة.</p>' +
+      '</div>';
+  }
+  function wireAuthCard() {
+    var cp = $('profCopyUidBtn');
+    if (cp) cp.addEventListener('click', function () {
+      var s = window.MSK_SYNC;
+      if (s && s.uid) copyText(s.uid, 'اتنسخ الـ UID — ابعته للأدمن في رسالة خاصة');
+    });
+    var gi = $('profGoogleSignInBtn');
+    if (gi) gi.addEventListener('click', signInWithGoogleFlow);
+    var go = $('profGoogleSignOutBtn');
+    if (go) go.addEventListener('click', signOutGoogleFlow);
+    var rf = $('profRefreshAccessBtn');
+    if (rf) rf.addEventListener('click', function () {
+      var s = window.MSK_SYNC;
+      if (s && typeof s.refreshWriteAccess === 'function') s.refreshWriteAccess().then(function () { renderProfile(); });
+    });
+  }
   function renderProfile() {
     var box = $('profileBody');
     if (!box) return;
     var n = reviewer;
     if (!n) {
-      box.innerHTML = '<div class="card"><h3>بروفايل المراجع</h3><p class="hint">سجّل اسمك الأول عشان يبقى ليك بروفايل، وكل نشاطك يتسجّل باسمك.</p><button class="btn primary" id="profLogin" type="button">تسجيل الاسم والـ PIN</button></div>';
+      box.innerHTML = authCardHtml() + '<div class="card"><h3>بروفايل المراجع</h3><p class="hint">سجّل اسمك الأول عشان يبقى ليك بروفايل، وكل نشاطك يتسجّل باسمك.</p><button class="btn primary" id="profLogin" type="button">تسجيل الاسم والـ PIN</button></div>';
+      wireAuthCard();
       $('profLogin').addEventListener('click', openNameGate);
       return;
     }
@@ -1031,6 +1124,7 @@
         '</div>';
     }
     box.innerHTML =
+      authCardHtml() +
       '<div class="card"><div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap">' +
         '<span class="me-av" style="background:' + avColor(n) + '; width:52px; height:52px; font-size:22px">' + esc(n.trim().charAt(0)) + '</span>' +
         '<div style="flex:1; min-width:180px"><h3 style="font-size:20px; margin:0">' + esc(n) + '</h3>' +
@@ -1054,6 +1148,7 @@
           return '<div class="log-row"><span class="log-av" style="background:' + avColor(a.by) + '">' + esc(a.by.trim().charAt(0)) + '</span><span class="lg-main">' + esc(a.what) + (a.detail ? '<span class="lg-detail">' + esc(a.detail) + '</span>' : '') + '</span><span class="lg-time">' + esc(a.time) + '</span></div>';
         }).join('') : '<div class="empty">لسه مفيش نشاط متسجّل باسمك</div>') + '</div>' +
       '</div></div>';
+    wireAuthCard();
     $('profChange').addEventListener('click', openNameGate);
     $('profLogout').addEventListener('click', logout);
     document.querySelectorAll('[data-role-for]').forEach(function (sel) {
@@ -2951,7 +3046,9 @@
         aas.textContent = 'مسجّل دخول أدمن: ' + (s.adminEmail || '') + ' — سجل التشغيل المشترك بيتزامن.';
       } else if (s && s.ready) {
         var recentErr = freshAdminAuthError();
-        aas.textContent = recentErr || 'دخول مجهول — سجل التشغيل المشترك مش هيتزامن إلا بعد تسجيل دخول الأدمن.';
+        if (recentErr) aas.textContent = recentErr;
+        else if (s.googleAuth) aas.textContent = 'مسجّل دخول بجوجل: ' + (s.googleEmail || '') + ' — ' + (s.canWrite ? 'الكتابة في البنك مسموحة.' : 'الكتابة في البنك لسه محتاجة إضافة الـ UID لقايمة الكتابة.');
+        else aas.textContent = 'دخول مجهول — سجل التشغيل المشترك مش هيتزامن إلا بعد تسجيل دخول الأدمن.';
       } else {
         aas.textContent = 'المزامنة مش متاحة دلوقتي (محلي بس) — تسجيل دخول الأدمن محتاج اتصال.';
       }
@@ -3514,6 +3611,34 @@
   }
   function updateSyncLine() { renderSyncStatus(); }
   function markPending(on) { if (on) { pendingWrites++; updateSyncLine(); } }
+  // A rules denial is terminal (no echo will ever arrive), so the
+  // pending count for that push must drop instead of sticking on
+  // "جارٍ حفظ التغييرات…" forever.
+  function clearPending() { if (pendingWrites > 0) { pendingWrites--; updateSyncLine(); } }
+
+  /* ---------- PERMISSION_DENIED banner ----------
+   * A rules denial used to fail silently (the call sites swallow the
+   * rejection and the local UI looks fine). sync.js now reports every
+   * denial here: a persistent banner that names the failed action and
+   * the likely cause, with a Google sign-in button and a dismiss
+   * button. It is a separate element from the sync notice, so the
+   * presence heartbeat never overwrites it. */
+  var lastDeniedAction = '';
+  function showWriteDenied(action) {
+    lastDeniedAction = action || '';
+    var b = $('writeDeniedBanner');
+    if (!b) return;
+    b.innerHTML = '<b>اترفضت الكتابة' + (lastDeniedAction ? ': ' + esc(lastDeniedAction) : '') + '.</b> ' +
+      'غالبًا لأن الجلسة مجهولة، أو لأنك مش مسجّل دخول بجوجل، أو الـ UID بتاعك لسه مش في قايمة الكتابة — سجّل دخول بجوجل من البروفايل وابعت الـ UID للأدمن في رسالة خاصة.' +
+      ' <button class="btn small" type="button" id="deniedGoogleBtn" data-google-signin>تسجيل الدخول بجوجل</button>' +
+      ' <button class="btn small" type="button" id="deniedDismissBtn">إخفاء</button>';
+    b.hidden = false;
+    var gb = $('deniedGoogleBtn');
+    if (gb) gb.addEventListener('click', signInWithGoogleFlow);
+    var db = $('deniedDismissBtn');
+    if (db) db.addEventListener('click', hideWriteDenied);
+  }
+  function hideWriteDenied() { var b = $('writeDeniedBanner'); if (b) b.hidden = true; }
 
   /* ---------- theme (dark is the default) ---------- */
   var THEME_KEY = 'msk-review-theme';
@@ -6170,6 +6295,14 @@
     applyRemote: applyRemote,
     setSyncStatus: setSyncStatus,
     markPending: markPending,
+    clearPending: clearPending,
+    // Called by sync.js when a write is refused by the rules: show the
+    // persistent banner naming the action and the likely cause.
+    onWriteDenied: showWriteDenied,
+    // Called by sync.js when the Firebase identity or the write-access
+    // check changes (sign-in/out, or the whitelist read completes):
+    // the profile card and the top bar must reflect the real identity.
+    onWriteAccessChanged: function () { renderProfile(); renderMe(); },
     downloadEditReport: downloadEditReport,
     isSyncSettled: function () { return syncSettled; },
     hashPin: hashPin,

@@ -15,6 +15,14 @@
  *   /agent-runs/{pushKey}: { time, ts, agent, qid, decision, confidence,
  *     reason, provider, model, serverMs, usage } — admin-only by the
  *     rules (admin UID in /admins); never any key or token.
+ *   /bankWriters/{uid}: true — admin-only whitelist of Firebase UIDs
+ *     allowed to write /bank (created from the console, never by the
+ *     client). The client only READS it, after sign-in, to show the
+ *     reviewer whether this session can write yet.
+ * Google sign-in (reviewers): signInWithPopup replaces the anonymous
+ * session with the Google user — the session IS the Google identity,
+ * never both at once. The admin keeps email sign-in; a Google sign-in
+ * with the same email would create a different UID.
  * Rules (saved in the Firebase console, NOT in this repo):
  *   {".read": true, ".write": "auth != null && newData.exists()"}
  * — anyone can read; only signed-in (anonymous) users can write; a write
@@ -142,9 +150,77 @@
     }
 
     var uid = user.uid;
-    var adminAuth = !user.isAnonymous;
-    var adminEmail = (!user.isAnonymous && user.email) || null;
+    // A Google session is NOT an admin session: Firebase reports a
+    // Google user as non-anonymous too, so adminAuth must check the
+    // provider, not just isAnonymous — otherwise a reviewer who signed
+    // in with Google would wrongly get the admin UI (agent-runs).
+    function isGoogleUser(u) {
+      return !!(u && u.providerData && u.providerData.some(function (p) { return p && p.providerId === 'google.com'; }));
+    }
+    function isPasswordUser(u) {
+      return !!(u && u.providerData && u.providerData.some(function (p) { return p && p.providerId === 'password'; }));
+    }
+    var googleAuth = isGoogleUser(user);
+    var googleEmail = googleAuth ? (user.email || null) : null;
+    var adminAuth = isPasswordUser(user);
+    var adminEmail = adminAuth ? (user.email || null) : null;
     var bankRef = fbDb.ref(db, BANK_PATH);
+
+    // --- write access: who can write /bank? ---
+    // After auth settles (and after every sign-in/out), read the two
+    // whitelist nodes and compute whether THIS session may write.
+    // /bankWriters does not exist yet (created later from the console),
+    // so a missing node reads as "cannot write yet" and never throws.
+    // The client only READS /bankWriters — it never writes it.
+    // Statuses: 'anonymous' (no real identity), 'unauthorized' (signed
+    // in with Google but the UID is not in the write list yet), 'writer'
+    // (UID in /bankWriters), 'admin' (UID in /admins).
+    var writeStatus = 'anonymous';
+    var canWrite = false;
+    function refreshWriteAccess() {
+      var myUid = uid;
+      var s = window.MSK_SYNC;
+      function apply(isAdmin, isWriter) {
+        var st = isAdmin ? 'admin' : (isWriter ? 'writer' : (googleAuth ? 'unauthorized' : 'anonymous'));
+        writeStatus = st;
+        canWrite = isAdmin || isWriter;
+        if (s) { s.canWrite = canWrite; s.writeStatus = writeStatus; }
+        var a = app();
+        if (a && typeof a.onWriteAccessChanged === 'function') { try { a.onWriteAccessChanged(); } catch (e) {} }
+        return canWrite;
+      }
+      try {
+        return Promise.all([
+          fbDb.get(fbDb.ref(db, 'admins/' + myUid)).then(function (snap) { return snap.exists(); }).catch(function () { return false; }),
+          fbDb.get(fbDb.ref(db, 'bankWriters/' + myUid)).then(function (snap) { return snap.exists(); }).catch(function () { return false; })
+        ]).then(function (res) { return apply(res[0], res[1]); }).catch(function () { return apply(false, false); });
+      } catch (e) {
+        return Promise.resolve(apply(false, false));
+      }
+    }
+    function notifyAuthChanged() {
+      var a = app();
+      if (a && typeof a.onAdminAuthChanged === 'function') { try { a.onAdminAuthChanged(); } catch (e) {} }
+      if (a && typeof a.onWriteAccessChanged === 'function') { try { a.onWriteAccessChanged(); } catch (e) {} }
+    }
+    // One refresh after auth settles: identity first, then access.
+    function refreshIdentity() {
+      return refreshWriteAccess().then(function () { notifyAuthChanged(); return true; });
+    }
+
+    // --- PERMISSION_DENIED surfacing ---
+    // A rules denial used to fail silently: the call sites swallow the
+    // rejection and the local UI looks fine while nothing syncs. Now
+    // every write reports a denial twice: the sync-status line (as
+    // before) AND the app's persistent banner via onWriteDenied, which
+    // names the failed action and the likely cause (not signed in with
+    // Google, or the UID is not in the write list yet).
+    function isDenied(err) { return !!(err && err.code === 'PERMISSION_DENIED'); }
+    function reportWriteDenied(action) {
+      setStatus({ mode: 'error', message: 'اترفضت الكتابة (' + action + ') — غالبًا لأن الجلسة مجهولة، أو لأنك مش مسجّل دخول بجوجل، أو الـ UID بتاعك لسه مش في قايمة الكتابة. سجّل دخول بجوجل من البروفايل وابعت الـ UID للأدمن.' });
+      var a = app();
+      if (a && typeof a.onWriteDenied === 'function') { try { a.onWriteDenied(action); } catch (e) {} }
+    }
 
     // Expose the push hook app.js calls (debounced) after every local change.
     window.MSK_SYNC = {
@@ -156,6 +232,15 @@
       // cannot identify the admin. Updated on sign-in/sign-out.
       adminAuth: adminAuth,
       adminEmail: adminEmail,
+      // Google identity (reviewers): true only when the current Firebase
+      // session is a Google user. Write access, computed by
+      // refreshWriteAccess() after auth settles and after every
+      // sign-in/out: 'anonymous' | 'unauthorized' | 'writer' | 'admin'.
+      googleAuth: googleAuth,
+      googleEmail: googleEmail,
+      canWrite: canWrite,
+      writeStatus: writeStatus,
+      refreshWriteAccess: refreshWriteAccess,
       pushBank: function (bank) {
         var payload = {
           questions: bank.questions || [],
@@ -167,8 +252,12 @@
         return fbDb.set(bankRef, payload).catch(function (err) {
           // Permission denied (rules) or network error: the SDK retries
           // network failures itself; surface a rules error clearly.
-          if (err && err.code === 'PERMISSION_DENIED') {
-            setStatus({ mode: 'error', message: 'رفضت قاعدة البيانات الكتابة (PERMISSION_DENIED) — تحقق من قواعد Realtime Database وأن تسجيل الدخول المجهول مفعّل.' });
+          // A denial is terminal (no echo will ever clear the pending
+          // flag), so drop the pending count too.
+          if (isDenied(err)) {
+            reportWriteDenied('حفظ البنك');
+            var a = app();
+            if (a && typeof a.clearPending === 'function') { try { a.clearPending(); } catch (e) {} }
           }
         });
       },
@@ -184,7 +273,7 @@
         });
       },
       setReviewerHash: function (name, hash) {
-        return fbDb.set(fbDb.ref(db, 'reviewers/' + encodeURIComponent(name)), { pinHash: hash, updatedAt: fbDb.serverTimestamp() });
+        return fbDb.set(fbDb.ref(db, 'reviewers/' + encodeURIComponent(name)), { pinHash: hash, updatedAt: fbDb.serverTimestamp() }).catch(function (err) { if (isDenied(err)) reportWriteDenied('حفظ هاش الـ PIN'); throw err; });
       },
       pushActivity: function (entry) {
         var r = fbDb.push(fbDb.ref(db, 'activity'));
@@ -192,11 +281,11 @@
          * API) — calling .set() on the ref throws "r.set is not a
          * function" and the activity never reaches Firebase.
          * Use fbDb.set(ref, value). */
-        return fbDb.set(r, entry).then(function () { return r.key; });
+        return fbDb.set(r, entry).then(function () { return r.key; }).catch(function (err) { if (isDenied(err)) reportWriteDenied('تسجيل النشاط'); throw err; });
       },
       pushComment: function (entry) {
         var r = fbDb.push(fbDb.ref(db, 'comments'));
-        return fbDb.set(r, entry).then(function () { return r.key; });
+        return fbDb.set(r, entry).then(function () { return r.key; }).catch(function (err) { if (isDenied(err)) reportWriteDenied('إضافة تعليق'); throw err; });
       },
       onComments: function (cb) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'comments'), fbDb.limitToLast(500)), function (snap) {
@@ -209,7 +298,7 @@
         });
       },
       pushRole: function (name, role) {
-        return fbDb.set(fbDb.ref(db, 'roles/' + encodeURIComponent(name)), { role: role, updatedAt: fbDb.serverTimestamp() });
+        return fbDb.set(fbDb.ref(db, 'roles/' + encodeURIComponent(name)), { role: role, updatedAt: fbDb.serverTimestamp() }).catch(function (err) { if (isDenied(err)) reportWriteDenied('تعيين دور'); throw err; });
       },
       onRoles: function (cb) {
         fbDb.onValue(fbDb.ref(db, 'roles'), function (snap) {
@@ -219,7 +308,7 @@
       },
       pushInvite: function (entry) {
         var r = fbDb.push(fbDb.ref(db, 'invites'));
-        return fbDb.set(r, entry).then(function () { return r.key; });
+        return fbDb.set(r, entry).then(function () { return r.key; }).catch(function (err) { if (isDenied(err)) reportWriteDenied('إنشاء دعوة'); throw err; });
       },
       onInvites: function (cb) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'invites'), fbDb.limitToLast(100)), function (snap) {
@@ -232,7 +321,7 @@
         });
       },
       pushAgentFlag: function (id, enabled) {
-        return fbDb.set(fbDb.ref(db, 'agentFlags/' + encodeURIComponent(id)), { enabled: !!enabled, updatedAt: fbDb.serverTimestamp() });
+        return fbDb.set(fbDb.ref(db, 'agentFlags/' + encodeURIComponent(id)), { enabled: !!enabled, updatedAt: fbDb.serverTimestamp() }).catch(function (err) { if (isDenied(err)) reportWriteDenied('تبديل وكيل'); throw err; });
       },
       onAgentFlags: function (cb) {
         fbDb.onValue(fbDb.ref(db, 'agentFlags'), function (snap) {
@@ -242,7 +331,7 @@
       },
       pushAudit: function (entry) {
         var r = fbDb.push(fbDb.ref(db, 'audit'));
-        return fbDb.set(r, entry).then(function () { return r.key; });
+        return fbDb.set(r, entry).then(function () { return r.key; }).catch(function (err) { if (isDenied(err)) reportWriteDenied('تسجيل التدقيق'); throw err; });
       },
       onAudit: function (cb) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'audit'), fbDb.limitToLast(200)), function (snap) {
@@ -269,7 +358,7 @@
         /* Same modular-SDK rule as pushActivity: fbDb.set(ref, value),
          * never .set() on the ref — the old form threw and PIN-reset
          * requests never reached Firebase either. */
-        return fbDb.set(r, req).then(function () { return r.key; });
+        return fbDb.set(r, req).then(function () { return r.key; }).catch(function (err) { if (isDenied(err)) reportWriteDenied('طلب إعادة تعيين PIN'); throw err; });
       },
       onPinRequests: function (cb) {
         fbDb.onValue(fbDb.ref(db, 'pinResetRequests'), function (snap) {
@@ -282,7 +371,7 @@
         });
       },
       resolvePinRequest: function (key) {
-        return fbDb.update(fbDb.ref(db, 'pinResetRequests/' + key), { resolved: true });
+        return fbDb.update(fbDb.ref(db, 'pinResetRequests/' + key), { resolved: true }).catch(function (err) { if (isDenied(err)) reportWriteDenied('حل طلب إعادة تعيين'); throw err; });
       },
       // --- agent run log (Phase 1): admin-only by the rules ---
       // pushAgentRun writes one run entry (never any key or token —
@@ -291,7 +380,7 @@
       // error callback instead of breaking the page.
       pushAgentRun: function (entry) {
         var r = fbDb.push(fbDb.ref(db, 'agent-runs'));
-        return fbDb.set(r, entry).then(function () { return r.key; });
+        return fbDb.set(r, entry).then(function () { return r.key; }).catch(function (err) { if (isDenied(err)) reportWriteDenied('تسجيل تشغيل وكيل'); throw err; });
       },
       onAgentRuns: function (cb, onError) {
         fbDb.onValue(fbDb.query(fbDb.ref(db, 'agent-runs'), fbDb.limitToLast(100)), function (snap) {
@@ -311,14 +400,56 @@
       signInAdmin: function (email, password) {
         return fbAuth.signInWithEmailAndPassword(auth, email, password).then(function (cred) {
           uid = cred.user.uid;
+          googleAuth = false;
+          googleEmail = null;
           adminAuth = true;
           adminEmail = cred.user.email || email;
           window.MSK_SYNC.uid = uid;
+          window.MSK_SYNC.googleAuth = false;
+          window.MSK_SYNC.googleEmail = null;
           window.MSK_SYNC.adminAuth = true;
           window.MSK_SYNC.adminEmail = adminEmail;
-          var a = app();
-          if (a && typeof a.onAdminAuthChanged === 'function') { try { a.onAdminAuthChanged(); } catch (e) {} }
-          return true;
+          return refreshIdentity();
+        });
+      },
+      // Google sign-in (reviewers): signInWithPopup REPLACES the
+      // anonymous session — the Firebase session becomes the Google
+      // user (its UID is the stable identity the future /bankWriters
+      // rules check). It is NOT an admin session: adminAuth stays
+      // false and the admin keeps email sign-in (a Google sign-in with
+      // the same email would create a different UID).
+      signInWithGoogle: function () {
+        return fbAuth.signInWithPopup(auth, new fbAuth.GoogleAuthProvider()).then(function (cred) {
+          uid = cred.user.uid;
+          googleAuth = true;
+          googleEmail = cred.user.email || null;
+          adminAuth = false;
+          adminEmail = null;
+          window.MSK_SYNC.uid = uid;
+          window.MSK_SYNC.googleAuth = true;
+          window.MSK_SYNC.googleEmail = googleEmail;
+          window.MSK_SYNC.adminAuth = false;
+          window.MSK_SYNC.adminEmail = null;
+          return refreshIdentity();
+        });
+      },
+      // Sign out of the Google account and back to anonymous sign-in,
+      // so normal reviewing keeps working with a fresh anonymous UID.
+      signOutGoogle: function () {
+        return fbAuth.signOut(auth).then(function () {
+          return fbAuth.signInAnonymously(auth);
+        }).then(function (cred) {
+          uid = cred.user.uid;
+          googleAuth = false;
+          googleEmail = null;
+          adminAuth = false;
+          adminEmail = null;
+          window.MSK_SYNC.uid = uid;
+          window.MSK_SYNC.googleAuth = false;
+          window.MSK_SYNC.googleEmail = null;
+          window.MSK_SYNC.adminAuth = false;
+          window.MSK_SYNC.adminEmail = null;
+          return refreshIdentity();
         });
       },
       // Sign out of the admin account and back to anonymous sign-in,
@@ -328,17 +459,23 @@
           return fbAuth.signInAnonymously(auth);
         }).then(function (cred) {
           uid = cred.user.uid;
+          googleAuth = false;
+          googleEmail = null;
           adminAuth = false;
           adminEmail = null;
           window.MSK_SYNC.uid = uid;
+          window.MSK_SYNC.googleAuth = false;
+          window.MSK_SYNC.googleEmail = null;
           window.MSK_SYNC.adminAuth = false;
           window.MSK_SYNC.adminEmail = null;
-          var a = app();
-          if (a && typeof a.onAdminAuthChanged === 'function') { try { a.onAdminAuthChanged(); } catch (e) {} }
-          return true;
+          return refreshIdentity();
         });
       }
     };
+
+    // First write-access check now that the session identity is known
+    // (anonymous, Google, or admin): the profile shows the status.
+    refreshWriteAccess();
 
     // --- connectivity indicator (RTDB's special .info/connected) ---
     var connected = false;
