@@ -936,13 +936,17 @@ const GROQ_REQUEST_CAP_PER_MODEL = 1000;
 // the 4 configured keys are 4 different accounts). Each model on
 // each key gets its own 200,000 tokens/day; the total effective
 // cap is 200,000 x 3 models x configured keys (2,400,000/day
-// with 4 keys). Honest ceiling: measured load concentrates on
-// 120b (~4,400 tokens/question, 83%), so the 120b cap binds first
-// at ~45 q/day/account (~180/day for 4 accounts) until load
-// spreads across models — do NOT claim 390/day. A big test batch
-// (after deploy) proves live whether Groq serves past the
-// per-model caps; if it 429s early, TPD is shared after all and
-// this returns to a shared cap.
+// with 4 keys). Honest ceiling (rotation-proof batch, 2026-12-06,
+// measured): 6,087 tokens/question all-in (5,404 agents-only);
+// 120b 5,076/question all-in (4,393 agents-only, ~83% of the
+// total); qwen 1,011/question; 20b 0 calls. The 120b cap binds
+// first: 200,000 / 4,393 ≈ 45 q/day/account (~180/day for 4
+// accounts, steady-state, excerpt-free) until load spreads across
+// models — do NOT claim 390/day (that needs the load spread evenly
+// across models, and it is not). A big test batch (after deploy)
+// proves live whether Groq serves past the per-model caps; if it
+// 429s early, TPD is shared after all and this returns to a shared
+// cap.
 const GROQ_TOKEN_CAP_PER_MODEL = 200000;
 
 function utcDay() {
@@ -1238,9 +1242,10 @@ async function guardStatus(env) {
  *   answers) is unchanged at ~10 subrequests, and guard-blocked
  *   attempts are cheap (no model fetch). If the team ever configures
  *   many keys, bound the failover attempts per request. At the 1-minute
- *   cron cadence that is 60 steps/hour — far more than the Groq token
- *   budget allows anyway (25-40 questions/day = 150-280 steps/day),
- *   so the cron pace is never the bottleneck; the budget is.
+ *   cron cadence that is 60 steps/hour — far more than the day's
+ *   budget allows anyway (the KV free tier caps the day at ~40
+ *   questions/day ≈ 240 steps/day; the token budget allows ~180/day),
+ *   so the cron pace is never the bottleneck; the KV cap is.
  * - The Worker has NO Firebase access by design (the site owns the
  *   bank). Agent decisions land in KV per-question state; the site
  *   syncs/applies them to the bank when an admin opens it (seconds,
@@ -1321,8 +1326,9 @@ async function guardStatus(env) {
  * token put per successful Groq call (Speedup S3).
  * 40 questions ≈ 40 + 200 x 3 + 40 x 2 + 1 + ~200 token puts ≈ 920
  * puts/day against the 1,000/day KV free cap. Under, but not by much:
- * the token budget bounds the calls, and a put failure pauses the
- * batch with a clear error instead of losing decisions (the
+ * the KV write cap — not the token budget — bounds the day (≈40
+ * questions/day), and a put failure pauses the batch with a clear
+ * error instead of losing decisions (the
  * idempotency check in step 2 is what makes that safe). Multi-key
  * rotation adds no KV writes — the round-robin start is derived
  * from the guard counts (reads), and each attempt still costs one
@@ -2423,7 +2429,7 @@ export default {
     }
     var res;
     if (request.method === 'GET' && (path === '/' || path === '')) {
-      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, tokenCapPerModel: GROQ_TOKEN_CAP_PER_MODEL, tokenCapTotal: GROQ_TOKEN_CAP_PER_MODEL * GROQ_MODEL_KEYS.length * Math.max(groqKeyList(env).length, 1), tokenCapNote: 'TPD is 200,000/day per model per organization (Groq docs); each key is a different Groq account (user-confirmed 2026-12-06) — each model on each key gets its own 200,000/day, so the total scales with models x keys. Per-model TPD is still unverified live (no TPD header); the account limits page + a big batch prove it. Measured load concentrates on 120b (~4,400 tokens/question), so the 120b cap binds first (~45 q/day/account) until load spreads.' }, rotation: { groqKeys: groqKeyList(env).length, geminiKeys: envGeminiKeyList(env).length, perKeyRequestCap: { groqPerModel: GROQ_REQUEST_CAP_PER_MODEL, gemini: DAILY_CAPS.gemini }, tokenCapNote: 'Groq token cap is PER MODEL 200,000/day (TPD per model per organization) — the request caps AND the token cap multiply per model and per key. Total = 200,000 x 3 models x configured keys.' } });
+      res = json({ service: 'msk-review agent company', version: 1, agents: AGENTS.map(function (a) { return { id: a.id, stage: a.stage, enabled: a.enabled }; }), pipelineStages: PIPELINE_STAGES, providers: PROVIDERS, guard: { store: 'kv', binding: GUARD_KV_BINDING }, batch: { tick: 'one agent step per cron tick', cron: BATCH_TICK_CRON, maxQuestions: BATCH_MAX_QUESTIONS, reporter: 'once per batch, at batch end (not per question)' }, groqSplit: { models: { '120b': GROQ_MODELS['120b'], '20b': GROQ_MODELS['20b'], qwen: GROQ_MODELS.qwen }, routing: { classifier: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithExcerpt: 'qwen/qwen3.8-27b -> openai/gpt-oss-20b -> openai/gpt-oss-120b', solverWithoutExcerpt: 'openai/gpt-oss-120b only', otherAgents: 'openai/gpt-oss-120b' }, requestCapPerModel: GROQ_REQUEST_CAP_PER_MODEL, tokenCapPerModel: GROQ_TOKEN_CAP_PER_MODEL, tokenCapTotal: GROQ_TOKEN_CAP_PER_MODEL * GROQ_MODEL_KEYS.length * Math.max(groqKeyList(env).length, 1), tokenCapNote: 'TPD is 200,000/day per model per organization (Groq docs); each key is a different Groq account (user-confirmed 2026-12-06) — each model on each key gets its own 200,000/day, so the total scales with models x keys. Per-model TPD is still unverified live (no TPD header); the account limits page + a big batch prove it. Measured load (rotation-proof batch, 2026-12-06): 6,087 tokens/question all-in; 120b 5,076/question all-in (4,393 agents-only, ~83%); qwen 1,011/question; 20b 0. The 120b cap binds first: 200,000 / 4,393 = ~45 q/day/account (~180/day for 4 accounts, steady-state, excerpt-free). The binding constraint is the KV free tier (~40 questions/day), not tokens.' }, rotation: { groqKeys: groqKeyList(env).length, geminiKeys: envGeminiKeyList(env).length, perKeyRequestCap: { groqPerModel: GROQ_REQUEST_CAP_PER_MODEL, gemini: DAILY_CAPS.gemini }, tokenCapNote: 'Groq token cap is PER MODEL 200,000/day (TPD per model per organization) — the request caps AND the token cap multiply per model and per key. Total = 200,000 x 3 models x configured keys.' } });
     } else if (request.method === 'GET' && path === '/agents') {
       res = json({ agents: AGENTS, pipelineStages: PIPELINE_STAGES, confidenceDefault: CONFIDENCE_DEFAULT, providers: [{ id: 'gemini', model: GEMINI_MODEL, fallbackModel: GEMINI_FALLBACK_MODEL, dailyCap: DAILY_CAPS.gemini, keys: envGeminiKeyList(env).length, perKeyDailyCap: DAILY_CAPS.gemini }, { id: 'groq', model: GROQ_MODEL, dailyCap: DAILY_CAPS.groq, dailyCapPerModel: true, keys: groqKeyList(env).length, perKeyDailyCap: GROQ_REQUEST_CAP_PER_MODEL, models: GROQ_MODEL_KEYS.map(function (k) { return { key: k, model: GROQ_MODELS[k], dailyCap: GROQ_REQUEST_CAP_PER_MODEL }; }), tokenCapPerModel: GROQ_TOKEN_CAP_PER_MODEL, tokenCapTotal: GROQ_TOKEN_CAP_PER_MODEL * GROQ_MODEL_KEYS.length * Math.max(groqKeyList(env).length, 1) }, { id: 'openrouter', model: 'read from GET /api/v1/models, default ' + OPENROUTER_DEFAULT_MODEL, dailyCap: DAILY_CAPS.openrouter }], guard: { store: 'kv', binding: GUARD_KV_BINDING } });
     } else if (request.method === 'POST' && path.indexOf('/run/') === 0) {

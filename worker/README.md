@@ -98,9 +98,15 @@ on its own calls — 3,000 requests/day across the three models).
 **TPD is per model per account, unverified live** (Groq answers no TPD
 header), so the token cap is per model per key — 200,000/day each —
 and the split does NOT claim 3× questions/day as verified — only the
-3× request budget is measured. Measured load concentrates on 120b
-(~4,400 tokens/question), so the 120b cap binds first (~45
-q/day/account) until load spreads — do NOT claim 390/day. A big test
+3× request budget is measured. Measured load (rotation-proof batch,
+2026-12-06, 3 questions, 18,262 tokens): 6,087 tokens/question
+all-in (5,404 agents-only); 120b 5,076/question all-in (4,393
+agents-only, ~83% of the total); qwen 1,011/question (classifier
+only); 20b 0 calls. So the 120b cap binds first: 200,000 / 4,393
+≈ 45 q/day/account (~180/day for 4 accounts, steady-state,
+excerpt-free; real batches with excerpts cost more) until load
+spreads — do NOT claim 390/day (that would need the load spread
+evenly across models, and it does not: 83% lands on 120b). A big test
 batch (after deploy) proves live whether Groq serves past the
 per-model caps.
 `GET /` reports the routing under `groqSplit`; `GET /agents` lists
@@ -181,10 +187,13 @@ slot 0, `guard:tokens:groq:key<N>:<model>:<day>` for slots 1–19);
 the cap is checked against that (model, key) bucket only. A big
 test batch (after deploy) proves live whether Groq serves past the
 per-model caps; if it 429s early, TPD is shared after all and the
-cap returns to shared. Honest ceiling: measured load concentrates
-on 120b (~4,400 tokens/question, 83%), so the 120b cap binds first
-at ~45 q/day/account (~180/day for 4 accounts) until load spreads
-— do NOT claim 390/day. The token accounting is best-effort (a
+cap returns to shared. Honest ceiling (rotation-proof batch,
+2026-12-06, measured): 6,087 tokens/question all-in (5,404
+agents-only); 120b 5,076/question all-in (4,393 agents-only, ~83%
+of the total); qwen 1,011/question; 20b 0 calls. The 120b cap binds
+first: 200,000 / 4,393 ≈ 45 q/day/account (~180/day for 4 accounts,
+steady-state, excerpt-free) until load spreads — do NOT claim
+390/day. The token accounting is best-effort (a
 failed token put never fails a run that already succeeded); the
 per-model request caps are the primary guard. **Rotation
 multiplies the token cap too: the request caps AND the token cap
@@ -246,9 +255,12 @@ network does not count toward CPU. A full 7-agent pass in one tick
 does not fit (7 model fetches + guard KV ops approach the subrequest
 cap, and the state handling risks the 10 ms CPU budget — and a cron
 failure is never retried). One step per tick is ~7 subrequests and
-~2–4 ms CPU. At the 1-minute cadence that is 60 steps/hour; the
-Groq token budget (25–40 questions/day) is the real bottleneck, so
-the cron pace is never it.
+~2–4 ms CPU. At the 1-minute cadence that is 60 steps/hour; with the
+per-model token cap the token budget allows ~180 questions/day, so
+the token budget is NOT the bottleneck — the KV free tier is (~40
+questions/day real ceiling; see 'KV write math' below), until
+batch/guard state moves off KV (Durable Object or D1). The cron
+pace is never the bottleneck.
 
 **State** (same `msk-review-guard` KV namespace, no new binding):
 `batch:active` (the batch the ticks advance), `batch:<id>` (record:
@@ -332,8 +344,9 @@ endpoints work but no tick runs — the batch simply waits.
 per question + 2 batch puts + 1 guard-count put per model call
 (5/question — the general-reviewer calls no model, and the reporter
 runs once per batch instead of per question) ≈ 720 puts/day against
-the 1,000/day free cap. Under, but not by much; the token budget
-bounds the calls, and a put failure pauses the batch with a clear
+the 1,000/day free cap. Under, but not by much; the KV write cap —
+not the token budget — is what bounds the day (≈40 questions/day),
+and a put failure pauses the batch with a clear
 error instead of losing decisions.
 
 ## Run token + rate limit
