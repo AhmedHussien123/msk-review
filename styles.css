@@ -633,6 +633,9 @@ html[dir="rtl"] #toast{ transform:translateX(50%); }
 #syncNotice.sync-online .dot{ background:var(--green); box-shadow:0 0 0 3px var(--green-bg); }
 #syncNotice.sync-offline .dot{ background:var(--amber); box-shadow:0 0 0 3px var(--amber-bg); }
 #syncNotice.sync-error .dot{ background:var(--red); box-shadow:0 0 0 3px var(--red-bg); }
+.write-denied{ margin:10px 16px 0; padding:10px 14px; border-radius:11px; background:var(--red-bg); color:var(--red); font-size:13.5px; font-weight:600; border:1px solid var(--red); }
+.write-denied[hidden]{ display:none; }
+.write-denied .btn{ margin-inline-start:8px; }
 
 /* Loading gate: while the first sync has not settled, the views are
    hidden so nobody acts on stale seed numbers; only the veil shows. */
