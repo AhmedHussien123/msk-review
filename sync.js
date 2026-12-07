@@ -181,9 +181,9 @@
       var myUid = uid;
       var s = window.MSK_SYNC;
       function apply(isAdmin, isWriter) {
-        var st = isAdmin ? 'admin' : (isWriter ? 'writer' : (googleAuth ? 'unauthorized' : 'anonymous'));
+        var st = (isAdmin || adminAuth) ? 'admin' : (isWriter ? 'writer' : (googleAuth ? 'unauthorized' : 'anonymous'));
         writeStatus = st;
-        canWrite = isAdmin || isWriter;
+        canWrite = isAdmin || adminAuth || isWriter;
         if (s) { s.canWrite = canWrite; s.writeStatus = writeStatus; }
         var a = app();
         if (a && typeof a.onWriteAccessChanged === 'function') { try { a.onWriteAccessChanged(); } catch (e) {} }
