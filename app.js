@@ -1000,9 +1000,9 @@
     else if (status === 'writer') statusHtml = '<span class="chip green">✅ تقدر تكتب في البنك</span>';
     else if (status === 'unauthorized') statusHtml = '<span class="chip amber">⚠️ مسجّل دخول بجوجل، بس الـ UID بتاعك لسه مش في قايمة الكتابة — انسخه وابعه للأدمن في رسالة خاصة</span>';
     else statusHtml = '<span class="chip red">⚠️ دخول مجهول — الكتابة في البنك هتترفض. سجّل دخول بجوجل من هنا.</span>';
-    var googleBtn = s.googleAuth
+    var googleBtn = s.adminAuth ? '' : (s.googleAuth
       ? '<button class="btn small" type="button" id="profGoogleSignOutBtn">تسجيل خروج جوجل</button>'
-      : '<button class="btn primary small" type="button" id="profGoogleSignInBtn" data-google-signin>تسجيل الدخول بجوجل</button>';
+      : '<button class="btn primary small" type="button" id="profGoogleSignInBtn" data-google-signin>تسجيل الدخول بجوجل</button>');
     var refreshBtn = (s.googleAuth || s.adminAuth) ? '<button class="btn small" type="button" id="profRefreshAccessBtn">تحقق تاني من صلاحية الكتابة</button>' : '';
     return '<div class="card"><h3>حساب Firebase</h3>' +
       '<p style="margin:0 0 6px"><b>' + esc(who) + '</b></p>' +
